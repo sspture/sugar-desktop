@@ -7,7 +7,4 @@
 /logs/
 /diagnostics/
 /apps/sugar-desktop/gen/schemas/
-/apps/sugar-desktop/icons/icon.ico
-/apps/sugar-desktop/icons/icon.png
-/apps/sugar-desktop/ui/app-icon.png
 __pycache__/

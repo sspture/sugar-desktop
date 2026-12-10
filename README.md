@@ -6,12 +6,11 @@
 
 ## 构建与离线测试
 
-构建需要 Windows x64、Rustup、Python 3 和 Windows GNU 资源工具。桌面程序运行时使用系统 Edge WebView2 Runtime。Rust 工具链由 `rust-toolchain.toml` 指定，前端是静态 HTML、CSS 和 JavaScript。首次构建时，使用仓库内的脚本生成本地 S 字标。
+构建需要 Windows x64、Rustup 和 Windows GNU 资源工具。桌面程序运行时使用系统 Edge WebView2 Runtime。Rust 工具链由 `rust-toolchain.toml` 指定，前端是静态 HTML、CSS 和 JavaScript。
 
 将已安装的 MinGW-w64 工具目录加入 PATH，或将 `SUGAR_GNU_RESOURCE_TOOLS` 指向含 `windres.exe` 的目录。首次准备依赖时运行 `cargo fetch --locked`。依赖准备完成后，在 PowerShell 中运行：
 
 ```powershell
-python -B tools/make_source_icon.py
 & ./tools/tauri-gnu-cargo.ps1 test --workspace --all-targets --offline --locked
 & ./tools/tauri-gnu-cargo.ps1 build --release --offline --locked -p sugar-desktop
 ```
