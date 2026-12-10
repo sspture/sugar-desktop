@@ -203,6 +203,10 @@ fn wrong_engraving_is_not_reopened_on_the_same_shelf() {
     });
     let shelf = frame(fixture("SUGAR_SHOP_MARK_SHELF"));
     let detail = frame(fixture("SUGAR_SHOP_MARK_DETAIL"));
+    // A small change in the artwork after returning must not restart the scan.
+    let mut animated = shelf.bytes().to_vec();
+    animated[(398 * 1280 + 145) * 4] ^= 0x10;
+    let animated = RgbaFrame::new(animated).unwrap();
     let mut on_detail = false;
     let mut rejected = false;
     let mut left = false;
@@ -210,6 +214,8 @@ fn wrong_engraving_is_not_reopened_on_the_same_shelf() {
     for seq in 1..100 {
         let (image, page) = if on_detail {
             (&detail, PageId::EquipmentRecipient)
+        } else if rejected {
+            (&animated, PageId::Shop)
         } else {
             (&shelf, PageId::Shop)
         };
@@ -239,4 +245,45 @@ fn wrong_engraving_is_not_reopened_on_the_same_shelf() {
     assert!(rejected);
     assert_eq!(opened, 1, "the shelf did not change");
     assert!(left || !on_detail);
+}
+
+#[test]
+#[ignore = "requires the private real equipment shelf and validated local PP-OCR models"]
+fn light_engraving_target_skips_unrelated_dark_shelf_item() {
+    use sugar_core::{power_handlers::MarkFamily, route_shop::shelf_position};
+
+    let (mut observer, mut round) = setup(|active| {
+        active["values"]["c17"] = true.into();
+        active["seasonOptions"]["targetEnabled"] =
+            serde_json::json!({"engraving": true, "mask": false, "memory": false});
+        active["seasonOptions"]["s3"]["gear"] = serde_json::json!(["生成增伤", "", ""]);
+    });
+    let shelf = frame(fixture("SUGAR_SHOP_DARK_SHELF"));
+    let evidence = observer
+        .observe(&shelf, 0, &round.config, &round.goals)
+        .unwrap();
+    let items = evidence.rules.route.shop.items;
+    let families = items.map(|item| item.engraving_family);
+    assert!(
+        items
+            .iter()
+            .any(|item| item.engraving_family == Some(MarkFamily::Dark)
+                && item.margin == Some(sugar_core::route_shop::ShelfMargin::Available)),
+        "{families:?}"
+    );
+    let first = (1..13)
+        .find_map(|seq| advance(&mut observer, &mut round, &shelf, PageId::Shop, seq))
+        .expect("the shelf should produce an action");
+    let InputCommand::Tap(point) = first.input else {
+        panic!("unexpected input {:?}", first.input);
+    };
+    if first.action == ActionTag::ShopOpen {
+        let slot = shelf_position(point).expect("on the shelf") - 1;
+        assert_ne!(families[slot], Some(MarkFamily::Dark));
+    } else {
+        assert!(matches!(
+            first.action,
+            ActionTag::Navigate | ActionTag::LeaveShop
+        ));
+    }
 }

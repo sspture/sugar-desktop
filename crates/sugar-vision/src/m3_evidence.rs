@@ -15,6 +15,7 @@ use sugar_assets::{Asset, Assets};
 use sugar_core::{
     BoardFingerprint, GearSlot, GoalActor, GoalName, LogicalPoint, PageId,
     desire_shop::{DesireShopEvidence, DesireShopStage},
+    power_handlers::MarkFamily,
     reward_flow::{TreasuryLayout, TreasuryWitness},
     round::{RoundConfig, RoundObservation},
     route_events::{
@@ -785,12 +786,14 @@ impl Recognizer<'_> {
                             && let Ok([[top, bottom], [left, right]]) =
                                 serde_json::from_value::<[[i32; 2]; 2]>(area.clone())
                         {
-                            item.engraving = Some(shop_engraving(
+                            let (hint, family) = shop_engraving(
                                 pixels,
                                 self.rule_models(),
                                 [top, bottom, left, right],
                                 config.locale.as_deref(),
-                            ));
+                            );
+                            item.engraving = Some(hint);
+                            item.engraving_family = family;
                         }
                     }
                 }
@@ -1089,9 +1092,10 @@ fn shop_engraving(
     models: &GridModels,
     area @ [top, bottom, left, right]: [i32; 4],
     locale: Option<&str>,
-) -> Match {
+) -> (Match, Option<MarkFamily>) {
     match models.identify("判据_装备刻符", pixels, area, locale) {
-        Some(("光刻" | "暗刻", _)) => Match::Yes,
+        Some(("光刻", _)) => (Match::Yes, Some(MarkFamily::Light)),
+        Some(("暗刻", _)) => (Match::Yes, Some(MarkFamily::Dark)),
         Some(("■", _)) => {
             let rect = Rect {
                 x: left,
@@ -1107,12 +1111,12 @@ fn shop_engraving(
                     })
                 })
             {
-                Match::No
+                (Match::No, None)
             } else {
-                Match::Unread
+                (Match::Unread, None)
             }
         }
-        _ => Match::Unread,
+        _ => (Match::Unread, None),
     }
 }
 

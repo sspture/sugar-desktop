@@ -99,7 +99,15 @@ fn paid_refresh_requires_stable_stock_change_when_balance_is_unreadable() {
         ActionTag::ShopRefreshConfirm
     );
 
-    for (sequence, fingerprint) in [(3, 2), (4, 3), (5, 1), (6, 2), (8, 2), (8, 2)] {
+    // Losing full OCR names cannot make unrelated artwork/page fingerprints a stock change.
+    view.stock = None;
+    view.shelf_art = Some(BoardFingerprint(500));
+    for sequence in [3, 4] {
+        let mut frame = FrameSnapshot::known(sequence, PageId::Shop);
+        frame.board = Some(BoardFingerprint(900));
+        assert!(shop.refresh_receipt(frame, &view).is_none());
+    }
+    for (sequence, fingerprint) in [(5, 2), (6, 3), (7, 1), (8, 2), (10, 2), (10, 2)] {
         view.stock = Some(BoardFingerprint(fingerprint));
         assert!(
             shop.refresh_receipt(FrameSnapshot::known(sequence, PageId::Shop), &view)
@@ -107,7 +115,7 @@ fn paid_refresh_requires_stable_stock_change_when_balance_is_unreadable() {
         );
     }
     let receipt = shop
-        .refresh_receipt(FrameSnapshot::known(9, PageId::Shop), &view)
+        .refresh_receipt(FrameSnapshot::known(11, PageId::Shop), &view)
         .unwrap();
     assert_eq!(receipt.transaction, TransactionId(7));
     shop.acknowledge_refresh(receipt);

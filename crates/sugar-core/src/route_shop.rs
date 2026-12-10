@@ -2,6 +2,7 @@
 use crate::{
     ActionSpec, ActionTag, BoardFingerprint, Completion, GoalLedger, GoalName, LogicalPoint,
     PageId, PageVisit, ReceiptEvidence, RuleContext, RuleDecision, TransactionId,
+    power_handlers::MarkFamily, season_s3::engraving_family,
 };
 
 const GOODS_POINTS: [LogicalPoint; 5] = [
@@ -86,6 +87,7 @@ pub struct ShopItem {
     pub desire: Option<Match>,
     pub gear: Option<Match>,
     pub engraving: Option<Match>,
+    pub engraving_family: Option<MarkFamily>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -128,8 +130,20 @@ impl ShopEvidence {
     ) {
         use crate::{GearSlot, GoalKind};
         let gear = GearSlot::ALL.map(|slot| ledger.gear_targets(slot));
+        let pending_marks = ledger
+            .item(GoalKind::Engraving)
+            .filter(|item| item.remaining() > 0)
+            .map_or(&[][..], |item| item.pending());
         let canonical = |name: &GoalName| equipment.aliases.get(name).unwrap_or(name).clone();
         for (item, name) in self.items.iter_mut().zip(names) {
+            if let Some(family) = item.engraving_family
+                && !pending_marks.is_empty()
+                && pending_marks.iter().all(|target| {
+                    engraving_family(target.as_str()).is_some_and(|wanted| wanted != family)
+                })
+            {
+                item.engraving = Some(Match::No);
+            }
             let Some(name) = name else { continue };
             let as_match = |yes| Some(if yes { Match::Yes } else { Match::No });
             match item.category {
@@ -160,22 +174,35 @@ struct Cursor {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ShelfKey {
-    Board(BoardFingerprint),
-    Visit(PageVisit),
+    Names(BoardFingerprint),
+    Art(BoardFingerprint),
+    Page(BoardFingerprint),
 }
 
 impl ShelfKey {
-    fn read(ctx: &RuleContext, view: &ShopEvidence) -> Self {
-        view.shelf_art
-            .or(view.stock)
-            .or(ctx.frame.board)
-            .map_or(Self::Visit(ctx.visit), Self::Board)
+    fn read(view: &ShopEvidence, board: Option<BoardFingerprint>) -> Option<Self> {
+        view.stock
+            .map(Self::Names)
+            .or_else(|| view.shelf_art.map(Self::Art))
+            .or_else(|| board.map(Self::Page))
+    }
+
+    fn changed(
+        self,
+        view: &ShopEvidence,
+        board: Option<BoardFingerprint>,
+    ) -> Option<BoardFingerprint> {
+        let (before, after) = match self {
+            Self::Names(before) => (before, view.stock),
+            Self::Art(before) => (before, view.shelf_art),
+            Self::Page(before) => (before, board),
+        };
+        after.filter(|after| *after != before)
     }
 }
 
 #[derive(Clone, Copy, Debug)]
 struct Preview {
-    shelf: ShelfKey,
     visit: PageVisit,
     retry_at: u64,
     retried: bool,
@@ -191,7 +218,7 @@ enum Probe {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct PaidRefresh {
-    shelf: ShelfKey,
+    shelf: Option<ShelfKey>,
     credits: Option<u32>,
     origin_sequence: u64,
     retry_at: u64,
@@ -200,7 +227,7 @@ struct PaidRefresh {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct FreeRefresh {
-    stock: Option<BoardFingerprint>,
+    stock: Option<ShelfKey>,
     remaining: Option<u8>,
     attempts: u8,
     origin_sequence: u64,
@@ -226,8 +253,6 @@ struct RefreshConfirmation {
 #[derive(Clone, Debug, Default)]
 pub struct RouteShop {
     cursor: Cursor,
-    committed_cursor: Cursor,
-    shelf: Option<ShelfKey>,
     wrong_mark_items: [bool; 5],
     unread_previews: [bool; 5],
     unread_probe: Option<(Probe, u64)>,
@@ -302,9 +327,10 @@ impl RouteShop {
         confirmation.last_sequence = frame.sequence;
         let complete_shelf =
             frame.is_complete() && !frame.flags.network_retry && frame.page == PageId::Shop;
-        let stock = view.stock.or(frame.board).filter(|board| {
-            complete_shelf && matches!(payment.shelf, ShelfKey::Board(origin) if *board != origin)
-        });
+        let stock = payment
+            .shelf
+            .filter(|_| complete_shelf)
+            .and_then(|shelf| shelf.changed(view, frame.board));
         let credits = view.credits.filter(|credits| {
             complete_shelf && payment.credits.is_some_and(|before| *credits < before)
         });
@@ -417,29 +443,15 @@ impl RouteShop {
         if !browse {
             return self.depart_after_goods(cfg, view, true);
         }
-        let shelf = ShelfKey::read(ctx, view);
-        if let Some(decision) = self.retry_preview(ctx, view, shelf) {
+        if let Some(decision) = self.retry_preview(ctx, view) {
             return decision;
         }
-        let changed = matches!((self.shelf, shelf),
-            (Some(ShelfKey::Board(old)), ShelfKey::Board(new)) if old != new);
-        if changed {
-            self.reset_stock_scan();
-        }
-        if self.shelf.is_none()
-            || matches!(
-                (self.shelf, shelf),
-                (Some(ShelfKey::Visit(_)), ShelfKey::Board(_))
-            )
-        {
-            self.shelf = Some(shelf);
-            self.cursor = self.committed_cursor;
-            self.unread_probe = None;
-        }
+        // Returning from detail can change displayed artwork while the merchandise stays put.
+        // Preserve preview decisions until a refresh is verified or the shop is left.
         if let Some(action) = self.scan(ctx, cfg, view) {
             return action;
         }
-        self.refresh(ctx, cfg, view, want_gear_or_card, shelf)
+        self.refresh(ctx, cfg, view, want_gear_or_card)
     }
 
     fn removal(&mut self, cfg: &ShopConfig, view: &ShopEvidence) -> Option<RuleDecision> {
@@ -560,7 +572,6 @@ impl RouteShop {
                             && (engraving_pass || !cfg.gear_target && cfg.engraving_target),
                     });
                     self.preview = Some(Preview {
-                        shelf: ShelfKey::read(ctx, view),
                         visit: ctx.visit,
                         retry_at: ctx.now_ms.saturating_add(PREVIEW_WAIT_MS),
                         retried: false,
@@ -579,25 +590,13 @@ impl RouteShop {
         None
     }
 
-    fn retry_preview(
-        &mut self,
-        ctx: &RuleContext,
-        view: &ShopEvidence,
-        shelf: ShelfKey,
-    ) -> Option<RuleDecision> {
+    fn retry_preview(&mut self, ctx: &RuleContext, view: &ShopEvidence) -> Option<RuleDecision> {
         let (preview, choice) = self.preview.as_mut().zip(self.choice)?;
-        let same_shelf = match (preview.shelf, shelf) {
-            (ShelfKey::Board(before), ShelfKey::Board(now)) => before == now,
-            _ => preview.visit == ctx.visit,
-        };
-        if !same_shelf {
-            self.preview = None;
+        if preview.visit != ctx.visit {
+            self.finish_preview();
             self.choice = None;
+            self.choice_name = None;
             return None;
-        }
-        // Stock identity may temporarily be unreadable. Preserve the scan position on this visit.
-        if matches!(shelf, ShelfKey::Board(_)) {
-            self.shelf = Some(shelf);
         }
         if ctx.now_ms < preview.retry_at {
             return Some(RuleDecision::Idle);
@@ -632,7 +631,6 @@ impl RouteShop {
     fn finish_preview(&mut self) {
         self.preview = None;
         self.next_item();
-        self.committed_cursor = self.cursor;
     }
 
     fn next_item(&mut self) {
@@ -659,9 +657,7 @@ impl RouteShop {
     }
 
     fn reset_stock_scan(&mut self) {
-        self.shelf = None;
         self.cursor = Cursor::default();
-        self.committed_cursor = Cursor::default();
         self.choice = None;
         self.choice_name = None;
         self.wrong_mark_items = [false; 5];
@@ -689,8 +685,8 @@ impl RouteShop {
         cfg: &ShopConfig,
         view: &ShopEvidence,
         want_gear_or_card: bool,
-        shelf: ShelfKey,
     ) -> RuleDecision {
+        let shelf = ShelfKey::read(view, ctx.frame.board);
         let free = view.refresh_price == Some(RefreshPrice::Free);
         if (!want_gear_or_card && !free)
             || (!free && self.cursor.unaffordable && !view.retry_at_exit)
@@ -758,18 +754,12 @@ impl RouteShop {
             retry_at: self.refresh_at.saturating_add(1_000),
             confirmation: None,
         });
-        // Reset the cursor for a new stock, but preserve rejected slots until
-        // the receipt or a new shelf witness proves that the goods have changed.
-        self.cursor = Cursor::default();
-        self.committed_cursor = Cursor::default();
-        self.choice = None;
-        self.choice_name = None;
         offer(ActionTag::Navigate, REFRESH, Completion::SamePage)
     }
 
     fn begin_free_refresh(&mut self, ctx: &RuleContext, view: &ShopEvidence, attempts: u8) {
         self.free_refresh = Some(FreeRefresh {
-            stock: view.shelf_art.or(view.stock).or(ctx.frame.board),
+            stock: ShelfKey::read(view, ctx.frame.board),
             remaining: view.free_remaining,
             attempts,
             origin_sequence: ctx.frame.sequence,
@@ -798,14 +788,14 @@ impl RouteShop {
                 RuleDecision::Idle
             });
         }
-        let stock = view.shelf_art.or(view.stock).or(ctx.frame.board);
         let progress = view
             .free_remaining
             .filter(|remaining| attempt.remaining.is_some_and(|before| *remaining < before))
             .map(FreeProgress::Remaining)
             .or_else(|| {
-                stock
-                    .filter(|stock| attempt.stock.is_some_and(|before| *stock != before))
+                attempt
+                    .stock
+                    .and_then(|stock| stock.changed(view, ctx.frame.board))
                     .map(FreeProgress::Stock)
             });
         let verified = progress.is_some_and(|progress| {

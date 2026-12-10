@@ -639,9 +639,18 @@ const DARK_ENGRAVINGS: &[&str] = &[
 ];
 
 pub(crate) fn valid_engraving(name: &str) -> bool {
-    matches!(name, "" | "光刻增加" | "暗刻增加")
-        || LIGHT_ENGRAVINGS.contains(&name)
-        || DARK_ENGRAVINGS.contains(&name)
+    name.is_empty() || engraving_family(name).is_some()
+}
+
+pub(crate) fn engraving_family(name: &str) -> Option<crate::power_handlers::MarkFamily> {
+    use crate::power_handlers::MarkFamily;
+    if name == "光刻增加" || LIGHT_ENGRAVINGS.contains(&name) {
+        Some(MarkFamily::Light)
+    } else if name == "暗刻增加" || DARK_ENGRAVINGS.contains(&name) {
+        Some(MarkFamily::Dark)
+    } else {
+        None
+    }
 }
 
 fn strict_remaining(ledger: &GoalLedger) -> u32 {
