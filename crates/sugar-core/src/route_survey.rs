@@ -201,6 +201,17 @@ impl MapView {
         bonus: Option<RewardWeights>,
         prefer_event: bool,
     ) -> Option<SurveyPlan> {
+        self.plan_by_node_order(origin, weights, bonus, prefer_event, &[])
+    }
+
+    pub(crate) fn plan_by_node_order(
+        &self,
+        origin: SurveyPoint,
+        weights: RouteWeights,
+        bonus: Option<RewardWeights>,
+        prefer_event: bool,
+        node_order: &[RouteNode],
+    ) -> Option<SurveyPlan> {
         let last_column = self
             .columns
             .iter()
@@ -217,20 +228,34 @@ impl MapView {
 
         // Every link moves one column forward. Only tiles with a confirmed suffix to the
         // boss enter the table, which rules out choosing a high-scoring dead end.
-        let mut suffixes = BTreeMap::<SurveyPoint, (f64, Option<SurveyPoint>)>::new();
+        let mut ranks = [None; 9];
+        for (index, &kind) in node_order.iter().take(8).enumerate() {
+            if kind != RouteNode::Empty {
+                ranks[kind as usize] = Some(index);
+            }
+        }
+        type PathScore = ([usize; 8], f64);
+        let mut suffixes = BTreeMap::<SurveyPoint, (PathScore, Option<SurveyPoint>)>::new();
         for column in (origin.0..=last_column).rev() {
             for row in 1..=5 {
                 let point = (column, row);
                 let Some(tile) = self.tile(point) else {
                     continue;
                 };
-                let own = if point == origin {
-                    0.0
+                let (rank, own) = if point == origin {
+                    (None, 0.0)
                 } else {
-                    route_tile_score(tile, weights, bonus)
+                    (
+                        ranks[tile.kind as usize],
+                        route_tile_score(tile, weights, bonus),
+                    )
                 };
                 if self.boss_from.contains(&point) {
-                    suffixes.insert(point, (own, None));
+                    let mut counts = [0; 8];
+                    if let Some(rank) = rank {
+                        counts[rank] = 1;
+                    }
+                    suffixes.insert(point, ((counts, own), None));
                     continue;
                 }
                 let next = self
@@ -254,15 +279,18 @@ impl MapView {
                             best
                         }
                     });
-                if let Some(((_, score), to)) = next {
-                    suffixes.insert(point, (own + score, Some(to)));
+                if let Some(((_, (mut counts, score)), to)) = next {
+                    if let Some(rank) = rank {
+                        counts[rank] += 1;
+                    }
+                    suffixes.insert(point, ((counts, own + score), Some(to)));
                 }
             }
         }
         let mut cursor = origin;
         let mut plan = SurveyPlan {
             steps: Vec::new(),
-            score: suffixes.get(&origin)?.0,
+            score: (suffixes.get(&origin)?.0).1,
         };
         while let Some((_, Some(to))) = suffixes.get(&cursor) {
             plan.steps.push(SurveyStep {

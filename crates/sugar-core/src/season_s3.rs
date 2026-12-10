@@ -4,7 +4,9 @@ use crate::{
     reward_flow::RewardPlan,
     route_events::OpeningPolicy,
     route_handlers::{RouteConfig, RouteObservation},
-    route_map::{FloorProgress, RewardWeights, RouteNode, RouteWeights, S3RewardPriority},
+    route_map::{
+        FloorProgress, RewardWeights, RouteNode, RouteOrderMode, RouteWeights, S3RewardPriority,
+    },
     seasons::{SeasonConfig, SeasonEvidence, SeasonPlugin},
 };
 use std::collections::BTreeMap;
@@ -61,6 +63,7 @@ pub enum S3Gate {
 #[derive(Clone, Debug, Default)]
 pub struct S3Config {
     pub route_style: S3RouteStyle,
+    pub route_order: Vec<RouteNode>,
     pub stage_routes: BTreeMap<S3Stage, Vec<RouteNode>>,
     pub target_reward_priority: bool,
     pub gear_first: S3ShopOrder,
@@ -347,24 +350,30 @@ impl S3 {
         }
     }
 
-    pub fn weights(
+    fn weights<'a>(
         &self,
-        cfg: &SeasonConfig,
+        cfg: &'a SeasonConfig,
         ev: &SeasonEvidence,
         ledger: &GoalLedger,
-    ) -> Option<RouteWeights> {
-        if !Self::active(cfg, ledger) || cfg.s3.route_style == S3RouteStyle::Fixed {
+    ) -> Option<(RouteWeights, Option<&'a [RouteNode]>)> {
+        if cfg.s3.route_style == S3RouteStyle::Fixed {
             return None;
         }
         let stage = self.stage(cfg, ev, ledger);
-        if stage == S3Stage::Finish
-            && (ledger.wants(GoalKind::Card, None)
-                || GearSlot::ALL.into_iter().any(|slot| {
-                    ledger
-                        .gear_targets(slot)
-                        .iter()
-                        .any(|name| !OCTOPUS.contains(&name.as_str()))
-                }))
+        let chosen = (cfg.s3.route_style == S3RouteStyle::Stages)
+            .then(|| cfg.s3.stage_routes.get(&stage))
+            .flatten()
+            .filter(|order| !order.is_empty());
+        if chosen.is_none()
+            && (!Self::active(cfg, ledger)
+                || stage == S3Stage::Finish
+                    && (ledger.wants(GoalKind::Card, None)
+                        || GearSlot::ALL.into_iter().any(|slot| {
+                            ledger
+                                .gear_targets(slot)
+                                .iter()
+                                .any(|name| !OCTOPUS.contains(&name.as_str()))
+                        })))
         {
             return None;
         }
@@ -372,9 +381,6 @@ impl S3 {
             ledger.wants(GoalKind::Mask, None) || ledger.wants(GoalKind::MaskEngraving, None);
         let shop_useful = self.removal_allowed(cfg, ledger) || ev.s3.legal_shop_target;
         let base = default_order(stage, mask_missing, shop_useful);
-        let chosen = (cfg.s3.route_style == S3RouteStyle::Stages)
-            .then(|| cfg.s3.stage_routes.get(&stage))
-            .flatten();
         let mut order = chosen.cloned().unwrap_or_default();
         for kind in base {
             if !order.contains(&kind) {
@@ -390,10 +396,10 @@ impl S3 {
         {
             weights[kind as usize - 1] = 8_f64.powi(9 - rank as i32);
         }
-        if stage == S3Stage::ShopAndHunt && chosen.is_none_or(Vec::is_empty) {
+        if stage == S3Stage::ShopAndHunt && chosen.is_none() {
             weights[RouteNode::Shop as usize - 1] = 8_f64.powi(11);
         }
-        Some(RouteWeights(weights))
+        Some((RouteWeights(weights), chosen.map(Vec::as_slice)))
     }
 
     fn update_gates(
@@ -460,6 +466,10 @@ impl SeasonPlugin for S3 {
         }
         self.update_gates(ctx, cfg, ev, ledger);
         rules.season3 = true;
+        if !cfg.s3.route_order.is_empty() {
+            rules.map.season_order.clone_from(&cfg.s3.route_order);
+            rules.map.order_mode = RouteOrderMode::SeasonCustom;
+        }
         rules.shop.gear_first = self.gear_order(cfg, ledger);
         rules.shop.removal_allowed &= self.removal_allowed(cfg, ledger);
         route.safety.meditation_allowed &= self.meditation_allowed(cfg, ledger);
@@ -467,8 +477,16 @@ impl SeasonPlugin for S3 {
             route.map_signals.must_leave = true;
             route.safety.boss_shop_checkpoint_exit = true;
         }
-        if let Some(weights) = self.weights(cfg, ev, ledger) {
+        let order = if let Some((weights, order)) = self.weights(cfg, ev, ledger) {
             route.map_signals.override_weights = Some(weights);
+            order.unwrap_or_default()
+        } else {
+            rules.map.saved_order()
+        };
+        if !order.is_empty() {
+            route.map_signals.node_order = Some(std::array::from_fn(|index| {
+                order.get(index).copied().unwrap_or(RouteNode::Empty)
+            }));
         }
         if Self::active(cfg, ledger)
             && (cfg.s3.route_style == S3RouteStyle::Efficiency || cfg.s3.target_reward_priority)

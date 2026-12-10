@@ -479,6 +479,25 @@ impl Default for MapConfig {
     }
 }
 
+impl MapConfig {
+    pub(crate) fn saved_order(&self) -> &[RouteNode] {
+        if !self.use_saved_order {
+            return &[];
+        }
+        if self.collection {
+            return &self.route_order;
+        }
+        match self.order_mode {
+            RouteOrderMode::General => &self.route_order,
+            RouteOrderMode::SeasonCustom => &self.season_order,
+            RouteOrderMode::GeneralOrSeasonal if !self.season_order.is_empty() => {
+                &self.season_order
+            }
+            RouteOrderMode::GeneralOrSeasonal => &self.route_order,
+        }
+    }
+}
+
 pub fn route_weights(needs: &RouteNeeds, cfg: &MapConfig, opening: bool) -> RouteWeights {
     let mut values = [1.01, 0.0, 1.02, 1.03, 1.04, 1.01, 0.0, 1.02];
     let mut add = |indices: &[usize], value: f64| {
@@ -545,16 +564,7 @@ pub fn route_weights(needs: &RouteNeeds, cfg: &MapConfig, opening: bool) -> Rout
     {
         add(&[2, 7], 10.0);
     }
-    let order = if cfg.collection {
-        &cfg.route_order
-    } else {
-        match cfg.order_mode {
-            RouteOrderMode::General => &cfg.route_order,
-            RouteOrderMode::SeasonCustom => &cfg.season_order,
-            RouteOrderMode::GeneralOrSeasonal if !cfg.season_order.is_empty() => &cfg.season_order,
-            RouteOrderMode::GeneralOrSeasonal => &cfg.route_order,
-        }
-    };
+    let order = cfg.saved_order();
     if !order.is_empty() {
         let scale = values.into_iter().fold(1.0_f64, f64::max);
         for value in &mut values {
@@ -578,6 +588,8 @@ pub struct MapSignals {
     pub abort_first_floor: bool,
     pub first_floor_engraving_gate: bool,
     pub planned_row: Option<u8>,
+    /// Explicit node order for the active S3 strategy. Empty slots are ignored.
+    pub node_order: Option<[RouteNode; 8]>,
     pub override_weights: Option<RouteWeights>,
     pub reward_weights: Option<RewardWeights>,
 }
@@ -793,7 +805,7 @@ impl RouteMap {
             origin.column + 1,
             weights,
             signals.reward_weights,
-            cfg.capture_event_titles,
+            cfg.capture_event_titles && signals.node_order.is_none(),
         ) else {
             return self.unread(ctx, signals);
         };

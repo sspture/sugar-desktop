@@ -681,6 +681,10 @@ impl SugarSettings {
                 } else {
                     S3RouteStyle::Fixed
                 },
+                route_order: options
+                    .route_priority
+                    .get(&3)
+                    .map_or_else(Vec::new, |order| routes(order)),
                 stage_routes: if simple {
                     Default::default()
                 } else {

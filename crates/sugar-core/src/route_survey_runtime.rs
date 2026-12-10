@@ -415,11 +415,22 @@ impl SurveyRuntime {
                 }
             }
         }
-        let Some(plan) =
-            guide
-                .board
-                .plan(guide.current, weights, signals.reward_weights, prefer_event)
-        else {
+        let target_rewards_first = signals
+            .reward_weights
+            .and_then(|weights| weights.s3)
+            .is_some_and(|s3| s3.mask_needed || s3.gear_needed);
+        let node_order = signals
+            .node_order
+            .as_ref()
+            .filter(|_| !target_rewards_first)
+            .map_or(&[][..], |order| order.as_slice());
+        let Some(plan) = guide.board.plan_by_node_order(
+            guide.current,
+            weights,
+            signals.reward_weights,
+            prefer_event && signals.node_order.is_none(),
+            node_order,
+        ) else {
             guide.planned = Arc::default();
             self.status(
                 RouteDecisionState::Fallback,
@@ -468,6 +479,16 @@ impl SurveyRuntime {
                 },
             );
         let mut reason = reason;
+        if let Some(&first) = node_order.first() {
+            let count = counts[first as usize];
+            reason = format!(
+                "先比较{}数量，本路线经过 {count} 处{}。",
+                node_name(first),
+                node_name(first)
+            );
+        } else if signals.node_order.is_some() && target_rewards_first {
+            reason = format!("已启用目标奖励优先。{reason}");
+        }
         if let Some(rewards) = signals.reward_weights {
             if rewards.s3.is_some_and(|policy| policy.mask_needed) {
                 let count = plan
@@ -955,6 +976,135 @@ mod tests {
     }
 
     #[test]
+    fn s3_node_order_prefers_more_shops_over_a_longer_sum_and_event_evidence() {
+        use crate::{
+            GoalActor, GoalConfig, GoalLedger, GoalSection,
+            route_handlers::{RouteConfig, RouteObservation},
+            route_map::{RouteOrderMode, route_weights},
+            season_s3::{S3RouteStyle, S3Stage},
+            seasons::{Season, SeasonConfig, SeasonEvidence, SeasonState},
+        };
+        use RouteNode::*;
+        let (ctx, compact) = compact_at(1, 2, &[(1, Event), (5, Battle)]);
+        for (style, record_events) in [S3RouteStyle::Fixed, S3RouteStyle::Stages]
+            .into_iter()
+            .flat_map(|style| [false, true].map(|record_events| (style, record_events)))
+        {
+            let mut runtime = guide_at_start();
+            let start = (0, 2);
+            let tile = |kind| {
+                Some(MapTile {
+                    kind,
+                    reward: Default::default(),
+                })
+            };
+            let board = MapView {
+                start: Some(start),
+                columns: std::iter::once([None, tile(Empty), None, None, None])
+                    .chain((1..=14).map(|col| {
+                        [
+                            tile(match col {
+                                1 => Event,
+                                14 => Shop,
+                                _ => Battle,
+                            }),
+                            None,
+                            None,
+                            None,
+                            tile(match col {
+                                1 => Battle,
+                                13 | 14 => Shop,
+                                _ => Safety,
+                            }),
+                        ]
+                    }))
+                    .collect(),
+                links: std::iter::once((start, [(1, 1), (1, 5)].into()))
+                    .chain((1..14).flat_map(|col| {
+                        [1, 5].map(move |row| ((col, row), [(col + 1, row)].into()))
+                    }))
+                    .collect(),
+                boss_from: [(14, 1), (14, 5)].into(),
+            };
+            runtime.guide.as_mut().unwrap().board = Arc::new(board);
+            let mut cfg = SeasonConfig {
+                season: Season::S3,
+                farming: true,
+                ..Default::default()
+            };
+            cfg.s3.route_style = style;
+            cfg.s3.target_reward_priority = false;
+            let mut routes = RouteConfig::default();
+            routes.map.order_mode = RouteOrderMode::SeasonCustom;
+            routes.map.capture_event_titles = record_events;
+            if style == S3RouteStyle::Fixed {
+                cfg.s3.route_order = vec![Shop, Battle];
+                routes.map.season_order = vec![Event, Battle];
+            } else {
+                cfg.s3
+                    .stage_routes
+                    .insert(S3Stage::Finish, vec![Shop, Battle]);
+            }
+            let goals = GoalLedger::new(GoalConfig {
+                actor: GoalActor::Middle,
+                section: GoalSection::FullFlow,
+                opening_chapter: false,
+                linked_s3: true,
+                targets: Vec::new(),
+                quotas: Default::default(),
+            });
+            let mut observation = RouteObservation::default();
+            SeasonState::default().configure_route(
+                &ctx,
+                &cfg,
+                &SeasonEvidence::default(),
+                &goals,
+                &mut routes,
+                &mut observation,
+            );
+            let weights = observation
+                .map_signals
+                .override_weights
+                .unwrap_or_else(|| route_weights(&Default::default(), &routes.map, true));
+            let old_score_only = runtime
+                .guide
+                .as_ref()
+                .unwrap()
+                .board
+                .plan(start, weights, None, record_events)
+                .unwrap();
+            assert_eq!(
+                old_score_only
+                    .steps
+                    .iter()
+                    .filter(|step| step.tile.kind == Shop)
+                    .count(),
+                1,
+                "{style:?}, {record_events}"
+            );
+            runtime.compact(
+                &ctx,
+                &compact,
+                None,
+                weights,
+                &mut observation.map_signals,
+                routes.map.capture_event_titles,
+            );
+            assert_eq!(observation.map_signals.planned_row, Some(5), "{style:?}");
+            let decision = runtime.decision(PageId::Route).unwrap();
+            assert_eq!(
+                decision
+                    .next
+                    .iter()
+                    .filter(|tile| tile.kind == Shop)
+                    .count(),
+                2
+            );
+            assert!(decision.reason.contains("2 处商店"));
+        }
+    }
+
+    #[test]
     fn distant_s3_badge_changes_the_plan_until_the_mask_receipt_arrives() {
         use crate::{
             GoalActor, GoalConfig, GoalFact, GoalKind, GoalLedger, GoalReceipt, GoalSection,
@@ -986,11 +1136,14 @@ mod tests {
             )],
             quotas: Default::default(),
         });
-        let cfg = SeasonConfig {
+        let mut cfg = SeasonConfig {
             season: Season::S3,
             farming: true,
             ..Default::default()
         };
+        cfg.s3.route_style = crate::season_s3::S3RouteStyle::Fixed;
+        cfg.s3.route_order = vec![RouteNode::Event, RouteNode::Battle, RouteNode::Shop];
+        cfg.s3.target_reward_priority = true;
         let mut season = SeasonState::default();
         for (complete, expected_row) in [(false, 5), (true, 1)] {
             if complete {
