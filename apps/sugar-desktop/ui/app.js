@@ -362,7 +362,7 @@ function renderRouteChart(chart, route) {
     delete container.dataset.content;
     return;
   }
-  caption.textContent = chart.complete ? "已连通首领" : "已核实 " + chart.columns + " 列";
+  caption.textContent = chart.partial ? "部分分支未核实" : chart.complete ? "已连通首领" : "已核实 " + chart.columns + " 列";
   const signature = JSON.stringify(chart);
   if (container.dataset.content === signature) return;
   container.dataset.content = signature;
@@ -390,7 +390,7 @@ function renderRouteChart(chart, route) {
   const chartSvg = svgNode("svg", { width, height: 96, viewBox: "0 0 " + width + " 96",
     preserveAspectRatio: "xMinYMid meet", role: "img", "aria-labelledby": "route-chart-description" });
   chartSvg.append(svgNode("title", { id: "route-chart-description" },
-    chart.complete ? "起点至首领的路线" : "已读取的路线图"));
+    chart.partial ? "通往首领的已核实分支" : chart.complete ? "起点至首领的路线" : "已读取的路线图"));
   const nodesByPoint = new Set(chart.nodes.map((node) => key(node.point)));
   const highlighted = [];
   for (const [a, b] of chart.links) {

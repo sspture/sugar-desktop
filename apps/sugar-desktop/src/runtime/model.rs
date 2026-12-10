@@ -395,6 +395,7 @@ pub struct RuntimeRouteChart {
     current: Option<SurveyPoint>,
     planned: Vec<SurveyPoint>,
     complete: bool,
+    partial: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -461,6 +462,7 @@ impl From<&RouteChart> for RuntimeRouteChart {
             current: chart.current,
             planned,
             complete,
+            partial: chart.partial,
         }
     }
 }

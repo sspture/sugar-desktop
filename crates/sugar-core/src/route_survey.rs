@@ -24,6 +24,7 @@ pub struct SurveyPlan {
     /// Regular tiles after the origin. The boss is a verified terminal beyond these steps.
     pub steps: Vec<SurveyStep>,
     pub score: f64,
+    pub(crate) first_choice_counts: [Option<usize>; 5],
 }
 
 impl MapView {
@@ -288,9 +289,17 @@ impl MapView {
             }
         }
         let mut cursor = origin;
+        let first_choice_counts = std::array::from_fn(|index| {
+            node_order.first()?;
+            let to = (origin.0 + 1, index as u8 + 1);
+            self.links.get(&origin)?.contains(&to).then_some(())?;
+            let (counts, _) = suffixes.get(&to)?.0;
+            Some(counts[0])
+        });
         let mut plan = SurveyPlan {
             steps: Vec::new(),
             score: (suffixes.get(&origin)?.0).1,
+            first_choice_counts,
         };
         while let Some((_, Some(to))) = suffixes.get(&cursor) {
             plan.steps.push(SurveyStep {

@@ -125,12 +125,14 @@ fn route_chart_exports_real_edges_and_resets_when_runner_releases_the_map() {
         current: Some((0, 2)),
         planned: Arc::from([(1, 3)]),
         season: sugar_core::seasons::Season::S3,
+        partial: true,
     });
     let mut snapshot = RuntimeSnapshot::default();
     snapshot.use_runner(&status);
     let json = serde_json::to_value(&snapshot).unwrap();
     let chart = &json["routeChart"];
     assert_eq!(chart["columns"], 3);
+    assert_eq!(chart["partial"], true);
     assert_eq!(
         chart["nodes"][0],
         serde_json::json!({"point":[0,2],"kind":"start","seasonReward":null})

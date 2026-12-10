@@ -41,6 +41,7 @@ pub struct RouteChart {
     pub current: Option<SurveyPoint>,
     pub planned: Arc<[SurveyPoint]>,
     pub season: Season,
+    pub partial: bool,
 }
 
 #[derive(Default)]
@@ -62,6 +63,7 @@ struct Scan {
     ready: u64,
     stable: Option<(MapView, u64, u64)>,
     board: Option<Arc<MapView>>,
+    terminal: Option<Arc<MapView>>,
     swipes: u8,
     rescans: usize,
     last_advance: u16,
@@ -111,6 +113,7 @@ impl Scan {
 struct Guide {
     board: Arc<MapView>,
     current: SurveyPoint,
+    partial: bool,
     // Rows reachable from the last verified position after a confirmed departure.
     // Keep the graph while local decisions advance through temporarily unreadable views.
     candidates: Option<BTreeSet<SurveyPoint>>,
@@ -119,6 +122,17 @@ struct Guide {
 }
 
 impl Guide {
+    fn from_board(board: Arc<MapView>, partial: bool) -> Option<Self> {
+        Some(Self {
+            current: board.start?,
+            board,
+            partial,
+            candidates: None,
+            crossing: None,
+            planned: Arc::default(),
+        })
+    }
+
     fn chart_current(&self) -> Option<SurveyPoint> {
         let current = self.candidates.is_none().then_some(self.current);
         let Some(crossing) = self
@@ -165,6 +179,7 @@ impl SurveyRuntime {
         let scan = self.scan.take().map(|mut scan| {
             // If the survey owns an open map, return via the verified close control.
             scan.closing = true;
+            scan.terminal = None;
             scan
         });
         *self = Self {
@@ -180,6 +195,7 @@ impl SurveyRuntime {
                 current: guide.chart_current(),
                 planned: Arc::clone(&guide.planned),
                 season: Season::Unspecified,
+                partial: guide.partial,
             });
         }
         let board = self.verified_prefix.as_ref()?;
@@ -188,6 +204,7 @@ impl SurveyRuntime {
             current: self.scan.as_ref().and(board.start),
             planned: Arc::default(),
             season: Season::Unspecified,
+            partial: false,
         })
     }
 
@@ -202,11 +219,19 @@ impl SurveyRuntime {
         else {
             return false;
         };
-        self.guide = None;
-        self.status(
-            RouteDecisionState::Fallback,
-            "扫图结束，关闭位置未核实；交还当前画面的安全恢复",
-        );
+        if disabled {
+            self.guide = None;
+        } else if self.guide.is_none() {
+            self.guide = scan
+                .terminal
+                .and_then(|board| Guide::from_board(board, true));
+        }
+        let reason = if self.guide.is_some() {
+            "关闭位置未核实，先安全返回，保留已核实的路线"
+        } else {
+            "扫图结束，关闭位置未核实；交还当前画面的安全恢复"
+        };
+        self.status(RouteDecisionState::Fallback, reason);
         scan.opened
     }
 
@@ -339,6 +364,7 @@ impl SurveyRuntime {
                 ready: ctx.now_ms.saturating_add(600),
                 stable: None,
                 board: None,
+                terminal: None,
                 swipes: 0,
                 rescans: 0,
                 last_advance: PAN_WIDTH,
@@ -366,7 +392,7 @@ impl SurveyRuntime {
         let mut rerouted = false;
         if let Some(candidates) = &guide.candidates {
             let mut located = candidates.iter().copied().filter(|&point| {
-                matches_position(&guide.board, point, evidence, origin)
+                matches_position(&guide.board, point, evidence, origin, guide.partial)
                     || (point.1 == origin.row() && guide.board.boss_from.contains(&point))
             });
             let Some(actual) = located.next().filter(|_| located.next().is_none()) else {
@@ -387,7 +413,7 @@ impl SurveyRuntime {
             );
             return None;
         }
-        if !matches_position(&guide.board, guide.current, evidence, origin) {
+        if !matches_position(&guide.board, guide.current, evidence, origin, guide.partial) {
             // Keep the reference point while the compact-map animation is settling.
             guide.planned = Arc::default();
             self.status(
@@ -486,6 +512,16 @@ impl SurveyRuntime {
                 node_name(first),
                 node_name(first)
             );
+            if let Some(alternative) = plan
+                .first_choice_counts
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| *index + 1 != usize::from(plan.steps[0].point.1))
+                .filter_map(|(_, count)| *count)
+                .max()
+            {
+                reason.push_str(&format!("其他已核实分支最多 {alternative} 处。"));
+            }
         } else if signals.node_order.is_some() && target_rewards_first {
             reason = format!("已启用目标奖励优先。{reason}");
         }
@@ -513,6 +549,9 @@ impl SurveyRuntime {
                 }
             }
         }
+        if guide.partial {
+            reason = format!("仅在已核实通往首领的分支中规划。{reason}");
+        }
         self.decision = Some(RouteDecision {
             state: RouteDecisionState::Following,
             reason: if rerouted {
@@ -537,9 +576,19 @@ impl SurveyRuntime {
         scan.opened = true;
         let expired = ctx.now_ms.saturating_sub(scan.started) >= SCAN_LIMIT_MS;
         if scan.closing || expired {
+            if self.guide.is_none() {
+                self.guide = scan
+                    .terminal
+                    .take()
+                    .and_then(|board| Guide::from_board(board, true));
+            }
             let reason = if expired && !scan.closing {
                 let verified = scan.board.as_ref().map_or(0, |board| board.columns.len());
-                format!("扫图超时，已核实 {verified} 列，继续按当前分路选择")
+                if self.guide.is_some() {
+                    "扫图超时，保留已核实通往首领的路线".to_owned()
+                } else {
+                    format!("扫图超时，已核实 {verified} 列，继续按当前分路选择")
+                }
             } else {
                 "结束扫图，继续按当前分路选择".to_owned()
             };
@@ -592,13 +641,7 @@ impl SurveyRuntime {
             && let Some(start) = board.start
             && connected_region(board, start)
         {
-            self.guide = Some(Guide {
-                board: Arc::new(joined.expect("joined board")),
-                current: start,
-                candidates: None,
-                crossing: None,
-                planned: Arc::default(),
-            });
+            self.guide = Guide::from_board(Arc::new(joined.expect("joined board")), false);
             scan.closing = true;
             self.verified_prefix = None;
             self.status(
@@ -611,6 +654,12 @@ impl SurveyRuntime {
             let problem = if let Some(board) = joined {
                 let columns = board.columns.len();
                 if !board.boss_from.is_empty() {
+                    let reaches_boss = board.start.is_some_and(|start| {
+                        board
+                            .plan(start, RouteWeights([0.0; 8]), None, false)
+                            .is_some()
+                    });
+                    scan.terminal = reaches_boss.then(|| Arc::new(board));
                     format!("已读到首领和 {columns} 列，但有分支未验证连通")
                 } else if exhausted {
                     format!("已核实 {columns} 列，滑动次数用完，仍未读到首领")
@@ -656,10 +705,22 @@ impl SurveyRuntime {
                 return Some(decision);
             }
             scan.closing = true;
-            self.status(
-                RouteDecisionState::Fallback,
-                &format!("{problem}，继续按当前分路选择"),
-            );
+            self.guide = scan
+                .terminal
+                .take()
+                .and_then(|board| Guide::from_board(board, true));
+            if self.guide.is_some() {
+                self.verified_prefix = None;
+                self.status(
+                    RouteDecisionState::Scanning,
+                    "保留已核实通往首领的路线，其他分支未读全",
+                );
+            } else {
+                self.status(
+                    RouteDecisionState::Fallback,
+                    &format!("{problem}，继续按当前分路选择"),
+                );
+            }
         }
         Some(map_tap([104, 670], PageId::Route))
     }
@@ -717,10 +778,16 @@ impl SurveyRuntime {
         });
         if target.is_none() {
             guide.planned = Arc::default();
-            self.status(
-                RouteDecisionState::Fallback,
-                "按当前分路选择，保留已核实的地图",
-            );
+            if self
+                .decision
+                .as_ref()
+                .is_none_or(|decision| decision.state != RouteDecisionState::Fallback)
+            {
+                self.status(
+                    RouteDecisionState::Fallback,
+                    "按当前分路选择，保留已核实的地图",
+                );
+            }
         }
     }
 
@@ -749,7 +816,6 @@ impl SurveyRuntime {
 
     fn release_unread_close(&mut self, reason: &str) {
         self.scan = None;
-        self.guide = None;
         self.status(
             RouteDecisionState::Fallback,
             &format!("{reason}；关闭按钮未核实，交由国服前台核验返回"),
@@ -812,20 +878,26 @@ fn matches_position(
     point: SurveyPoint,
     live: &MapEvidence,
     origin: NodePosition,
+    partial: bool,
 ) -> bool {
     point.1 == origin.row()
         && board.links.get(&point).is_some_and(|expected| {
-            (1..=5).all(|row| {
-                let next = NodePosition::new(row, origin.column() + 1).expect("compact map rows");
-                let target = (point.0 + 1, row);
-                let linked = expected.contains(&target);
-                live.graph.link(origin, next) == Some(linked)
-                    && (!linked
+            (!partial || !expected.is_empty())
+                && (1..=5).all(|row| {
+                    let next =
+                        NodePosition::new(row, origin.column() + 1).expect("compact map rows");
+                    let target = (point.0 + 1, row);
+                    let linked = expected.contains(&target);
+                    (if partial && !linked {
+                        live.graph.link(origin, next).is_some()
+                    } else {
+                        live.graph.link(origin, next) == Some(linked)
+                    }) && (!linked
                         || board
                             .tile(target)
                             .zip(live.graph.tile(next))
                             .is_some_and(|(a, b)| a.kind.base_kind() == b.kind.base_kind()))
-            })
+                })
         })
 }
 
@@ -908,6 +980,7 @@ mod tests {
             guide: Some(Guide {
                 board: Arc::new(board),
                 current: start,
+                partial: false,
                 candidates: None,
                 crossing: None,
                 planned: Arc::default(),
@@ -973,6 +1046,96 @@ mod tests {
                 .is_none()
         );
         signals.planned_row
+    }
+
+    #[test]
+    fn survey_keeps_a_proven_route_to_the_boss_when_one_other_branch_is_unread() {
+        let start = compact_at(1, 2, &[(1, RouteNode::Battle), (5, RouteNode::Battle)]);
+        let mut terminal = (*guide_at_start().guide.take().unwrap().board).clone();
+        terminal.columns[1][2] = Some(MapTile {
+            kind: RouteNode::Elite,
+            reward: Default::default(),
+        });
+        for (reachable, exhausted) in [(true, true), (false, true), (true, false)] {
+            let mut terminal = terminal.clone();
+            if !reachable {
+                terminal.links.remove(&(2, 2));
+                terminal.links.remove(&(2, 4));
+            }
+            let mut prefix = terminal.clone();
+            prefix.boss_from.clear();
+            let mut runtime = SurveyRuntime::default();
+            assert!(
+                runtime
+                    .compact(
+                        &start.0,
+                        &start.1,
+                        Some(true),
+                        RouteWeights([1.0; 8]),
+                        &mut MapSignals::default(),
+                        false
+                    )
+                    .is_some()
+            );
+            let scan = runtime.scan.as_mut().unwrap();
+            scan.swipes = if exhausted { MAX_SWIPES } else { 2 };
+            scan.board = Some(Arc::new(prefix));
+            let expanded = |sequence, now_ms| RuleContext {
+                frame: FrameSnapshot::known(sequence, PageId::ExpandedMap),
+                now_ms,
+                ..start.0
+            };
+            runtime.expanded(&expanded(2, 1_700), Some(&terminal), true);
+            runtime.expanded(&expanded(3, 2_000), Some(&terminal), true);
+            let return_at = if exhausted {
+                2_250
+            } else {
+                SCAN_LIMIT_MS + 1_000
+            };
+            assert!(
+                matches!(runtime.expanded(&expanded(4, return_at), None, false),
+                Some(RuleDecision::Offer(spec)) if spec.input_command() == &InputCommand::Back)
+            );
+            assert_eq!(
+                runtime
+                    .chart()
+                    .is_some_and(|chart| chart.partial && chart.board.boss_point().is_some()),
+                reachable
+            );
+
+            let mut live = compact_at(
+                1,
+                2,
+                &[
+                    (1, RouteNode::Battle),
+                    (3, RouteNode::Elite),
+                    (5, RouteNode::Battle),
+                ],
+            );
+            assert_eq!(select_on_chart(&mut runtime, &live), reachable.then_some(1));
+            if reachable {
+                assert!(
+                    runtime
+                        .decision(PageId::Route)
+                        .unwrap()
+                        .reason
+                        .contains("仅在已核实")
+                );
+                let origin = live.1.origin().unwrap();
+                live.1
+                    .graph
+                    .set_link(origin, NodePosition::new(1, 2).unwrap(), Some(false));
+                assert_eq!(select_on_chart(&mut runtime, &live), None);
+                runtime.dispatched(&route_tap(1, RoutePick::Middle));
+                assert!(
+                    runtime
+                        .decision(PageId::Route)
+                        .unwrap()
+                        .reason
+                        .contains("暂未对上")
+                );
+            }
+        }
     }
 
     #[test]
@@ -1101,6 +1264,7 @@ mod tests {
                 2
             );
             assert!(decision.reason.contains("2 处商店"));
+            assert!(decision.reason.contains("其他已核实分支最多 1 处"));
         }
     }
 
@@ -1375,9 +1539,9 @@ mod tests {
         }
         live.graph.set_tile(top, Some(tile));
         live.graph.set_tile(bottom, Some(tile));
-        assert!(matches_position(&board, (0, 2), &live, origin));
+        assert!(matches_position(&board, (0, 2), &live, origin, false));
         assert_eq!(live_pick(&live, origin, 5), Some(RoutePick::Middle));
         live.graph.set_link(origin, bottom, None);
-        assert!(!matches_position(&board, (0, 2), &live, origin));
+        assert!(!matches_position(&board, (0, 2), &live, origin, false));
     }
 }
