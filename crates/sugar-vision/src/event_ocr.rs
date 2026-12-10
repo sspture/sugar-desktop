@@ -352,10 +352,9 @@ impl EventOcrCatalog {
             }
         });
         let Some(bound) = verified else {
-            if evidence.identity == EventIdentity::Ambiguous
-                && let Some(labels) = labels.as_deref()
+            if let Some(labels) = labels.as_deref()
                 && let Some(ordinal) =
-                    gallery_appraisal_choice(catalog, title.as_deref(), labels, &panels)
+                    gallery_appraisal_choice(catalog, title.as_deref(), folded, labels, &panels)
                 && evidence
                     .options
                     .get(ordinal - 1)
@@ -363,9 +362,10 @@ impl EventOcrCatalog {
             {
                 // The three reward branches share this board. Keep their reward
                 // identities unbound and let the actual reward page drive accounting.
+                evidence.identity = EventIdentity::Ambiguous;
                 evidence.verified_fixed_choice = Some(ordinal);
                 evidence.title = EventTitle::Verified;
-                evidence.name = title;
+                evidence.name = Some("渴望的品鉴".into());
                 evidence.options[ordinal - 1].label = Some(labels[ordinal - 1].clone());
                 review.issue = None;
                 evidence.text_review = Some(review);
@@ -737,6 +737,7 @@ fn labels_match(catalog: &Events, binding: &ChoiceBinding, panels: &[Option<Pane
 fn gallery_appraisal_choice(
     catalog: &Events,
     title: Option<&str>,
+    folded: bool,
     labels: &[String],
     panels: &[Option<PanelText>],
 ) -> Option<usize> {
@@ -745,7 +746,7 @@ fn gallery_appraisal_choice(
         "这是扭曲的神话",
         "这是辉煌崩落的残片",
     ];
-    if title != Some("渴望的品鉴")
+    if !matches!((title, folded), (Some("渴望的品鉴"), _) | (None, true))
         || labels != expected
         || panels.len() != 3
         || !panels.iter().all(|panel| {
@@ -757,25 +758,26 @@ fn gallery_appraisal_choice(
         return None;
     }
     let branches = catalog.events.iter().filter(|row| {
-        row["name"] == "渴望的品鉴"
-            && row["options"].as_array().is_some_and(|options| {
-                options.len() == 3
-                    && expected.iter().all(|label| {
-                        options.iter().any(|option| {
-                            option["text"]
-                                .as_str()
-                                .is_some_and(|text| option_label(text) == *label)
-                        })
+        row["options"].as_array().is_some_and(|options| {
+            options.len() == 3
+                && expected.iter().all(|label| {
+                    options.iter().any(|option| {
+                        option["text"]
+                            .as_str()
+                            .is_some_and(|text| option_label(text) == *label)
                     })
-            })
+                })
+        })
     });
     let mut known = BTreeSet::new();
     for branch in branches {
         let id = branch["id"].as_str()?;
-        if !matches!(
-            id,
-            "uk_402_s01_13b-1" | "uk_402_s01_13b-2" | "uk_402_s01_13b-3"
-        ) {
+        if branch["name"] != "渴望的品鉴"
+            || !matches!(
+                id,
+                "uk_402_s01_13b-1" | "uk_402_s01_13b-2" | "uk_402_s01_13b-3"
+            )
+        {
             return None;
         }
         let choices = branch["options"].as_array()?;
@@ -952,22 +954,35 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            gallery_appraisal_choice(&catalog, Some("渴望的品鉴"), &labels, &panels),
+            gallery_appraisal_choice(&catalog, Some("渴望的品鉴"), false, &labels, &panels),
             Some(3)
         );
         let mut reordered = labels.clone();
         reordered.swap(0, 1);
         assert_eq!(
-            gallery_appraisal_choice(&catalog, Some("渴望的品鉴"), &reordered, &panels),
+            gallery_appraisal_choice(&catalog, Some("渴望的品鉴"), false, &reordered, &panels),
             None
         );
         assert_eq!(
-            gallery_appraisal_choice(&catalog, None, &labels, &panels),
+            gallery_appraisal_choice(&catalog, None, false, &labels, &panels),
             None
         );
+        assert_eq!(
+            gallery_appraisal_choice(&catalog, None, true, &labels, &panels),
+            Some(3)
+        );
+        let mut unrelated = catalog.events[2].clone();
+        unrelated["id"] = json!("other-event");
+        unrelated["name"] = json!("不相同的事件");
+        catalog.events.push(unrelated);
+        assert_eq!(
+            gallery_appraisal_choice(&catalog, None, true, &labels, &panels),
+            None
+        );
+        catalog.events.pop();
         catalog.events[2]["options"][2]["outcomes"] = json!(["消耗水晶"]);
         assert_eq!(
-            gallery_appraisal_choice(&catalog, Some("渴望的品鉴"), &labels, &panels),
+            gallery_appraisal_choice(&catalog, Some("渴望的品鉴"), false, &labels, &panels),
             None
         );
     }

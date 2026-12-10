@@ -843,14 +843,13 @@ impl Engine {
             if self.has_actions() {
                 return EngineStep::Wait(WaitReason::BlockedTransaction);
             }
-            if matches!(reason, Recovery::ClearRecognition | Recovery::RecheckFrame)
-                && self.watchdog_due(self.last_progress, frame.flags.blank_flash)
-            {
+            if self.watchdog_due(self.last_progress, frame.flags.blank_flash) {
                 return self.watchdog(frame.flags.blank_flash);
             }
             return match reason {
                 Recovery::ClearRecognition | Recovery::RecheckFrame => Self::recheck(reason),
-                Recovery::StaticUnknown | Recovery::Watchdog => self.recover(reason),
+                Recovery::StaticUnknown => self.recover(reason),
+                Recovery::Watchdog => EngineStep::Wait(WaitReason::Idle),
             };
         }
         if let RuleDecision::Milestone(mark) = decision

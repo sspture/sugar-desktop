@@ -671,6 +671,121 @@ fn gallery_appraisal_replays_the_verified_fixed_choice_without_binding_a_reward_
     assert_eq!(choice.input, InputCommand::Tap(LogicalPoint::new(975, 575)));
 }
 
+#[test]
+#[ignore = "requires archived CN gallery event screens and official OCR"]
+fn gallery_appraisal_keeps_the_fixed_choice_when_the_title_folds_after_selecting() {
+    let mut observer = observer();
+    let compiled = compile(&mut observer, |v| {
+        v["values"]["c22"] = 1.into();
+        v["values"]["c23"] = 0.into();
+        v["values"]["c40"] = 8.into();
+    });
+    let goals = GoalLedger::new(compiled.goals);
+    for (index, (branch, name)) in [
+        (1, "渴望的品鉴_child-selected_45611687491c.png"),
+        (2, "渴望的品鉴_子阶段_扭曲神话选中_1b99b39ea13e.png"),
+        (3, "渴望的品鉴_child-selected_04201bbf42f8.png"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let pixels = fixture(&format!(
+            "事件/S3/渴望的品鉴/uk_402_s01_13b-{branch}/{name}"
+        ));
+        let frame = RgbaFrame::new(pixels.into_raw()).unwrap();
+        let seen = observer
+            .observe(&frame, (index + 1) as u64, &compiled.round, &goals)
+            .unwrap();
+        let event = &seen.rules.route.event;
+        assert_eq!(event.selected_ordinal, Some(2), "{name}");
+        assert_eq!(
+            event.verified_fixed_choice,
+            Some(3),
+            "{name}: {:?}",
+            event.text_review
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires the saved CN gallery screen, archived selected frames and official OCR"]
+fn gallery_appraisal_replays_selection_and_confirmation_on_the_same_board() {
+    use image::imageops::{crop_imm, replace};
+    use sugar_core::{InputCommand, LogicalPoint};
+
+    let unselected =
+        fixture("事件/S3/渴望的品鉴/uk_402_s01_13b-3/渴望的品鉴_child-unselected_b70a3479235d.png");
+    let middle =
+        fixture("事件/S3/渴望的品鉴/uk_402_s01_13b-3/渴望的品鉴_child-selected_04201bbf42f8.png");
+    let mut right = unselected.clone();
+    // The archived take selected the middle option. Move the real lifted
+    // frame to the right slot and retain that slot's real text.
+    replace(
+        &mut right,
+        &crop_imm(&middle, 472, 492, 320, 228).to_image(),
+        807,
+        492,
+    );
+    replace(
+        &mut right,
+        &crop_imm(&unselected, 830, 552, 288, 77).to_image(),
+        830,
+        507,
+    );
+
+    let mut observer = observer();
+    let compiled = compile(&mut observer, |v| {
+        v["values"]["c22"] = 1.into();
+        v["values"]["c23"] = 0.into();
+        v["values"]["c40"] = 8.into();
+    });
+    let mut round = Round::new(
+        compiled.engine,
+        compiled.round,
+        GoalLedger::new(compiled.goals),
+        0,
+    );
+    let mut sequence = 0;
+    let initial = play(
+        &mut observer,
+        &mut round,
+        unselected,
+        &mut sequence,
+        0,
+        ActionTag::EventChoice,
+    );
+    assert_eq!(
+        initial.input,
+        InputCommand::Tap(LogicalPoint::new(975, 575))
+    );
+    let observed = observer
+        .observe(
+            &RgbaFrame::new(right.clone().into_raw()).unwrap(),
+            sequence + 1,
+            &round.config,
+            &round.goals,
+        )
+        .unwrap();
+    assert_eq!(
+        observed.rules.route.event.selected_ordinal,
+        Some(3),
+        "{:?}",
+        observed.rules.route.event.text_review
+    );
+    let confirm = play(
+        &mut observer,
+        &mut round,
+        right,
+        &mut sequence,
+        1_000,
+        ActionTag::EventChoice,
+    );
+    assert_eq!(
+        confirm.input,
+        InputCommand::Tap(LogicalPoint::new(975, 683))
+    );
+}
+
 struct BlockedAdb(RgbaFrame);
 
 impl DeviceDriver for BlockedAdb {

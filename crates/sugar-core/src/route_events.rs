@@ -3,7 +3,8 @@ use crate::opening_neutral::NeutralRarity;
 use crate::reward_flow::{RewardPlan, RewardProof, TreasuryLayout, TreasuryWitness};
 use crate::{
     ActionSpec, ActionTag, BoardFingerprint, Completion, EngineStep, FrameSnapshot, GoalName,
-    LogicalPoint, PageId, PageVisit, PauseReason, Recovery, RuleContext, RuleDecision,
+    InputCommand, LogicalPoint, PageId, PageVisit, PauseReason, Recovery, RuleContext,
+    RuleDecision,
 };
 use std::collections::BTreeMap;
 
@@ -301,11 +302,13 @@ struct ReviewRetry {
     last: Option<(u64, u64)>,
     retries: u8,
     reason: &'static str,
+    back_requested: bool,
 }
 
 const REVIEW_LIMIT_MS: u64 = 4_500;
 const REVIEW_INTERVAL_MS: u64 = 500;
 const REVIEW_RETRIES: u8 = 3;
+const REVIEW_BACK_MS: u64 = 12_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum NeutralTransition {
@@ -853,6 +856,7 @@ impl RouteEvents {
     fn new_visit(&mut self, ctx: &RuleContext) {
         self.visit = Some(ctx.visit);
         self.began_ms = ctx.now_ms;
+        self.review_retry = None;
         self.rejected.clear();
         self.rejected_id = None;
         self.title_revealed = false;
@@ -931,12 +935,14 @@ impl RouteEvents {
             last: None,
             retries: 0,
             reason,
+            back_requested: false,
         });
         retry.reason = reason;
+        let elapsed = ctx.now_ms.saturating_sub(retry.started);
         let new_read = retry.last.is_none_or(|(sequence, last)| {
             ctx.frame.sequence > sequence && ctx.now_ms.saturating_sub(last) >= REVIEW_INTERVAL_MS
         });
-        let expired = ctx.now_ms.saturating_sub(retry.started) >= REVIEW_LIMIT_MS;
+        let expired = elapsed >= REVIEW_LIMIT_MS;
         if !expired && (!new_read || retry.retries < REVIEW_RETRIES) {
             if new_read {
                 retry.retries += 1;
@@ -963,7 +969,21 @@ impl RouteEvents {
                 None,
             );
         }
-        RuleDecision::Recover(Recovery::StaticUnknown)
+        if elapsed >= REVIEW_BACK_MS && !retry.back_requested {
+            retry.back_requested = true;
+            return RuleDecision::Offer(
+                ActionSpec::with_input(
+                    ActionTag::RecoveryBack,
+                    InputCommand::Back,
+                    Completion::SamePage,
+                )
+                .expect("valid event exit"),
+            );
+        }
+        if elapsed >= crate::engine::UNKNOWN_RESTART_MS {
+            return RuleDecision::Recover(Recovery::StaticUnknown);
+        }
+        RuleDecision::Idle
     }
 
     fn fallback(
@@ -1122,13 +1142,26 @@ impl RouteEvents {
             .selected
             .as_mut()
             .expect("an event selection is active");
+        if selected.kind == SelectionKind::VerifiedFixed
+            && (view.other_transaction_pending || ctx.has_suspended)
+        {
+            return RuleDecision::Idle;
+        }
         let same_catalog = selected.board.is_some()
             && selected.board == view.board
             && view.identity == EventIdentity::Verified
             && !view.partial;
         let same_verified_fixed = selected.kind == SelectionKind::VerifiedFixed
-            && view.verified_fixed_choice == Some(selected.ordinal)
-            && view.selected_ordinal == Some(selected.ordinal)
+            && (view.verified_fixed_choice == Some(selected.ordinal)
+                || view.verified_fixed_choice.is_none()
+                    && view.identity != EventIdentity::Verified
+                    && selected.titles.len() == layout
+                    && view.fallback_panels.len() == layout
+                    && selected
+                        .titles
+                        .iter()
+                        .zip(&view.fallback_panels)
+                        .all(|(old, new)| old.is_some() && *old == new.title))
             && !view.partial;
         if selected.layout != layout
             || view.selected == SelectionProof::ChangedBoard && !same_catalog
@@ -1189,6 +1222,7 @@ impl RouteEvents {
         }
         if !is_fixed
             && (view.selected != SelectionProof::Selected
+                || same_verified_fixed && view.selected_ordinal.is_none()
                 || view
                     .selected_ordinal
                     .is_some_and(|ordinal| ordinal != selected.ordinal)
@@ -1197,9 +1231,9 @@ impl RouteEvents {
             if elapsed < 1_500 {
                 return RuleDecision::Idle;
             }
-            if selected.kind == SelectionKind::OpeningGlyph
+            if (selected.kind == SelectionKind::OpeningGlyph && view.messenger
+                || same_verified_fixed && view.selected_ordinal.is_none())
                 && available == Some(true)
-                && view.messenger
                 && view.selected == SelectionProof::SameBoard
                 && !selected.retried
             {
@@ -1683,6 +1717,55 @@ mod neutral_event_tests {
                 should_confirm
             );
         }
+    }
+
+    #[test]
+    fn a_previously_verified_fixed_event_needs_only_unchanged_panels_and_the_raised_option() {
+        let mut events = RouteEvents::default();
+        let config = EventConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let initial = EventEvidence {
+            require_verified_options: true,
+            verified_fixed_choice: Some(3),
+            options: vec![
+                EventOption {
+                    available: Some(true),
+                    ..Default::default()
+                };
+                3
+            ],
+            fallback_panels: (1..=3)
+                .map(|id| FallbackPanel {
+                    title: Some(BoardFingerprint(id)),
+                    available: true,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            events.decide(&frame(PageId::Event, 1, 0), &config, &initial),
+            RuleDecision::Offer(_)
+        ));
+        let mut selected = EventEvidence {
+            verified_fixed_choice: None,
+            selected_ordinal: Some(3),
+            selected: SelectionProof::Selected,
+            ..initial
+        };
+        let original = selected.fallback_panels[0].title;
+        selected.fallback_panels[0].title = Some(BoardFingerprint(100));
+        assert_eq!(
+            events.decide(&frame(PageId::Event, 2, 650), &config, &selected),
+            RuleDecision::Idle
+        );
+        selected.fallback_panels[0].title = original;
+        assert!(
+            matches!(events.decide(&frame(PageId::Event,3,900),&config,&selected),RuleDecision::Offer(spec)
+            if spec.input_command()==&InputCommand::Tap(LogicalPoint::new(975,683)))
+        );
     }
 
     #[test]

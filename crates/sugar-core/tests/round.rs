@@ -90,7 +90,7 @@ fn opening_map_without_a_verified_close_releases_ownership_with_a_guarded_back()
 }
 
 #[test]
-fn a_conflicting_event_cannot_idle_past_its_own_review_budget() {
+fn a_conflicting_event_returns_before_it_can_restart() {
     use sugar_core::{Recovery, route_events::EventIdentity};
 
     let mut round = round();
@@ -106,7 +106,23 @@ fn a_conflicting_event_cannot_idle_past_its_own_review_budget() {
     for (seq, now) in [(1, 100), (2, 250), (3, 900)] {
         round.on_frame(now, event(seq), &observation);
     }
-    let result = round.on_frame(6_000, event(4), &observation);
+    let early = round.on_frame(6_000, event(4), &observation);
+    assert!(matches!(early.engine, EngineStep::Wait(_)), "{early:?}");
+    let back = round.on_frame(13_000, event(5), &observation);
+    let EngineStep::Act(action) = back.engine else {
+        panic!("expected a verified foreground back attempt: {back:?}");
+    };
+    assert_eq!(action.action, ActionTag::RecoveryBack);
+    round.control(
+        13_050,
+        EngineEvent::Delivery(action.attempt, DeliveryReport::Sent),
+    );
+    let before_restart = round.on_frame(50_000, event(6), &observation);
+    assert!(
+        matches!(before_restart.engine, EngineStep::Wait(_)),
+        "{before_restart:?}"
+    );
+    let result = round.on_frame(51_000, event(7), &observation);
     assert!(
         matches!(result.engine, EngineStep::Recover(recovery) if recovery.reason == Recovery::StaticUnknown && recovery.ticket.is_some()),
         "{result:?}"
@@ -130,6 +146,31 @@ fn recognition_recheck_does_not_short_circuit_the_engine_watchdog() {
     engine.on_frame(200, event(2), recheck);
     assert!(
         matches!(engine.on_frame(180_300, event(3), recheck), EngineStep::Recover(recovery) if recovery.reason == Recovery::Watchdog && recovery.ticket.is_some())
+    );
+}
+
+#[test]
+fn a_business_watchdog_request_cannot_restart_before_the_watchdog_deadline() {
+    use sugar_core::{Engine, Recovery, RuleDecision, Watchdog};
+
+    let mut engine = Engine::new(
+        EngineConfig {
+            watchdog: Watchdog::Recover,
+            ..Default::default()
+        },
+        0,
+    );
+    let frame = |seq| FrameSnapshot::known(seq, PageId::Shop);
+    let recover = |_| RuleDecision::Recover(Recovery::Watchdog);
+    engine.on_frame(100, frame(1), recover);
+    engine.on_frame(200, frame(2), recover);
+    assert!(matches!(
+        engine.on_frame(6_000, frame(3), recover),
+        EngineStep::Wait(_)
+    ));
+    assert!(
+        matches!(engine.on_frame(180_300, frame(4), recover), EngineStep::Recover(intent)
+        if intent.reason==Recovery::Watchdog && intent.ticket.is_some())
     );
 }
 

@@ -160,7 +160,7 @@ fn an_unverified_static_event_without_a_safe_exit_defers_to_recovery() {
     };
     let mut event = EventEvidence {
         identity: EventIdentity::Unknown,
-        title: EventTitle::OcrAttempted,
+        title: EventTitle::Unread,
         require_verified_options: true,
         fallback_panels: vec![
             FallbackPanel {
@@ -185,6 +185,18 @@ fn an_unverified_static_event_without_a_safe_exit_defers_to_recovery() {
     event.other_transaction_pending = false;
     assert_eq!(
         events.decide(&ctx(6, 6_001, 1, PageId::Event), &config, &event),
+        RuleDecision::Idle,
+    );
+    assert!(matches!(
+        events.decide(&ctx(7, 12_100, 1, PageId::Event), &config, &event),
+        RuleDecision::Offer(spec) if spec.tag() == ActionTag::RecoveryBack,
+    ));
+    assert_eq!(
+        events.decide(&ctx(8, 50_099, 1, PageId::Event), &config, &event),
+        RuleDecision::Idle,
+    );
+    assert_eq!(
+        events.decide(&ctx(9, 50_100, 1, PageId::Event), &config, &event),
         RuleDecision::Recover(sugar_core::Recovery::StaticUnknown),
     );
 }
