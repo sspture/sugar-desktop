@@ -1,12 +1,14 @@
 use crate::{
     ActionIntent, ActionSpec, ActionTag, AttemptId, BoardFingerprint, Completion, DeliveryReport,
-    FrameSnapshot, LogicalPoint, PageId, PageVisit, PauseReason, ReceiptEvidence, Recovery,
-    RuleContext, RuleDecision, TransactionId, is_interrupt_page,
+    FrameSnapshot, InputCommand, LogicalPoint, PageId, PageVisit, PauseReason, ReceiptEvidence,
+    Recovery, RuleContext, RuleDecision, TransactionId, is_interrupt_page,
 };
 
 const CONTINUE: LogicalPoint = LogicalPoint::new(1140, 659);
 const ESCAPE_MENU: LogicalPoint = LogicalPoint::new(1220, 41);
 const WAYPOINT_RETURN: LogicalPoint = LogicalPoint::new(56, 33);
+const STORAGE_DELETE_WAIT_MS: u64 = 3_000;
+const STORAGE_DELETE_ATTEMPTS: u8 = 2;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ClinicMode {
@@ -142,6 +144,7 @@ pub enum StorageDisposition {
 pub struct StorageObservation {
     /// Slot evidence in display order from the current confirmed screen.
     pub removable: [Option<bool>; 3],
+    pub delete_points: [Option<LogicalPoint>; 3],
     pub cultivation_slot: u8,
     pub qualified: bool,
     pub save_unqualified_clear: bool,
@@ -222,6 +225,34 @@ struct StorageReturn {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct StorageDeletion {
+    sent_at: u64,
+    attempts: u8,
+    absence: StorageAbsence,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StorageAbsence {
+    Unseen,
+    Seen(u64),
+    Confirmed,
+}
+
+impl StorageDeletion {
+    fn observe_absence(&mut self, absent: bool, sequence: u64) -> bool {
+        use StorageAbsence::*;
+        self.absence = match (absent, self.absence) {
+            (false, _) => Unseen,
+            (true, Confirmed) => Confirmed,
+            // A missing or incomplete frame cannot bridge two readings.
+            (true, Seen(previous)) if previous.checked_add(1) == Some(sequence) => Confirmed,
+            (true, _) => Seen(sequence),
+        };
+        self.absence == Confirmed
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Rollback {
     PopupPreference(Option<PageVisit>),
     EscapeRequest(bool),
@@ -235,6 +266,7 @@ enum Rollback {
     },
     Extra(Option<ExtraPayment>),
     Storage(Option<StorageReturn>),
+    StorageDelete(usize, Option<StorageDeletion>),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -302,6 +334,7 @@ pub struct CommonState {
     battle_vote: BattleVote,
     checkpoint_unread: Option<u64>,
     storage_unread: Option<u64>,
+    storage_deletions: [Option<StorageDeletion>; 3],
     popup_preference: Option<PageVisit>,
     escape_pending: bool,
     allow_treatment: bool,
@@ -368,6 +401,9 @@ impl CommonState {
             self.checkpoint_unread = None;
             self.storage_unread = None;
             if !is_interrupt_page(page) && !ctx.frame.flags.network_retry {
+                if page != PageId::StorageList {
+                    self.storage_deletions = [None; 3];
+                }
                 self.allow_treatment =
                     page == PageId::CollapseNotice && self.linked_page != Some(PageId::Waypoint50);
                 self.linked_page = Some(page);
@@ -546,6 +582,24 @@ impl CommonState {
                     at: ctx.now_ms,
                 });
             }
+            StorageDelete if ctx.frame.page == PageId::StorageList => {
+                if let InputCommand::Tap(point) = intent.input
+                    && let Some(index) = obs
+                        .storage
+                        .delete_points
+                        .iter()
+                        .position(|candidate| *candidate == Some(point))
+                {
+                    let previous = self.storage_deletions[index];
+                    self.rollback =
+                        Some((intent.attempt, Rollback::StorageDelete(index, previous)));
+                    self.storage_deletions[index] = Some(StorageDeletion {
+                        sent_at: ctx.now_ms,
+                        attempts: previous.map_or(1, |value| value.attempts.saturating_add(1)),
+                        absence: StorageAbsence::Unseen,
+                    });
+                }
+            }
             StorageContinue if ctx.frame.page == PageId::StorageList => {
                 self.rollback = Some((intent.attempt, Rollback::Storage(self.storage_return)));
                 self.storage_return = self.storage_offer.take();
@@ -578,6 +632,9 @@ impl CommonState {
                     }
                     Rollback::Extra(previous) => self.extra_payment = previous,
                     Rollback::Storage(previous) => self.storage_return = previous,
+                    Rollback::StorageDelete(index, previous) => {
+                        self.storage_deletions[index] = previous
+                    }
                 }
             }
         }
@@ -1275,7 +1332,7 @@ fn storage(
     obs: &CommonObservation,
     state: &mut CommonState,
 ) -> RuleDecision {
-    let evidence = obs.storage;
+    let mut evidence = obs.storage;
     let cultivation = usize::from(evidence.cultivation_slot);
     if cfg.debug && cultivation >= evidence.removable.len() {
         return hold();
@@ -1287,6 +1344,36 @@ fn storage(
     let keep = !(flow.failed || flow.aborted || flow.escape_seen || state.escape_requested)
         && (qualified
             || flow.result && (evidence.season_preferences_only || save_unqualified && clear));
+    // Without a verified cultivation index, no row may be assumed safe to delete.
+    let can_delete =
+        cultivation < evidence.removable.len() && !obs.modal.protected && !ctx.has_suspended;
+    for (slot, removable) in evidence.removable.iter_mut().enumerate() {
+        if keep && slot == cultivation {
+            continue;
+        }
+        if let Some(deletion) = &mut state.storage_deletions[slot] {
+            let absent = can_delete && *removable == Some(false);
+            if deletion.observe_absence(absent, ctx.frame.sequence) {
+                continue;
+            }
+            if ctx.now_ms.saturating_sub(deletion.sent_at) < STORAGE_DELETE_WAIT_MS {
+                return RuleDecision::Idle;
+            }
+            // An unconfirmed disappearance takes the existing unread fallback.
+            if *removable == Some(false) {
+                *removable = None;
+            }
+            if deletion.attempts >= STORAGE_DELETE_ATTEMPTS {
+                continue;
+            }
+        }
+        if can_delete
+            && *removable == Some(true)
+            && let Some(point) = evidence.delete_points[slot]
+        {
+            return tap(ActionTag::StorageDelete, point, Completion::SamePage);
+        }
+    }
     let mut disposition = StorageDisposition::Discard;
     if !cfg.debug {
         let target = evidence.removable.get(cultivation).copied().flatten();
@@ -1329,6 +1416,7 @@ fn storage(
                 match removable {
                     Some(false) => {}
                     Some(true) => return hold(),
+                    None if state.storage_deletions[slot].is_some() => return hold(),
                     None => return RuleDecision::Idle,
                 }
             }

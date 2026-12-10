@@ -1,4 +1,12 @@
-use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use sugar_core::{
     ActionIntent, ActionTag, AttemptId, DeliveryReport, EngineConfig, EngineEvent, EngineStep,
@@ -27,9 +35,10 @@ pub const CN_GAME_PACKAGE: &str = "com.tencent.czn";
 const MIN_FRAME_INTERVAL: Duration = Duration::from_millis(75);
 const MAX_INPUT_FRAME_AGE: Duration = Duration::from_millis(1_500);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Debug)]
 pub enum Control {
     Start,
+    StartConfigured(ConfiguredStart),
     Pause,
     Resume,
     StopRun,
@@ -42,7 +51,7 @@ pub enum Control {
 }
 
 impl Control {
-    fn interrupts_work(self) -> bool {
+    fn interrupts_work(&self) -> bool {
         matches!(self, Self::Pause | Self::StopRun | Self::Stop)
     }
 }
@@ -123,15 +132,58 @@ pub struct RunnerChannels {
     pub control: mpsc::Sender<Control>,
     pub status: watch::Receiver<RunStatus>,
     pub events: broadcast::Receiver<RunEvent>,
-    /// Latest configuration to consume on Start, while keeping the same device session.
-    pub start_config: watch::Sender<Option<Arc<RunConfiguration>>>,
 }
 
+#[derive(Debug)]
 pub struct RunConfiguration {
     pub engine: EngineConfig,
     pub rules: RoundConfig,
     pub goals: GoalLedger,
     pub vision: Config,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StartError {
+    TimedOut,
+    Unavailable,
+    NotIdle,
+    PendingReceipt,
+}
+
+#[derive(Debug)]
+pub struct ConfiguredStart {
+    configuration: Arc<RunConfiguration>,
+    deadline: Instant,
+    finalized: Arc<AtomicBool>,
+    reply: oneshot::Sender<Result<RunStatus, StartError>>,
+}
+
+/// Apply the saved configuration and start within one acknowledged request.
+pub async fn start_configured(
+    control: &mpsc::Sender<Control>,
+    configuration: Arc<RunConfiguration>,
+    wait: Duration,
+) -> Result<RunStatus, StartError> {
+    let deadline = Instant::now() + wait;
+    let (reply, mut response) = oneshot::channel();
+    let finalized = Arc::new(AtomicBool::new(false));
+    let request = Control::StartConfigured(ConfiguredStart {
+        configuration,
+        deadline,
+        finalized: Arc::clone(&finalized),
+        reply,
+    });
+    timeout_at(deadline, control.send(request))
+        .await
+        .map_err(|_| StartError::TimedOut)?
+        .map_err(|_| StartError::Unavailable)?;
+    let result = match timeout_at(deadline, &mut response).await {
+        Ok(result) => result,
+        // The actor has claimed the request and will acknowledge its synchronous commit.
+        Err(_) if finalized.swap(true, Ordering::AcqRel) => response.await,
+        Err(_) => return Err(StartError::TimedOut),
+    };
+    result.map_err(|_| StartError::Unavailable)?
 }
 
 pub type RecoveryFuture = Pin<Box<dyn Future<Output = bool> + Send>>;
@@ -151,7 +203,6 @@ impl<D: DeviceDriver, O: Observer> Runner<D, O> {
         let (status, status_rx) =
             watch::channel(status_from(&round, RunState::Idle, None, None, None, None));
         let (reader, requests) = mpsc::channel(1);
-        let (start_config_tx, start_config) = watch::channel(None);
         let now_base = round.engine.now_ms();
         let actor = Actor {
             driver,
@@ -159,7 +210,6 @@ impl<D: DeviceDriver, O: Observer> Runner<D, O> {
             observation_config: Arc::new(round.config.clone()),
             round,
             control,
-            start_config,
             status,
             events,
             started: Instant::now(),
@@ -189,7 +239,6 @@ impl<D: DeviceDriver, O: Observer> Runner<D, O> {
                 control: control_tx,
                 status: status_rx,
                 events: event_rx,
-                start_config: start_config_tx,
             },
         )
     }
@@ -248,6 +297,7 @@ enum ObserveRequest {
     Configure {
         config: Arc<RunConfiguration>,
         ready: oneshot::Sender<RoundConfig>,
+        activate: oneshot::Receiver<()>,
     },
     Read {
         image: RgbaFrame,
@@ -269,11 +319,19 @@ fn serve_observations<O: Observer>(mut observer: O, mut requests: mpsc::Receiver
     while let Some(request) = requests.blocking_recv() {
         match request {
             ObserveRequest::Clear => observer.clear(),
-            ObserveRequest::Configure { config, ready } => {
-                let mut rules = config.rules.clone();
-                observer.prepare(&mut rules);
-                observer.configure_vision(config.vision.clone());
-                let _ = ready.send(rules);
+            ObserveRequest::Configure {
+                config,
+                ready,
+                activate,
+            } => {
+                if !ready.is_closed() {
+                    let mut rules = config.rules.clone();
+                    observer.prepare(&mut rules);
+                    // A timed-out preparation must leave the current vision settings intact.
+                    if ready.send(rules).is_ok() && activate.blocking_recv().is_ok() {
+                        observer.configure_vision(config.vision.clone());
+                    }
+                }
             }
             ObserveRequest::Read {
                 image,
@@ -304,7 +362,6 @@ struct Actor<D> {
     observation_config: Arc<RoundConfig>,
     round: Round,
     control: mpsc::Receiver<Control>,
-    start_config: watch::Receiver<Option<Arc<RunConfiguration>>>,
     status: watch::Sender<RunStatus>,
     events: broadcast::Sender<RunEvent>,
     started: Instant,
@@ -376,19 +433,12 @@ impl<D: DeviceDriver> Actor<D> {
 
     async fn command(&mut self, control: Control) {
         match control {
+            Control::StartConfigured(request) => {
+                self.configure_start(request).await;
+                return;
+            }
             Control::Start if self.state == RunState::Idle => {
-                let config = self
-                    .start_config
-                    .has_changed()
-                    .unwrap_or(false)
-                    .then(|| self.start_config.borrow_and_update().clone())
-                    .flatten();
-                if let Some(config) = config {
-                    if !self.configure_start(config).await {
-                        return;
-                    }
-                    self.restart_on_start = false;
-                } else if self.restart_on_start {
+                if self.restart_on_start {
                     self.round.restart(self.now(), &self.initial_goals);
                     let _ = self.reader.try_send(ObserveRequest::Clear);
                     self.restart_on_start = false;
@@ -423,7 +473,7 @@ impl<D: DeviceDriver> Actor<D> {
                     trace.clear();
                 }
                 self.round.control(self.now(), EngineEvent::Pause);
-                self.restart_on_start = control == Control::StopRun;
+                self.restart_on_start = matches!(control, Control::StopRun);
                 self.state = if self.restart_on_start {
                     RunState::Idle
                 } else {
@@ -451,27 +501,65 @@ impl<D: DeviceDriver> Actor<D> {
         self.publish();
     }
 
-    async fn configure_start(&mut self, config: Arc<RunConfiguration>) -> bool {
+    async fn configure_start(&mut self, request: ConfiguredStart) {
+        let ConfiguredStart {
+            configuration: config,
+            deadline,
+            finalized,
+            mut reply,
+        } = request;
+        if self.state != RunState::Idle {
+            let _ = reply.send(Err(StartError::NotIdle));
+            return;
+        }
+        if Instant::now() >= deadline || reply.is_closed() {
+            let _ = reply.send(Err(StartError::TimedOut));
+            return;
+        }
         if self.round.engine.active_receipt_count() != 0 {
-            return false;
+            let _ = reply.send(Err(StartError::PendingReceipt));
+            return;
         }
         let (ready, configured) = oneshot::channel();
-        let request = ObserveRequest::Configure {
+        let (activate, activation) = oneshot::channel();
+        let prepare = ObserveRequest::Configure {
             config: Arc::clone(&config),
             ready,
+            activate: activation,
         };
-        if self.reader.send(request).await.is_err() {
-            return false;
+        let prepared = tokio::select! {
+            biased;
+            _ = reply.closed() => return,
+            result = timeout_at(deadline, async {
+                self.reader.send(prepare).await.map_err(|_| StartError::Unavailable)?;
+                configured.await.map_err(|_| StartError::Unavailable)
+            }) => result.unwrap_or(Err(StartError::TimedOut)),
+        };
+        let mut rules = match prepared {
+            Ok(rules) => rules,
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+        if reply.is_closed() || finalized.swap(true, Ordering::AcqRel) {
+            return;
         }
-        let Ok(mut rules) = configured.await else {
-            return false;
-        };
+        if Instant::now() >= deadline {
+            let _ = reply.send(Err(StartError::TimedOut));
+            return;
+        }
         rules.disable_route_survey = self.round.config.disable_route_survey;
-        if !self
-            .round
-            .restart_with_config(self.now(), config.engine, rules, config.goals.clone())
+        if activate.send(()).is_err()
+            || !self.round.restart_with_config(
+                self.now(),
+                config.engine,
+                rules,
+                config.goals.clone(),
+            )
         {
-            return false;
+            let _ = reply.send(Err(StartError::Unavailable));
+            return;
         }
         self.initial_goals = config.goals.clone();
         self.observation_config = Arc::new(self.round.config.clone());
@@ -479,7 +567,10 @@ impl<D: DeviceDriver> Actor<D> {
         self.image = None;
         self.frame_ms = None;
         self.captured_at = None;
-        true
+        self.restart_on_start = false;
+        self.state = RunState::Running;
+        self.publish();
+        let _ = reply.send(Ok(self.status.borrow().clone()));
     }
 
     async fn run(&mut self) {
@@ -489,7 +580,7 @@ impl<D: DeviceDriver> Actor<D> {
             if refresh_only {
                 let command = self.control.recv().await.unwrap_or(Control::Stop);
                 due = Instant::now();
-                if command != Control::RefreshFrame {
+                if !matches!(command, Control::RefreshFrame) {
                     self.command(command).await;
                     continue;
                 }
@@ -1179,6 +1270,117 @@ mod tests {
             }),
             0,
         )
+    }
+
+    struct BlockFirstFrame {
+        started: Option<oneshot::Sender<()>>,
+        release: std::sync::mpsc::Receiver<()>,
+        configured: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Observer for BlockFirstFrame {
+        fn clear(&mut self) {}
+
+        fn configure_vision(&mut self, _: Config) {
+            self.configured.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn observe(
+            &mut self,
+            _: &RgbaFrame,
+            sequence: u64,
+            _: &RoundConfig,
+            _: &GoalLedger,
+        ) -> anyhow::Result<ObservedFrame> {
+            if let Some(started) = self.started.take() {
+                started.send(()).unwrap();
+                self.release.recv_timeout(Duration::from_secs(3)).unwrap();
+            }
+            Ok(ObservedFrame {
+                diagnosis: Diagnosis {
+                    frame: FrameSnapshot::unknown(sequence, None),
+                    source_size: [1280, 720],
+                    proof: None,
+                    missing: Vec::new(),
+                    input_rotation: None,
+                    ocr_available: false,
+                    evidence: None,
+                    last_decision: None,
+                    timing: None,
+                },
+                rules: RoundObservation::default(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn configured_start_timeout_cannot_restart_a_stopped_run() {
+        let (started, observing) = oneshot::channel();
+        let (unblock, release) = std::sync::mpsc::channel();
+        let configured = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let image = RgbaFrame::new(vec![0; sugar_vision::FRAME_BYTES]).unwrap();
+        let driver = ReplayDriver::new(vec![image; 4], None).with_simulated_delivery([]);
+        let (runner, mut channels) = Runner::new(
+            TimedDriver::new(driver, Duration::from_secs(1)),
+            BlockFirstFrame {
+                started: Some(started),
+                release,
+                configured: Arc::clone(&configured),
+            },
+            round(),
+        );
+        let actor = tokio::spawn(runner.run());
+        channels.control.send(Control::Start).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), observing)
+            .await
+            .unwrap()
+            .unwrap();
+        channels.control.send(Control::StopRun).await.unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            channels.status.wait_for(|s| s.state == RunState::Idle),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let next = round();
+        let config = Arc::new(RunConfiguration {
+            engine: EngineConfig::default(),
+            rules: next.config,
+            goals: next.goals,
+            vision: Config::default(),
+        });
+        assert!(matches!(
+            start_configured(
+                &channels.control,
+                Arc::clone(&config),
+                Duration::from_millis(40)
+            )
+            .await,
+            Err(StartError::TimedOut)
+        ));
+        unblock.send(()).unwrap();
+        channels.control.send(Control::RefreshFrame).await.unwrap();
+        let state = tokio::time::timeout(
+            Duration::from_secs(1),
+            channels
+                .status
+                .wait_for(|s| s.diagnosis.is_some() || s.state == RunState::Running),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .state;
+        assert_eq!(state, RunState::Idle);
+        assert_eq!(configured.load(Ordering::Relaxed), 0);
+
+        let started = start_configured(&channels.control, config, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(started.state, RunState::Running);
+        channels.control.send(Control::Stop).await.unwrap();
+        actor.await.unwrap();
     }
 
     #[tokio::test]

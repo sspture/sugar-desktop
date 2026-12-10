@@ -44,6 +44,172 @@ fn sent(round: &mut Round, now: u64, intent: &ActionIntent) {
 }
 
 #[test]
+fn storage_checks_unwanted_slots_before_continuing() {
+    let mut round = run(RoundConfig::default(), Vec::new());
+    let mut view = RoundObservation::default();
+    view.common.storage.qualified = true;
+    view.common.storage.cultivation_slot = 1;
+    view.common.storage.removable = [Some(true); 3];
+    let points = [
+        LogicalPoint::new(427, 583),
+        LogicalPoint::new(834, 583),
+        LogicalPoint::new(1238, 583),
+    ];
+    view.common.storage.delete_points = points.map(Some);
+    let storage = |sequence| frame(sequence, PageId::StorageList, None);
+    round.on_frame(100, storage(1), &view);
+    let first = tap(
+        round.on_frame(200, storage(2), &view).engine,
+        ActionTag::StorageDelete,
+    );
+    assert_eq!(first.input, InputCommand::Tap(points[0]));
+    round.control(
+        210,
+        EngineEvent::Delivery(first.attempt, DeliveryReport::NotSent),
+    );
+    let retry = tap(
+        round.on_frame(1100, storage(3), &view).engine,
+        ActionTag::StorageDelete,
+    );
+    assert_eq!(retry.input, InputCommand::Tap(points[0]));
+    round.control(
+        1110,
+        EngineEvent::Delivery(retry.attempt, DeliveryReport::DeliveryUnknown),
+    );
+    assert!(matches!(
+        round.on_frame(1800, storage(4), &view).engine,
+        EngineStep::Wait(_)
+    ));
+
+    view.common.storage.removable[0] = Some(false);
+    assert!(matches!(
+        round.on_frame(2200, storage(5), &view).engine,
+        EngineStep::Wait(_)
+    ));
+    let last = tap(
+        round.on_frame(2300, storage(6), &view).engine,
+        ActionTag::StorageDelete,
+    );
+    assert_eq!(last.input, InputCommand::Tap(points[2]));
+    sent(&mut round, 2310, &last);
+    view.common.storage.removable[2] = Some(false);
+    assert!(matches!(
+        round.on_frame(3100, storage(7), &view).engine,
+        EngineStep::Wait(_)
+    ));
+    tap(
+        round.on_frame(3200, storage(8), &view).engine,
+        ActionTag::StorageContinue,
+    );
+}
+
+#[test]
+fn storage_continue_requires_consecutive_fresh_absence() {
+    let mut round = run(RoundConfig::default(), Vec::new());
+    let mut view = storage_with_unwanted_slot();
+    let storage = |sequence| frame(sequence, PageId::StorageList, None);
+    round.on_frame(100, storage(1), &view);
+    let deletion = tap(
+        round.on_frame(200, storage(2), &view).engine,
+        ActionTag::StorageDelete,
+    );
+    round.control(
+        210,
+        EngineEvent::Delivery(deletion.attempt, DeliveryReport::DeliveryUnknown),
+    );
+
+    for (time, sequence, removable) in [
+        (1100, 3, Some(false)),
+        (1150, 3, Some(false)), // A repeated frame is not a second reading.
+        (1220, 4, Some(true)),
+        (1300, 5, Some(false)),
+        (1400, 6, None),
+        (1500, 7, Some(false)),
+    ] {
+        view.common.storage.removable[0] = removable;
+        assert!(matches!(
+            round.on_frame(time, storage(sequence), &view).engine,
+            EngineStep::Wait(_)
+        ));
+    }
+    assert!(matches!(
+        round
+            .on_frame(1600, FrameSnapshot::unknown(8, None), &view)
+            .engine,
+        EngineStep::Wait(_)
+    ));
+    assert!(matches!(
+        round.on_frame(1700, storage(9), &view).engine,
+        EngineStep::Wait(_)
+    ));
+    tap(
+        round.on_frame(1800, storage(10), &view).engine,
+        ActionTag::StorageContinue,
+    );
+}
+
+fn storage_with_unwanted_slot() -> RoundObservation {
+    let mut view = RoundObservation::default();
+    view.common.storage.qualified = true;
+    view.common.storage.cultivation_slot = 1;
+    view.common.storage.removable = [Some(true), Some(true), Some(false)];
+    view.common.storage.delete_points[0] = Some(LogicalPoint::new(427, 583));
+    view
+}
+
+#[test]
+fn storage_delete_has_a_bounded_fallback_for_an_unread_slot() {
+    use sugar_core::{Engine, RunMode};
+
+    for mode in [RunMode::Formal, RunMode::Debug] {
+        let mut round = run(RoundConfig::default(), Vec::new());
+        round.config.common.debug = mode == RunMode::Debug;
+        round.engine = Engine::new(
+            EngineConfig {
+                mode,
+                ..EngineConfig::default()
+            },
+            0,
+        );
+        let mut view = storage_with_unwanted_slot();
+        let storage = |sequence| frame(sequence, PageId::StorageList, None);
+        round.on_frame(100, storage(1), &view);
+        let first = tap(
+            round.on_frame(200, storage(2), &view).engine,
+            ActionTag::StorageDelete,
+        );
+        round.control(
+            210,
+            EngineEvent::Delivery(first.attempt, DeliveryReport::DeliveryUnknown),
+        );
+        let second = tap(
+            round.on_frame(3300, storage(3), &view).engine,
+            ActionTag::StorageDelete,
+        );
+        assert_eq!(first.input, second.input);
+        round.control(
+            3310,
+            EngineEvent::Delivery(second.attempt, DeliveryReport::TimedOut),
+        );
+
+        view.common.storage.removable[0] = None;
+        assert!(matches!(
+            round.on_frame(3900, storage(4), &view).engine,
+            EngineStep::Wait(_)
+        ));
+        let fallback = round.on_frame(6400, storage(5), &view).engine;
+        if mode == RunMode::Formal {
+            tap(fallback, ActionTag::StorageContinue);
+        } else {
+            assert_eq!(
+                fallback,
+                EngineStep::HoldForUser(PauseReason::ActionNeedsUser)
+            );
+        }
+    }
+}
+
+#[test]
 fn paid_card_credits_only_after_verified_return_to_shop() {
     let mut cfg = RoundConfig::default();
     cfg.recipient.enabled = true;
@@ -109,6 +275,7 @@ fn scoped_shop_refresh_returns_its_original_receipt() {
     }; 5];
     shop.route.shop.refresh_available = Some(true);
     shop.route.shop.refresh_price = Some(RefreshPrice::Paid);
+    shop.route.shop.credits = Some(1000);
     round.on_frame(100, frame(1, PageId::Shop, None), &shop);
     round.on_frame(200, frame(2, PageId::Shop, None), &shop);
     let open = tap(
@@ -131,8 +298,28 @@ fn scoped_shop_refresh_returns_its_original_receipt() {
     );
     sent(&mut round, 1790, &confirmed);
     round.on_frame(1900, frame(8, PageId::Shop, None), &shop);
+    assert!(matches!(
+        round
+            .on_frame(2000, frame(9, PageId::Shop, None), &shop)
+            .engine,
+        EngineStep::Wait(_)
+    ));
+    assert!(round.routes.shop.payment_pending());
+    shop.route.shop.credits = Some(950);
+    assert!(matches!(
+        round
+            .on_frame(2100, frame(10, PageId::Shop, None), &shop)
+            .engine,
+        EngineStep::Wait(_)
+    ));
+    assert!(matches!(
+        round
+            .on_frame(2150, frame(10, PageId::Shop, None), &shop)
+            .engine,
+        EngineStep::Wait(WaitReason::StaleInput)
+    ));
     assert!(
-        matches!(round.on_frame(2000,frame(9,PageId::Shop,None),&shop).engine,
+        matches!(round.on_frame(2200,frame(11,PageId::Shop,None),&shop).engine,
         EngineStep::Collected(receipt) if receipt.action==ActionTag::ShopRefreshConfirm && Some(receipt.transaction)==confirmed.transaction)
     );
     assert!(!round.routes.shop.payment_pending());

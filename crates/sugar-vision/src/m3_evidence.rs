@@ -1,7 +1,7 @@
 //! M3-A evidence from the existing RGBA Reader. Business context stays with the caller.
 use crate::{
-    Config, Glyph, OcrProbe, OcrProvider, OcrResult, Pixels, Recognition, Recognizer, Rect,
-    RgbaFrame, item_ocr::ItemReader, safety::gold_flash_read,
+    Config, Glyph, GridModels, OcrProbe, OcrProvider, OcrResult, Pixels, Recognition, Recognizer,
+    Rect, RgbaFrame, item_ocr::ItemReader, safety::gold_flash_read,
 };
 #[path = "event_ocr.rs"]
 mod event_ocr;
@@ -24,7 +24,7 @@ use sugar_core::{
     route_handlers::{GearRouteProfile, GearRouteProfiles},
     route_map::FloorProgress,
     route_safety::GoldFlash,
-    route_shop::{RefreshPrice, ShelfCategory, ShelfMargin},
+    route_shop::{Match, RefreshPrice, ShelfCategory, ShelfMargin, ShopItem},
     rules_common::{CheckpointObservation, ExtraRewardView, NoticeKind, ResultOutcome, StorySide},
 };
 
@@ -668,12 +668,15 @@ impl Recognizer<'_> {
                         .get("存储数据项判XY")
                         .and_then(Value::as_array)
                 {
-                    for (slot, row) in common.storage.removable.iter_mut().zip(rows) {
-                        if let Ok(point) = serde_json::from_value::<[i32; 2]>(row.clone()) {
-                            *slot = eval
-                                .probe("判据_存储数据可删除", &point)
-                                .map(|value| value == 1);
-                        }
+                    for (index, row) in rows.iter().take(common.storage.removable.len()).enumerate()
+                    {
+                        let Ok(point) = serde_json::from_value::<[i32; 2]>(row.clone()) else {
+                            continue;
+                        };
+                        common.storage.removable[index] = eval
+                            .probe("判据_存储数据可删除", &point)
+                            .map(|value| value == 1);
+                        common.storage.delete_points[index] = storage_delete_point(point);
                     }
                 }
             }
@@ -746,6 +749,27 @@ impl Recognizer<'_> {
                             _ => ShelfMargin::Unavailable,
                         });
                 }
+                if config.season == Some(3)
+                    && let Some(Asset::Reference(reference)) =
+                        self.rule_assets().entries.get("reference.json")
+                    && let Some(rune_areas) =
+                        reference.data.get("德朗刻符渲区").and_then(Value::as_array)
+                {
+                    for (item, area) in shelf.items.iter_mut().zip(rune_areas) {
+                        if item.category == Some(ShelfCategory::Gear)
+                            && item.margin == Some(ShelfMargin::Available)
+                            && let Ok([[top, bottom], [left, right]]) =
+                                serde_json::from_value::<[[i32; 2]; 2]>(area.clone())
+                        {
+                            item.engraving = Some(shop_engraving(
+                                pixels,
+                                self.rule_models(),
+                                [top, bottom, left, right],
+                                config.locale.as_deref(),
+                            ));
+                        }
+                    }
+                }
                 if let Some(items) = items {
                     let centers = [145, 395, 645, 895, 1145];
                     let heights = [464, 484, 496, 484, 464];
@@ -763,6 +787,9 @@ impl Recognizer<'_> {
                             ShelfCategory::Other => None,
                         }
                     });
+                    if observation.known && !observation.incomplete && !flag("networkRetry") {
+                        shelf.stock = shop_stock(&shelf.items, &out.shop_item_names);
+                    }
                 }
                 shelf.refresh_available = pixels
                     .crop(Rect {
@@ -871,6 +898,157 @@ impl Recognizer<'_> {
             _ => {}
         }
         out
+    }
+}
+
+fn storage_delete_point([y, x]: [i32; 2]) -> Option<LogicalPoint> {
+    if !(0..709).contains(&y) || !(0..1238).contains(&x) {
+        return None;
+    }
+    // The reference stores portrait coordinates; output a logical landscape tap.
+    Some(LogicalPoint::new((x + 42) as u16, (719 - (y + 11)) as u16))
+}
+
+fn shop_stock(items: &[ShopItem; 5], names: &[Option<GoalName>; 5]) -> Option<BoardFingerprint> {
+    let mut hash = Sha256::new();
+    for (item, name) in items.iter().zip(names) {
+        let category = match item.category? {
+            ShelfCategory::Card => 0,
+            ShelfCategory::Gear => 1,
+            ShelfCategory::Other => return None,
+        };
+        // Partial reads can lose or recover slots without a real stock change.
+        let name = name.as_ref()?.as_str();
+        if name.is_empty() {
+            return None;
+        }
+        hash.update([category]);
+        hash.update((name.len() as u64).to_le_bytes());
+        hash.update(name);
+    }
+    Some(fingerprint(hash.finalize().into()))
+}
+
+#[cfg(test)]
+mod shop_storage_tests {
+    use super::*;
+
+    #[test]
+    fn stock_identity_requires_every_ordered_slot_and_ignores_affordability() {
+        let mut items = [ShopItem {
+            category: Some(ShelfCategory::Gear),
+            margin: Some(ShelfMargin::Available),
+            ..ShopItem::default()
+        }; 5];
+        let mut names = ["ab", "c", "d", "e", "f"].map(|name| Some(GoalName::from(name)));
+        let stock = shop_stock(&items, &names).unwrap();
+
+        items[0].margin = Some(ShelfMargin::Unaffordable);
+        assert_eq!(shop_stock(&items, &names), Some(stock));
+
+        names.swap(0, 1);
+        assert_ne!(shop_stock(&items, &names), Some(stock));
+        names.swap(0, 1);
+        items[0].category = Some(ShelfCategory::Card);
+        assert_ne!(shop_stock(&items, &names), Some(stock));
+
+        items[0].category = Some(ShelfCategory::Other);
+        assert_eq!(shop_stock(&items, &names), None);
+        items[0].category = Some(ShelfCategory::Gear);
+        names[1] = None;
+        assert_eq!(shop_stock(&items, &names), None);
+    }
+
+    #[test]
+    fn storage_delete_coordinates_stay_in_their_three_slots() {
+        assert_eq!(
+            [[125, 385], [125, 792], [125, 1196]].map(storage_delete_point),
+            [427, 834, 1238].map(|x| Some(LogicalPoint::new(x, 583)))
+        );
+        assert_eq!(storage_delete_point([125, 1280]), None);
+    }
+
+    #[test]
+    #[ignore = "requires a local runtime ZIP, catalogs, and the original S3 shop frame"]
+    fn original_s3_shop_feeds_the_marked_slot_to_the_preview_rule() {
+        use sugar_core::{
+            ActionTag, FrameSnapshot, PageVisit, RuleContext, RuleDecision,
+            route_shop::{RouteShop, ShopConfig},
+        };
+
+        let local = |name| std::env::var_os(name).expect("local replay input is required");
+        let assets = Assets::load_runtime(local("SUGAR_REPLAY_RUNTIME")).unwrap();
+        let reader = Recognizer::new(&assets, None).unwrap();
+        let png = image::open(local("SUGAR_REPLAY_SHOP"))
+            .unwrap()
+            .into_rgba8();
+        let (width, height) = png.dimensions();
+        let frame = RgbaFrame::from_capture(png.into_raw(), width, height).unwrap();
+        let config = Config {
+            locale: Some("zh-CN".into()),
+            season: Some(3),
+            farming_mode: true,
+            ..Config::default()
+        };
+        let seen = reader.read(
+            &frame,
+            &mut crate::Session::default(),
+            &config,
+            &crate::StubOcr::default(),
+        );
+        assert_eq!(seen.frame.page_id, PageId::Shop.raw());
+        let shelf = reader.round_evidence(&frame, &config, &seen, 0).route.shop;
+        assert_eq!(shelf.items[0].engraving, Some(Match::No));
+        assert_eq!(shelf.items[2].engraving, Some(Match::Yes));
+
+        let context = RuleContext {
+            frame: FrameSnapshot::known(2, PageId::Shop),
+            visit: PageVisit(1),
+            now_ms: 1_000,
+            has_suspended: false,
+        };
+        let mut shop = RouteShop::default();
+        let settings = ShopConfig {
+            enabled: true,
+            engraving_target: true,
+            ..ShopConfig::default()
+        };
+        assert!(
+            matches!(shop.decide(&context, &settings, &shelf), RuleDecision::Offer(action) if action.tag() == ActionTag::ShopOpen)
+        );
+        assert_eq!(shop.choice().unwrap().index, 2);
+    }
+}
+
+fn shop_engraving(
+    pixels: Pixels<'_>,
+    models: &GridModels,
+    area @ [top, bottom, left, right]: [i32; 4],
+    locale: Option<&str>,
+) -> Match {
+    match models.identify("判据_装备刻符", pixels, area, locale) {
+        Some(("光刻" | "暗刻", _)) => Match::Yes,
+        Some(("■", _)) => {
+            let rect = Rect {
+                x: left,
+                y: 719 - bottom,
+                w: right - left + 1,
+                h: bottom - top + 1,
+            };
+            if let Some(crop) = pixels.crop(rect)
+                && (0..rect.h).all(|y| {
+                    (0..rect.w).all(|x| {
+                        let [r, g, b] = crop.rgb(x, y);
+                        (20..170).contains(&r.max(g).max(b))
+                    })
+                })
+            {
+                Match::No
+            } else {
+                Match::Unread
+            }
+        }
+        _ => Match::Unread,
     }
 }
 

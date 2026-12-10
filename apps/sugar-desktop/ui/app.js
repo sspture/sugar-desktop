@@ -27,7 +27,7 @@ const actionNames = {
   EventChoice: "选择事件选项", EventTitleReveal: "展开事件标题",
   EventFallbackConfirm: "确认当前事件选项", EventBadge: "选择事件奖励",
   BattleStart: "开始战斗", BattleCardChoice: "选择战斗卡牌", EnemyInfoClose: "关闭怪物简介",
-  StoryContinue: "继续剧情", OpenSafetyShop: "进入安全区商店", ShopOpen: "打开商店",
+  StoryContinue: "继续剧情", OpenSafetyShop: "进入安全区商店", ShopOpen: "查看货架商品",
   LeaveShop: "离开商店", SafetySkip: "离开安全区", SafetyMeditation: "冥想",
   CloseNotice: "关闭提示", CloseAnnouncement: "关闭公告", CloseCardDetail: "关闭卡牌详情",
   DismissModal: "处理确认弹窗", PopupPreference: "设置不再显示",
@@ -37,7 +37,7 @@ const actionNames = {
   ExtraRewardCancel: "取消额外奖励", ClinicCancel: "取消金币治疗",
   CrystalCancel: "取消水晶消费", DiceCancel: "取消重掷", DiceContinue: "继续骰子结果",
   SettlementContinue: "继续结算", CheckpointConfirm: "继续检查点结算",
-  ExplorationResultContinue: "继续探索结果", StorageContinue: "处理存储数据",
+  ExplorationResultContinue: "继续探索结果", StorageContinue: "处理存储数据", StorageDelete: "删除本轮未保留存档",
   Scroll: "滚动列表", HoldSwipe: "滑动列表", Reconnect: "断线重连", RecoveryBack: "尝试返回",
 };
 const deliveryNames = {

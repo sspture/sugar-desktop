@@ -361,11 +361,20 @@ impl Round {
                 _ => None,
             };
         }
+        let shop_receipt = (now_ms >= self.engine.now_ms())
+            .then(|| self.routes.receipt(frame, &original.route))
+            .flatten();
+        if frame
+            .receipt
+            .is_some_and(|receipt| receipt.action == crate::ActionTag::ShopRefreshConfirm)
+        {
+            frame.receipt = None;
+        }
         if frame.receipt.is_none() {
             frame.receipt = self
                 .common
                 .receipt_evidence(frame, &original.common)
-                .or_else(|| self.routes.receipt(frame));
+                .or(shop_receipt);
         }
         let mut prepared = None;
         let mut undo = None;
@@ -1203,7 +1212,7 @@ impl Round {
         expired: bool,
     ) {
         self.common.cancel_transaction(id);
-        self.routes.shop.cancel_transaction(id);
+        self.routes.shop.retire_refresh(id, expired);
         if let Some((token, visit)) = owned {
             self.power.ack(token);
             if expired {

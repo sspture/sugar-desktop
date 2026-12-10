@@ -30,6 +30,90 @@ fn context(
     }
 }
 
+#[test]
+fn shop_previews_affordable_gear_with_unread_engraving_before_refreshing() {
+    let mut shop = RouteShop::default();
+    let config = ShopConfig {
+        enabled: true,
+        engraving_target: true,
+        ..ShopConfig::default()
+    };
+    let other = ShopItem {
+        category: Some(ShelfCategory::Other),
+        ..ShopItem::default()
+    };
+    let mut view = ShopEvidence {
+        items: [other; 5],
+        refresh_price: Some(RefreshPrice::Free),
+        refresh_available: Some(true),
+        ..ShopEvidence::default()
+    };
+    view.items[0] = ShopItem {
+        category: Some(ShelfCategory::Gear),
+        margin: Some(ShelfMargin::Available),
+        engraving: Some(Match::No),
+        ..ShopItem::default()
+    };
+    view.items[2] = ShopItem {
+        category: Some(ShelfCategory::Gear),
+        margin: Some(ShelfMargin::Available),
+        ..ShopItem::default()
+    };
+    let decision = shop.decide(&context(PageId::Shop, 2, 1000, 1, None), &config, &view);
+    assert_eq!(target(decision).0, ActionTag::ShopOpen);
+    let choice = shop.choice().unwrap();
+    assert_eq!(choice.index, 2);
+    assert!(choice.engraving_only);
+}
+
+#[test]
+fn paid_refresh_requires_stable_stock_change_when_balance_is_unreadable() {
+    let mut shop = RouteShop::default();
+    let config = ShopConfig {
+        enabled: true,
+        gear_target: true,
+        ..ShopConfig::default()
+    };
+    let mut view = ShopEvidence {
+        items: [ShopItem {
+            category: Some(ShelfCategory::Other),
+            ..ShopItem::default()
+        }; 5],
+        stock: Some(BoardFingerprint(1)),
+        refresh_price: Some(RefreshPrice::Paid),
+        refresh_available: Some(true),
+        ..ShopEvidence::default()
+    };
+    assert_eq!(
+        target(shop.decide(&context(PageId::Shop, 1, 1000, 1, None), &config, &view)).0,
+        ActionTag::Navigate
+    );
+    view.refresh_confirmation = Some(TransactionId(7));
+    assert_eq!(
+        target(shop.decide(
+            &context(PageId::Confirmation, 2, 1600, 2, None),
+            &config,
+            &view
+        ))
+        .0,
+        ActionTag::ShopRefreshConfirm
+    );
+
+    for (sequence, fingerprint) in [(3, 2), (4, 3), (5, 1), (6, 2), (8, 2), (8, 2)] {
+        view.stock = Some(BoardFingerprint(fingerprint));
+        assert!(
+            shop.refresh_receipt(FrameSnapshot::known(sequence, PageId::Shop), &view)
+                .is_none()
+        );
+    }
+    let receipt = shop
+        .refresh_receipt(FrameSnapshot::known(9, PageId::Shop), &view)
+        .unwrap();
+    assert_eq!(receipt.transaction, TransactionId(7));
+    shop.acknowledge_refresh(receipt);
+    assert!(!shop.payment_pending());
+}
+
 fn event_option(key: &str) -> EventOption {
     EventOption {
         key: key.into(),
@@ -224,13 +308,15 @@ fn shop_trace(trace: &mut Trace) {
     assert_eq!(target(confirmation.clone()).2, Completion::Receipt);
     trace.push(name, 3, confirmation);
     assert!(
-        shop.refresh_receipt(FrameSnapshot::known(4, PageId::Notice))
+        shop.refresh_receipt(FrameSnapshot::known(4, PageId::Notice), &view)
             .is_none()
     );
-    let receipt = shop.refresh_receipt(input(4, 2_700).frame).unwrap();
+    view.credits = Some(320);
+    assert!(shop.refresh_receipt(input(5, 2_700).frame, &view).is_none());
+    let receipt = shop.refresh_receipt(input(6, 2_775).frame, &view).unwrap();
     shop.acknowledge_refresh(receipt);
     assert!(!shop.payment_pending());
-    trace.push(name, 4, shop.decide(&input(4, 4_599), &cfg, &view));
+    trace.push(name, 4, shop.decide(&input(7, 4_599), &cfg, &view));
 
     let cfg = ShopConfig {
         enabled: true,

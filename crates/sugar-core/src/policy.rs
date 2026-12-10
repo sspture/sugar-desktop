@@ -194,7 +194,7 @@ actions! {
     SeasonSelectionReturn=>STATE_RETRY, BossSelect=>STATE_RETRY, EventTitleReveal=>STATE_RETRY,
     EventChoice=>STATE_RETRY, EventFallbackConfirm=>STATE_RETRY, EventBadge=>STATE_RETRY,
     SafetyShopProbe=>STATE, SafetyMeditation=>STATE_RETRY, SafetyGoldFlash=>STATE_RETRY,
-    MeditationConfirm=>STATE_RETRY, StorageContinue=>STATE, ClinicExitAfterPayment=>STATE_RETRY,
+    MeditationConfirm=>STATE_RETRY, StorageContinue=>STATE, StorageDelete=>STATE, ClinicExitAfterPayment=>STATE_RETRY,
     ExtraRewardCancel=>dismiss(PROTECTED_DIALOG,&[PageId::Confirmation]), RemovalMemoryLimitCancel=>dismiss(PROTECTED_DIALOG,&[PageId::Confirmation]),
     RemovalSafeSkip=>STATE_RETRY, RemovalPreviewSelect=>STATE_RETRY,
     PresetListSelect=>ActionPolicy {interrupt:InterruptPolicy::RetireOnPreview,..STATE_RETRY},

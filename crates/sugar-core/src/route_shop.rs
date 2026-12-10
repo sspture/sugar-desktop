@@ -16,6 +16,7 @@ const REMOVAL: LogicalPoint = LogicalPoint::new(890, 221);
 const REFRESH: LogicalPoint = LogicalPoint::new(150, 674);
 const CONFIRM: LogicalPoint = LogicalPoint::new(843, 454);
 const LOAD_MS: u64 = 2_000;
+const PREVIEW_WAIT_MS: u64 = 3_000;
 
 pub fn shelf_position(point: LogicalPoint) -> Option<usize> {
     GOODS_POINTS
@@ -95,6 +96,7 @@ pub struct ShopChoice {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ShopEvidence {
     pub items: [ShopItem; 5],
+    pub stock: Option<BoardFingerprint>,
     pub escaping: bool,
     pub blocked: bool,
     pub removal_unavailable: bool,
@@ -124,9 +126,19 @@ enum ShelfKey {
 }
 
 impl ShelfKey {
-    fn read(ctx: &RuleContext) -> Self {
-        ctx.frame.board.map_or(Self::Visit(ctx.visit), Self::Board)
+    fn read(ctx: &RuleContext, view: &ShopEvidence) -> Self {
+        view.stock
+            .or(ctx.frame.board)
+            .map_or(Self::Visit(ctx.visit), Self::Board)
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Preview {
+    shelf: ShelfKey,
+    visit: PageVisit,
+    retry_at: u64,
+    retried: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -139,9 +151,18 @@ enum Probe {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct PaidRefresh {
     shelf: ShelfKey,
+    credits: Option<u32>,
     origin_sequence: u64,
     retry_at: u64,
-    confirmation: Option<(TransactionId, u64)>,
+    confirmation: Option<RefreshConfirmation>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct RefreshConfirmation {
+    id: TransactionId,
+    last_sequence: u64,
+    changed_stock: Option<BoardFingerprint>,
+    lower_credits: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -160,8 +181,10 @@ pub struct RouteShop {
     removal_requested: bool,
     goods_done: bool,
     choice: Option<ShopChoice>,
+    preview: Option<Preview>,
     refresh_at: u64,
     paid_refresh: Option<PaidRefresh>,
+    unverified_refresh: bool,
 }
 
 impl RouteShop {
@@ -192,16 +215,35 @@ impl RouteShop {
     }
 
     // Called before Engine::on_frame. The engine still requires a matching live transaction.
-    pub fn refresh_receipt(&self, frame: crate::FrameSnapshot) -> Option<ReceiptEvidence> {
-        let (transaction, sequence) = self.paid_refresh?.confirmation?;
-        (frame.is_complete()
-            && !frame.flags.network_retry
-            && frame.page == PageId::Shop
-            && frame.sequence > sequence)
-            .then_some(ReceiptEvidence {
-                transaction,
-                action: ActionTag::ShopRefreshConfirm,
-            })
+    pub fn refresh_receipt(
+        &mut self,
+        frame: crate::FrameSnapshot,
+        view: &ShopEvidence,
+    ) -> Option<ReceiptEvidence> {
+        let payment = self.paid_refresh.as_mut()?;
+        let confirmation = payment.confirmation.as_mut()?;
+        if frame.sequence <= confirmation.last_sequence {
+            return None;
+        }
+        let consecutive = confirmation.last_sequence.checked_add(1) == Some(frame.sequence);
+        confirmation.last_sequence = frame.sequence;
+        let complete_shelf =
+            frame.is_complete() && !frame.flags.network_retry && frame.page == PageId::Shop;
+        let stock = view.stock.or(frame.board).filter(|board| {
+            complete_shelf && matches!(payment.shelf, ShelfKey::Board(origin) if *board != origin)
+        });
+        let credits = view.credits.filter(|credits| {
+            complete_shelf && payment.credits.is_some_and(|before| *credits < before)
+        });
+        let verified = consecutive
+            && (stock.is_some() && stock == confirmation.changed_stock
+                || credits.is_some() && credits == confirmation.lower_credits);
+        confirmation.changed_stock = stock;
+        confirmation.lower_credits = credits;
+        verified.then_some(ReceiptEvidence {
+            transaction: confirmation.id,
+            action: ActionTag::ShopRefreshConfirm,
+        })
     }
 
     pub fn acknowledge_refresh(&mut self, receipt: ReceiptEvidence) {
@@ -209,20 +251,34 @@ impl RouteShop {
             && self
                 .paid_refresh
                 .and_then(|payment| payment.confirmation)
-                .map(|entry| entry.0)
+                .map(|entry| entry.id)
                 == Some(receipt.transaction)
         {
             self.paid_refresh = None;
         }
     }
 
-    pub(crate) fn cancel_transaction(&mut self, id: TransactionId) {
+    pub(crate) fn retire_refresh(&mut self, id: TransactionId, expired: bool) {
         if self
             .paid_refresh
             .and_then(|payment| payment.confirmation)
-            .is_some_and(|(transaction, _)| transaction == id)
+            .is_some_and(|confirmation| confirmation.id == id)
         {
             self.paid_refresh = None;
+            self.unverified_refresh |= expired;
+        }
+    }
+
+    pub(crate) fn observe_detail(&mut self, frame: crate::FrameSnapshot) {
+        let Some(choice) = self.choice.filter(|_| self.preview.is_some()) else {
+            return;
+        };
+        let expected = match choice.item {
+            ShopItemKind::Gear => (PageId::EquipmentRecipient, Some(1)),
+            ShopItemKind::Card | ShopItemKind::Desire => (PageId::CardRecipient, Some(2)),
+        };
+        if (frame.page, frame.subtype) == expected {
+            self.finish_preview();
         }
     }
 
@@ -253,8 +309,14 @@ impl RouteShop {
         }) {
             self.paid_refresh = None;
         }
-        if view.escaping || !cfg.enabled {
+        if view.escaping || !cfg.enabled || self.unverified_refresh {
             return self.depart(view);
+        }
+        if self
+            .paid_refresh
+            .is_some_and(|payment| payment.confirmation.is_some())
+        {
+            return RuleDecision::Idle;
         }
         if ctx.now_ms < self.refresh_at {
             return RuleDecision::Idle;
@@ -270,7 +332,10 @@ impl RouteShop {
         if !browse {
             return self.depart_after_goods(cfg, view, true);
         }
-        let shelf = ShelfKey::read(ctx);
+        let shelf = ShelfKey::read(ctx, view);
+        if let Some(decision) = self.retry_preview(ctx, view, shelf) {
+            return decision;
+        }
         if self.shelf != Some(shelf) {
             if self.shelf.is_some() {
                 self.choice = None;
@@ -356,13 +421,13 @@ impl RouteShop {
                 continue;
             }
             let item = view.items[index];
-            let engraving_only = self.cursor.stage == 0;
+            let engraving_pass = self.cursor.stage == 0;
             let Some(category) = item.category else {
                 return Some(self.unread_shelf(ctx, cfg, view, Probe::Category));
             };
             self.clear_probe(Probe::Category);
             let relevant = match category {
-                ShelfCategory::Card => !engraving_only && (cfg.neutral_target || cfg.desire_target),
+                ShelfCategory::Card => !engraving_pass && (cfg.neutral_target || cfg.desire_target),
                 ShelfCategory::Gear => cfg.engraving_target || cfg.gear_target,
                 ShelfCategory::Other => false,
             };
@@ -382,7 +447,7 @@ impl RouteShop {
             if margin == ShelfMargin::Available {
                 let result = match category {
                     ShelfCategory::Card => self.card(cfg, item),
-                    ShelfCategory::Gear => self.gear(cfg, item, engraving_first),
+                    ShelfCategory::Gear => Ok(self.gear(cfg, item, engraving_first)),
                     ShelfCategory::Other => unreachable!(),
                 };
                 match result {
@@ -401,16 +466,21 @@ impl RouteShop {
                         self.choice = Some(ShopChoice {
                             index,
                             item,
-                            engraving_only,
+                            engraving_only: item == ShopItemKind::Gear
+                                && (engraving_pass || !cfg.gear_target && cfg.engraving_target),
                         });
-                        self.next_item();
-                        self.committed_cursor = self.cursor;
+                        self.preview = Some(Preview {
+                            shelf: ShelfKey::read(ctx, view),
+                            visit: ctx.visit,
+                            retry_at: ctx.now_ms.saturating_add(PREVIEW_WAIT_MS),
+                            retried: false,
+                        });
                         self.unread_slot = None;
                         self.skipped = [false; 5];
                         return Some(offer(
                             ActionTag::ShopOpen,
                             GOODS_POINTS[index],
-                            Completion::Departed,
+                            Completion::SamePage,
                         ));
                     }
                     Ok(None) => self.unread_slot = None,
@@ -419,6 +489,56 @@ impl RouteShop {
             self.next_item();
         }
         None
+    }
+
+    fn retry_preview(
+        &mut self,
+        ctx: &RuleContext,
+        view: &ShopEvidence,
+        shelf: ShelfKey,
+    ) -> Option<RuleDecision> {
+        let (preview, choice) = self.preview.as_mut().zip(self.choice)?;
+        let same_shelf = match (preview.shelf, shelf) {
+            (ShelfKey::Board(before), ShelfKey::Board(now)) => before == now,
+            _ => preview.visit == ctx.visit,
+        };
+        if !same_shelf {
+            self.preview = None;
+            self.choice = None;
+            return None;
+        }
+        // Stock identity may temporarily be unreadable. Preserve the scan position on this visit.
+        self.shelf = Some(shelf);
+        if ctx.now_ms < preview.retry_at {
+            return Some(RuleDecision::Idle);
+        }
+        let item = view.items[choice.index];
+        let category = match choice.item {
+            ShopItemKind::Gear => ShelfCategory::Gear,
+            ShopItemKind::Card | ShopItemKind::Desire => ShelfCategory::Card,
+        };
+        if !preview.retried
+            && !view.blocked
+            && item.category == Some(category)
+            && item.margin == Some(ShelfMargin::Available)
+        {
+            preview.retried = true;
+            preview.retry_at = ctx.now_ms.saturating_add(PREVIEW_WAIT_MS);
+            return Some(offer(
+                ActionTag::ShopOpen,
+                GOODS_POINTS[choice.index],
+                Completion::SamePage,
+            ));
+        }
+        self.finish_preview();
+        self.choice = None;
+        None
+    }
+
+    fn finish_preview(&mut self) {
+        self.preview = None;
+        self.next_item();
+        self.committed_cursor = self.cursor;
     }
 
     fn next_item(&mut self) {
@@ -441,15 +561,13 @@ impl RouteShop {
         cfg: &ShopConfig,
         item: ShopItem,
         engraving_first: bool,
-    ) -> Result<Option<ShopItemKind>, ()> {
-        let take = if self.cursor.stage == 0 {
-            matched(item.engraving)?
-        } else if cfg.engraving_target && !engraving_first {
-            matched(item.engraving)? || (cfg.gear_target && matched(item.gear)?)
-        } else {
-            cfg.gear_target && matched(item.gear)?
-        };
-        Ok(take.then_some(ShopItemKind::Gear))
+    ) -> Option<ShopItemKind> {
+        // The shelf can rule out a candidate, but the detail page verifies any purchase.
+        let check_engraving = self.cursor.stage == 0 || cfg.engraving_target && !engraving_first;
+        let check_gear = self.cursor.stage != 0 && cfg.gear_target;
+        (check_engraving && item.engraving != Some(Match::No)
+            || check_gear && item.gear != Some(Match::No))
+        .then_some(ShopItemKind::Gear)
     }
 
     fn refresh(
@@ -518,6 +636,7 @@ impl RouteShop {
         self.refresh_at = ctx.now_ms.saturating_add(LOAD_MS);
         self.paid_refresh = (!free).then_some(PaidRefresh {
             shelf,
+            credits: view.credits,
             origin_sequence: ctx.frame.sequence,
             retry_at: self.refresh_at.saturating_add(1_000),
             confirmation: None,
@@ -542,7 +661,12 @@ impl RouteShop {
         {
             return RuleDecision::Idle;
         }
-        payment.confirmation = Some((id, ctx.frame.sequence));
+        payment.confirmation = Some(RefreshConfirmation {
+            id,
+            last_sequence: ctx.frame.sequence,
+            changed_stock: None,
+            lower_credits: None,
+        });
         self.refresh_at = ctx.now_ms.saturating_add(LOAD_MS);
         RuleDecision::Offer(
             ActionSpec::transaction(ActionTag::ShopRefreshConfirm, CONFIRM, id)

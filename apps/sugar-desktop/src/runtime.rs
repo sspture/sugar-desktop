@@ -26,7 +26,7 @@ use sugar_driver::{
 use sugar_ocr_onnx::{LocalOcr, ModelConfig};
 use sugar_runner::{
     Control, Diagnosis, FrameTiming, LiveObserver, Observer, RunConfiguration, RunState, RunStatus,
-    Runner, TimingClock, TimingEvent,
+    Runner, StartError, TimingClock, TimingEvent, start_configured,
 };
 use sugar_vision::{Config, RgbaFrame};
 use tokio::{
@@ -81,7 +81,6 @@ enum Worker {
     },
     Runner {
         control: mpsc::Sender<Control>,
-        start_config: watch::Sender<Option<Arc<RunConfiguration>>>,
         status: watch::Receiver<RunStatus>,
         runner: JoinHandle<Round>,
         monitor: JoinHandle<()>,
@@ -302,7 +301,6 @@ impl RuntimeManager {
                 ));
                 Worker::Runner {
                     control: channels.control,
-                    start_config: channels.start_config,
                     status: channels.status,
                     runner: tokio::spawn(runner.run()),
                     monitor,
@@ -430,10 +428,7 @@ impl RuntimeManager {
             return Err("只读连接不允许启动或控制游戏。".into());
         }
         let Worker::Runner {
-            control,
-            start_config,
-            status,
-            ..
+            control, status, ..
         } = &mut session.worker
         else {
             return Err("当前连接没有运行控制。".into());
@@ -441,7 +436,7 @@ impl RuntimeManager {
         let command = plan_control(&status.borrow(), &request)?;
         let mut applied_settings = None;
         let mut applied_run = Value::Null;
-        if command == Control::Start
+        if matches!(command, Control::Start)
             && let (Some(local), Some(saved)) = (local, session.start_settings.as_ref())
         {
             let assets = Arc::clone(&saved.assets);
@@ -459,9 +454,6 @@ impl RuntimeManager {
             .map_err(|error| error.to_string())??;
             if let Some((settings, config)) = changed {
                 if status.borrow().pending.is_empty() {
-                    start_config
-                        .send(Some(Arc::clone(&config)))
-                        .map_err(|_| "运行会话已结束。")?;
                     applied_settings = Some((settings, config));
                 } else {
                     self.events.emit(RuntimeEvent::new(
@@ -472,31 +464,42 @@ impl RuntimeManager {
                 }
             }
         }
-        if command == Control::StopRun {
+        if matches!(command, Control::StopRun) {
             stop_runner(control, status, true).await?;
             let stopped = status.borrow().clone();
             lock(&session.display).snapshot.use_runner(&stopped);
+        } else if let Some((settings, config)) = applied_settings {
+            start_configured(control, Arc::clone(&config), CONTROL_TIMEOUT)
+                .await
+                .map_err(|error| match error {
+                    StartError::TimedOut => "等待开始运行超时，启动请求已取消。",
+                    StartError::Unavailable => "运行会话当前不可用。",
+                    StartError::NotIdle => "当前状态不允许开始运行。",
+                    StartError::PendingReceipt => "待核实交易须先人工确认。",
+                })?;
+            if let Some(saved) = session.start_settings.as_mut() {
+                saved.active = settings;
+            }
+            let mut display = lock(&session.display);
+            display.snapshot.use_runner(&status.borrow());
+            display.snapshot.engine_mode = Some(format!("{:?}", config.engine.mode));
+            display.snapshot.capture_cadence = Some(format!("{:?}", config.engine.performance));
+            display.snapshot.delay_multiplier = Some(config.engine.delay_multiplier);
+            applied_run = json!({
+                "chapter": format!("{:?}", config.rules.entry.chapter),
+                "targetMap": format!("{:?}", config.rules.codex.target),
+                "season": config.vision.season,
+            });
         } else {
+            let cancel_id = match &command {
+                Control::VerifiedCancel(id) => Some(*id),
+                _ => None,
+            };
             control
                 .send(command)
                 .await
                 .map_err(|_| "运行会话已结束。")?;
-            if let Some((settings, config)) = applied_settings {
-                await_status(status, |view| view.state == RunState::Running).await?;
-                if let Some(saved) = session.start_settings.as_mut() {
-                    saved.active = settings;
-                }
-                let mut display = lock(&session.display);
-                display.snapshot.use_runner(&status.borrow());
-                display.snapshot.engine_mode = Some(format!("{:?}", config.engine.mode));
-                display.snapshot.capture_cadence = Some(format!("{:?}", config.engine.performance));
-                display.snapshot.delay_multiplier = Some(config.engine.delay_multiplier);
-                applied_run = json!({
-                    "chapter": format!("{:?}", config.rules.entry.chapter),
-                    "targetMap": format!("{:?}", config.rules.codex.target),
-                    "season": config.vision.season,
-                });
-            } else if let Control::VerifiedCancel(id) = command {
+            if let Some(id) = cancel_id {
                 await_status(status, |view| {
                     !view.pending.iter().any(|pending| pending.transaction == id)
                 })

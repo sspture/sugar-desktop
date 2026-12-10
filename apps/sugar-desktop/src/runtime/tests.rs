@@ -258,7 +258,7 @@ fn resume_and_cancel_require_current_exact_pending_receipt() {
         transaction_id: Some(u64::MAX.to_string()),
     };
     assert!(plan_control(&view, &request).is_err());
-    assert_eq!(
+    assert!(matches!(
         plan_control(
             &view,
             &ControlRequest {
@@ -268,8 +268,8 @@ fn resume_and_cancel_require_current_exact_pending_receipt() {
         )
         .unwrap(),
         Control::Resume
-    );
-    assert_eq!(
+    ));
+    assert!(matches!(
         plan_control(
             &view,
             &ControlRequest {
@@ -278,8 +278,8 @@ fn resume_and_cancel_require_current_exact_pending_receipt() {
             }
         )
         .unwrap(),
-        Control::VerifiedCancel(evidence.transaction)
-    );
+        Control::VerifiedCancel(id) if id == evidence.transaction
+    ));
     assert!(
         plan_control(
             &view,
@@ -308,7 +308,7 @@ fn manually_paused_formal_run_can_resume_with_a_pending_receipt() {
         pause: Some(sugar_core::PauseReason::User),
         ..runner_status(RunState::Paused, vec![evidence])
     };
-    assert_eq!(
+    assert!(matches!(
         plan_control(
             &view,
             &ControlRequest {
@@ -317,7 +317,7 @@ fn manually_paused_formal_run_can_resume_with_a_pending_receipt() {
             },
         ),
         Ok(Control::Resume)
-    );
+    ));
     let mut snapshot = RuntimeSnapshot::default();
     snapshot.use_runner(&view);
     assert!(snapshot.receipt.is_none());
@@ -350,15 +350,15 @@ async fn verified_cancel_routes_to_session_then_clears_monitor_warning() {
     ));
     let mut logged = manager.subscribe();
     let runner = tokio::spawn(async move {
-        assert_eq!(
+        assert!(matches!(
             commands.recv().await.unwrap(),
             Control::VerifiedCancel(TransactionId(87))
-        );
+        ));
         statuses.send_replace(runner_status(RunState::Paused, Vec::new()));
         events
             .send(sugar_runner::RunEvent::Cancelled(TransactionId(87)))
             .unwrap();
-        assert_eq!(commands.recv().await.unwrap(), Control::Stop);
+        assert!(matches!(commands.recv().await.unwrap(), Control::Stop));
         statuses.send_replace(runner_status(RunState::Stopped, Vec::new()));
         fixture_round()
     });
@@ -369,7 +369,6 @@ async fn verified_cancel_routes_to_session_then_clears_monitor_warning() {
         start_settings: None,
         worker: Worker::Runner {
             control,
-            start_config: watch::channel(None).0,
             status,
             runner,
             monitor,

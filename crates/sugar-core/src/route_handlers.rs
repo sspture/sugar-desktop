@@ -236,6 +236,9 @@ impl Routes {
         let page = frame.page;
         let previous = self.last_frame.map(|anchor| anchor.page);
         let changed = previous != Some(page);
+        if previous == Some(PageId::Shop) {
+            self.shop.observe_detail(frame);
+        }
         if let Some(progress) = observation.floor
             && self.map.progress.is_none_or(|before| progress >= before)
         {
@@ -441,8 +444,12 @@ impl Routes {
         self.entered_from
     }
 
-    pub fn receipt(&self, frame: crate::FrameSnapshot) -> Option<ReceiptEvidence> {
-        self.shop.refresh_receipt(frame)
+    pub fn receipt(
+        &mut self,
+        frame: crate::FrameSnapshot,
+        observation: &RouteObservation,
+    ) -> Option<ReceiptEvidence> {
+        self.shop.refresh_receipt(frame, &observation.shop)
     }
 
     pub fn acknowledge_receipt(&mut self, receipt: ReceiptEvidence) {
