@@ -320,6 +320,7 @@ impl Recognizer<'_> {
                 let line: String = line.chars().filter(|ch| !ch.is_whitespace()).collect();
                 line.contains("验证卡")
                     && ["消耗", "使用"].iter().any(|word| line.contains(word))
+                    && !line.contains("不使用")
                     && !["不足", "购买", "兑换"]
                         .iter()
                         .any(|word| line.contains(word))
@@ -330,6 +331,8 @@ impl Recognizer<'_> {
         out.common.modal.free_card_skip_confirm = text.free_card_skip_confirm;
         out.common.modal.free_equipment_refine_confirm = text.free_equipment_refine_confirm;
         out.common.modal.memory_skip_confirm = text.memory_skip_confirm;
+        out.common.modal.settlement_skip_validation_confirm =
+            text.settlement_skip_validation_confirm;
         out.route.shop.refresh_dialog_candidate &= text.credit_refresh;
         if modal_page
             && out.dice.stage.is_none()

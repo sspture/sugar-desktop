@@ -59,6 +59,7 @@ pub struct ModalObservation {
     pub free_card_skip_confirm: Option<LogicalPoint>,
     pub free_equipment_refine_confirm: Option<LogicalPoint>,
     pub memory_skip_confirm: Option<LogicalPoint>,
+    pub settlement_skip_validation_confirm: Option<LogicalPoint>,
     pub manual_season_observation: bool,
     pub protected: bool,
     /// Verified decision from the owning codex, removal, flash, or route rule.
@@ -949,6 +950,7 @@ fn modal(
             .free_card_skip_confirm
             .or(obs.modal.free_equipment_refine_confirm)
             .or(obs.modal.memory_skip_confirm)
+            .or(obs.modal.settlement_skip_validation_confirm)
     {
         return tap(DismissModal, point, Completion::Advanced);
     }

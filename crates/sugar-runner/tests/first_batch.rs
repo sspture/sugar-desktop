@@ -454,6 +454,47 @@ fn unread_validation_card_count_cancels_without_submitting() {
 }
 
 #[test]
+#[ignore = "requires the reported CN settlement skip screenshot and official OCR"]
+fn settlement_can_continue_without_spending_a_validation_card() {
+    use sugar_core::InputCommand;
+
+    let panel = image(&required_path("SUGAR_AUDIT_VALIDATION_SKIP_PNG"));
+    let mut observer = observer();
+    for claim in [false, true] {
+        let compiled = compile(&mut observer, |values| {
+            values["runOptions"]["claimExtraRewards"] = claim.into();
+        });
+        let mut round = Round::new(
+            compiled.engine,
+            compiled.round,
+            GoalLedger::new(compiled.goals),
+            0,
+        );
+        let frame = RgbaFrame::new(panel.clone().into_raw()).unwrap();
+        let info = observer
+            .observe(&frame, 1, &round.config, &round.goals)
+            .unwrap();
+        eprintln!(
+            "page={:?} text={:?} extra={:?}",
+            info.diagnosis.frame.page, info.rules.dialog_ocr_lines, info.rules.common.extra_reward
+        );
+        let intent = play(
+            &mut observer,
+            &mut round,
+            panel.clone(),
+            &mut 0,
+            0,
+            ActionTag::DismissModal,
+        );
+        assert!(
+            matches!(intent.input,InputCommand::Tap(point) if (760..=940).contains(&point.0[0])),
+            "{intent:?}"
+        );
+        assert_eq!(intent.transaction, None);
+    }
+}
+
+#[test]
 #[ignore = "requires CN synthesis and difficulty screenshots"]
 fn stuck_zero_map_and_season_difficulty_leave_without_submitting() {
     let mut observer = observer();

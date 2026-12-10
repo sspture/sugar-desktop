@@ -18,6 +18,7 @@ pub(crate) struct DialogText {
     pub free_card_skip_confirm: Option<LogicalPoint>,
     pub free_equipment_refine_confirm: Option<LogicalPoint>,
     pub memory_skip_confirm: Option<LogicalPoint>,
+    pub settlement_skip_validation_confirm: Option<LogicalPoint>,
 }
 
 pub(crate) fn read(pixels: Pixels<'_>, provider: &dyn OcrProvider) -> Option<Vec<OcrLine>> {
@@ -128,6 +129,17 @@ pub(crate) fn classify(lines: &[OcrLine]) -> DialogText {
             && left.0[1].abs_diff(right.0[1]) <= 12)
             .then_some(right)
     });
+    let settlement_skip_validation_confirm = cancel.zip(confirm).and_then(|(left, right)| {
+        let body = normalized_body
+            .strip_suffix("下次登录前不再显示")
+            .unwrap_or(&normalized_body);
+        (!crystal
+            && body == "还有可获得的额外战利品是否确定不使用战利品验证卡继续进行游戏"
+            && left.0[0] < 640
+            && (425..=485).contains(&right.0[1])
+            && left.0[1].abs_diff(right.0[1]) <= 12)
+            .then_some(right)
+    });
     let free_shop_refresh = cancel.zip(confirm).and_then(|(left, right)| {
         (!crystal
             && !risky
@@ -151,6 +163,7 @@ pub(crate) fn classify(lines: &[OcrLine]) -> DialogText {
         free_card_skip_confirm,
         free_equipment_refine_confirm,
         memory_skip_confirm,
+        settlement_skip_validation_confirm,
     }
 }
 
@@ -255,6 +268,32 @@ mod tests {
         let mut misplaced = lines;
         misplaced[3].rect = Some([433., 318., 576., 348.]);
         assert_eq!(classify(&misplaced).free_equipment_refine_confirm, None);
+    }
+
+    #[test]
+    fn only_the_exact_settlement_no_card_prompt_can_skip_validation() {
+        let lines = [
+            line("还有可获得的额外战利品。", Some([235., 120., 506., 152.])),
+            line(
+                "是否确定不使用战利品验证卡，继续进行游戏？",
+                Some([123., 149., 602., 178.]),
+            ),
+            line("下次登录前不再显示", Some([305., 218., 496., 250.])),
+            line("取消", Some([148., 292., 203., 326.])),
+            line("确认", Some([555., 293., 610., 327.])),
+        ];
+        let skip = |lines: &[OcrLine]| classify(lines).settlement_skip_validation_confirm;
+        assert_eq!(skip(&lines), Some(LogicalPoint::new(853, 456)));
+        assert_eq!(skip(&lines[..4]), None);
+        for altered in [
+            "是否确定使用战利品验证卡，继续进行游戏？",
+            "是否确定不使用战利品验证卡，但支付水晶继续进行游戏？",
+            "战利品验证卡不足，是否购买？",
+        ] {
+            let mut wrong = lines.clone();
+            wrong[1].text = altered.into();
+            assert_eq!(skip(&wrong), None);
+        }
     }
 
     #[test]

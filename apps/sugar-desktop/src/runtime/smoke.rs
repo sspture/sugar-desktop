@@ -11,14 +11,14 @@ use anyhow::{Context, Result, anyhow, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sugar_core::{
-    EngineStep, GoalKind, GoalName, GoalTarget, InputCommand, PageId,
+    ActionTag, EngineStep, FrameSnapshot, GoalKind, GoalName, GoalTarget, InputCommand, PageId,
     codex_affixes::{AffixExclusions, AffixFamily},
     reward_cards::CardIdentity,
-    round::Round,
+    round::{Round, RoundObservation},
     settings::SettingsCatalog,
 };
 
-use super::{Config, GoalLedger, Observer, RgbaFrame, prepare};
+use super::{Config, GoalLedger, Observer, Prepared, RgbaFrame, prepare};
 use crate::{platform::PlatformStore, settings::LocalSettings};
 
 #[derive(Deserialize)]
@@ -226,39 +226,34 @@ pub(crate) fn run(input: &Path, output: &Path) -> Result<()> {
             }
             PageId::Event => {
                 let fixed_choice = rules.route.event.verified_fixed_choice;
-                let fixed_action = if fixed_choice.is_some() {
-                    let mut round = Round::new(
-                        prepared.engine,
-                        prepared.rules.clone(),
-                        prepared.goals.clone(),
-                        0,
-                    );
-                    let mut snapshot = observed.diagnosis.frame;
-                    let mut last = None;
-                    let action = (0..6_000).step_by(250).find_map(|now| {
-                        let result = round.on_frame(now, snapshot, &rules).engine;
-                        snapshot.sequence += 1;
-                        if let EngineStep::Act(intent) = &result
-                            && intent.action == sugar_core::ActionTag::EventChoice
-                            && let InputCommand::Tap(point) = &intent.input
-                        {
-                            return Some(point.0);
-                        }
-                        last = Some(result);
-                        None
-                    });
-                    ensure!(
-                        action.is_some(),
-                        "no fixed event choice for {}: {last:?}",
-                        case.id
-                    );
-                    action
-                } else {
-                    None
-                };
+                let fixed_action = fixed_choice
+                    .map(|_| {
+                        replay_tap(
+                            &prepared,
+                            observed.diagnosis.frame,
+                            &rules,
+                            ActionTag::EventChoice,
+                        )
+                    })
+                    .transpose()?;
                 json!({"identity":format!("{:?}",rules.route.event.identity),"event":rules.route.event.event_id.map(|id|id.as_str().to_owned()),
                 "options":rules.route.event.options.iter().map(|option|option.key.as_str()).collect::<Vec<_>>(),
                 "verified_fixed_choice":fixed_choice,"fixed_action":fixed_action})
+            }
+            PageId::Confirmation
+                if rules
+                    .common
+                    .modal
+                    .settlement_skip_validation_confirm
+                    .is_some() =>
+            {
+                let point = replay_tap(
+                    &prepared,
+                    observed.diagnosis.frame,
+                    &rules,
+                    ActionTag::DismissModal,
+                )?;
+                json!({"skip_validation":true,"tap":point})
             }
             PageId::EquipmentRecipient => {
                 json!({"gear":rules.equipment.recipient.name.map(|name|name.as_str().to_owned()),"mark":format!("{:?}",rules.equipment.recipient.mark)})
@@ -288,6 +283,39 @@ pub(crate) fn run(input: &Path, output: &Path) -> Result<()> {
         )?,
     )?;
     Ok(())
+}
+
+fn replay_tap(
+    prepared: &Prepared,
+    mut frame: FrameSnapshot,
+    rules: &RoundObservation,
+    tag: ActionTag,
+) -> Result<[u16; 2]> {
+    let mut round = Round::new(
+        prepared.engine,
+        prepared.rules.clone(),
+        prepared.goals.clone(),
+        0,
+    );
+    let mut last = None;
+    for now in (0..6_000).step_by(250) {
+        let result = round.on_frame(now, frame, rules).engine;
+        if let EngineStep::Act(intent) = &result {
+            ensure!(
+                intent.transaction.is_none(),
+                "unexpected transaction: {intent:?}"
+            );
+            if intent.action == tag
+                && let InputCommand::Tap(point) = &intent.input
+            {
+                return Ok(point.0);
+            }
+            return Err(anyhow!("expected {tag:?}, got {intent:?}"));
+        }
+        last = Some(result);
+        frame.sequence += 1;
+    }
+    Err(anyhow!("no {tag:?} tap: {last:?}"))
 }
 
 async fn replay_connection(
