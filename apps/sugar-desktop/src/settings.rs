@@ -616,11 +616,15 @@ mod tests {
         let store = LocalSettings::new(folder.path().into());
         store.action(assets(), "save", edit(&store, 1)).unwrap();
         let original = fs::read(folder.path().join("settings.json")).unwrap();
+        let mut profile = edit(&store, 2);
+        // These controls have no desktop UI but older DS1 profiles still carry them.
+        profile["values"]["c32"] = json!(3);
+        profile["values"]["c36"] = json!(1);
         let saved = store
             .action(
                 assets(),
                 "profile_save",
-                json!({"name":"备份","settings":edit(&store, 2)}),
+                json!({"name":"备份","settings":profile}),
             )
             .unwrap();
         let code = store
@@ -656,6 +660,9 @@ mod tests {
             store.active(assets()).unwrap().controls().choice(2),
             Some(2)
         );
+        let active = store.active(assets()).unwrap();
+        assert_eq!(active.controls().choice(32), Some(3));
+        assert_eq!(active.controls().choice(36), Some(1));
         store
             .action(
                 assets(),

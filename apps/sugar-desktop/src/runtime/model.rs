@@ -264,6 +264,8 @@ pub struct RuntimeEventDecision {
     status: &'static str,
     choice: Option<RuntimeEventChoice>,
     review: Option<RuntimeEventReview>,
+    #[serde(rename = "recoveryReason", skip_serializing_if = "Option::is_none")]
+    recovery_reason: Option<&'static str>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -295,6 +297,7 @@ impl From<&EventDecision> for RuntimeEventDecision {
         Self {
             name: event.name.clone(),
             status,
+            recovery_reason: event.recovery_reason,
             choice: event.choice.as_ref().map(|choice| RuntimeEventChoice {
                 ordinal: choice.ordinal,
                 label: choice.label.clone(),
@@ -525,6 +528,9 @@ impl RuntimeDecision {
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeSnapshot {
     pub state: &'static str,
+    pub session_id: Option<String>,
+    pub session_start_unix_us: Option<u64>,
+    pub resource_sha256: Option<String>,
     pub mode: Option<ConnectionMode>,
     pub driver_source: Option<DeviceSource>,
     pub ocr_backend: Option<&'static str>,
@@ -562,6 +568,9 @@ impl Default for RuntimeSnapshot {
     fn default() -> Self {
         Self {
             state: "idle",
+            session_id: None,
+            session_start_unix_us: None,
+            resource_sha256: None,
             mode: None,
             driver_source: None,
             ocr_backend: None,
@@ -751,6 +760,9 @@ pub(super) fn pause_label(reason: PauseReason) -> &'static str {
         PauseReason::User => "手动暂停",
         PauseReason::ReceiptUnverified(_) => "交易结果待核实",
         PauseReason::CrystalSpendGuard => "水晶消费确认无法安全关闭，请人工取消后恢复",
+        PauseReason::CrystalSpendGuardBlocked => {
+            "水晶消费确认仍在，ADB 前台核验或发送持续受阻，请人工取消后恢复"
+        }
         PauseReason::UnknownInDebug => "调试画面未识别",
         PauseReason::StalledInDebug => "调试流程超时",
         PauseReason::ActionNeedsUser => "需要人工确认",
@@ -844,16 +856,22 @@ fn page_name(page: PageId) -> &'static str {
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeEvent {
     pub time_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     pub kind: &'static str,
     pub detail: String,
     pub data: Value,
 }
 
 pub(super) fn epoch_ms() -> u64 {
+    epoch_us() / 1_000
+}
+
+pub(super) fn epoch_us() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()
-        .and_then(|duration| u64::try_from(duration.as_millis()).ok())
+        .and_then(|duration| u64::try_from(duration.as_micros()).ok())
         .unwrap_or_default()
 }
 
@@ -861,6 +879,7 @@ impl RuntimeEvent {
     pub(super) fn new(kind: &'static str, detail: impl Into<String>, data: Value) -> Self {
         Self {
             time_ms: epoch_ms(),
+            session_id: None,
             kind,
             detail: detail.into(),
             data,
@@ -907,7 +926,7 @@ impl RuntimeEvent {
                         "attemptId": intent.attempt.0.to_string(),
                         "transactionId": intent.transaction.map(|id| id.0.to_string()),
                         "action": action, "actionName": action_name, "input": format!("{:?}", intent.input),
-                        "event": event.as_ref().map(RuntimeEventDecision::from),
+                        "event": event.as_deref().map(RuntimeEventDecision::from),
                         "route": route.as_deref().map(RuntimeRouteDecision::from),
                     }),
                 )
@@ -940,13 +959,14 @@ impl RuntimeEvent {
                 "人工确认取消".into(),
                 json!({"transactionId": id.0.to_string()}),
             ),
-            RunEvent::Decision(EngineStep::Recover(intent), ..)
+            RunEvent::Decision(EngineStep::Recover(intent), event, _)
                 if matches!(intent.reason, Recovery::Watchdog | Recovery::StaticUnknown) =>
             {
+                let event_reason = event.as_ref().and_then(|event| event.recovery_reason);
                 (
                     "watchdog",
-                    "检测到流程停滞".into(),
-                    json!({"reason": format!("{:?}", intent.reason)}),
+                    event_reason.unwrap_or("检测到流程停滞").into(),
+                    json!({"reason": format!("{:?}", intent.reason), "eventReason": event_reason}),
                 )
             }
             RunEvent::RecoveryFinished {

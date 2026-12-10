@@ -34,6 +34,7 @@ use crate::{
 pub const CN_GAME_PACKAGE: &str = "com.tencent.czn";
 const MIN_FRAME_INTERVAL: Duration = Duration::from_millis(75);
 const MAX_INPUT_FRAME_AGE: Duration = Duration::from_millis(1_500);
+pub const OBSERVATION_TIMEOUT: Duration = MAX_INPUT_FRAME_AGE;
 
 #[derive(Debug)]
 pub enum Control {
@@ -86,7 +87,7 @@ pub struct RunStatus {
 pub enum RunEvent {
     Decision(
         EngineStep,
-        Option<sugar_core::route_events::EventDecision>,
+        Option<Arc<sugar_core::route_events::EventDecision>>,
         Option<Arc<sugar_core::route_survey_runtime::RouteDecision>>,
     ),
     RouteSurveyFailed(Arc<[RouteSurveyFrame]>),
@@ -249,6 +250,11 @@ impl<D: DeviceDriver, O: Observer> Runner<D, O> {
         self
     }
 
+    pub fn with_timing_clock(mut self, clock: TimingClock) -> Self {
+        self.actor.timing = Some(clock);
+        self
+    }
+
     /// Retain a bounded sequence of source images until the next map survey succeeds or fails.
     pub fn with_route_diagnostics(mut self) -> Self {
         self.actor.route_trace = Some(RouteSurveyTrace::default());
@@ -283,11 +289,16 @@ impl<D: DeviceDriver, O: Observer> Runner<D, O> {
             observer,
             requests,
         } = self;
-        let reader_thread =
-            tokio::task::spawn_blocking(move || serve_observations(observer, requests));
+        // ORT may block in native code. This worker owns no device or session state
+        // and cannot hold the runner or Tokio shutdown open.
+        let worker = std::thread::Builder::new()
+            .name("sugar-observer".into())
+            .spawn(move || serve_observations(observer, requests));
+        if let Err(error) = worker {
+            actor.emit(RunEvent::ObservationFailed(error.to_string()));
+        }
         actor.run().await;
         drop(actor.reader);
-        let _ = reader_thread.await;
         actor.round
     }
 }
@@ -643,10 +654,12 @@ impl<D: DeviceDriver> Actor<D> {
                     self.command(command.unwrap_or(Control::Stop)).await;
                     continue;
                 }
-                result = async {
+                result = timeout_at(captured_at + OBSERVATION_TIMEOUT, async {
                     self.reader.send(request).await.map_err(|_| anyhow::anyhow!("observer stopped"))?;
                     observed.await.map_err(|_| anyhow::anyhow!("observer stopped"))
-                } => result,
+                }) => result.unwrap_or_else(|_| {
+                    Err(anyhow::anyhow!("画面识别超过 {} ms", OBSERVATION_TIMEOUT.as_millis()))
+                }),
             };
             let received_at = Instant::now();
             let result = result.and_then(|reply| {
@@ -763,6 +776,9 @@ impl<D: DeviceDriver> Actor<D> {
                 continue;
             };
             self.observe_incident(&engine, &observed.rules);
+            if self.observation_config.entered_codex != self.round.config.entered_codex {
+                self.observation_config = Arc::new(self.round.config.clone());
+            }
             if let (EngineStep::Act(intent), Some(route), Some(trace), Some(image), Some(diagnosis)) = (
                 &engine,
                 route_decision.as_ref(),
@@ -785,7 +801,7 @@ impl<D: DeviceDriver> Actor<D> {
             }
             self.emit(RunEvent::Decision(
                 engine.clone(),
-                event_decision,
+                event_decision.map(Arc::new),
                 route_decision.map(Arc::new),
             ));
             self.publish();
@@ -845,7 +861,7 @@ impl<D: DeviceDriver> Actor<D> {
         );
         self.emit(RunEvent::Decision(
             step.engine.clone(),
-            step.event_decision,
+            step.event_decision.map(Arc::new),
             step.route_decision.map(Arc::new),
         ));
         self.publish();
@@ -1632,5 +1648,60 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn hung_observation_has_a_deadline_and_does_not_block_stop() {
+        struct HungObserver {
+            entered: Option<oneshot::Sender<()>>,
+            release: std::sync::mpsc::Receiver<()>,
+        }
+        impl Observer for HungObserver {
+            fn observe(
+                &mut self,
+                _: &RgbaFrame,
+                _: u64,
+                _: &RoundConfig,
+                _: &GoalLedger,
+            ) -> anyhow::Result<ObservedFrame> {
+                if let Some(entered) = self.entered.take() {
+                    let _ = entered.send(());
+                    let _ = self.release.recv();
+                }
+                Err(anyhow::anyhow!("released test observation"))
+            }
+
+            fn clear(&mut self) {}
+        }
+
+        let (entered, observing) = oneshot::channel();
+        let (release, wait_release) = std::sync::mpsc::channel();
+        let image = RgbaFrame::new(vec![0; 1280 * 720 * 4]).unwrap();
+        let driver = ReplayDriver::new(vec![image; 3], None).with_simulated_delivery([]);
+        let (runner, mut channels) = Runner::new(
+            TimedDriver::new(driver, Duration::from_millis(100)),
+            HungObserver {
+                entered: Some(entered),
+                release: wait_release,
+            },
+            round(),
+        );
+        let task = tokio::spawn(runner.run());
+        channels.control.send(Control::Start).await.unwrap();
+        observing.await.unwrap();
+        let timed_out = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Ok(event) = channels.events.recv().await {
+                if matches!(event, RunEvent::ObservationFailed(reason) if reason.contains("1500")) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await;
+        channels.control.send(Control::Stop).await.unwrap();
+        let stopped = tokio::time::timeout(Duration::from_millis(500), task).await;
+        let _ = release.send(());
+        assert!(matches!(timed_out, Ok(true)), "observation never timed out");
+        assert!(stopped.is_ok(), "Stop waited for the hung observer");
     }
 }

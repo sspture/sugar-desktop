@@ -174,30 +174,32 @@
           <h2 class="resource-group-title" id="strategy-title">运行策略</h2>
           <div class="surface resource-list">
             <div class="resource-row">
-              <div class="resource-copy"><h3 id="watchdog-title">卡住时</h3><p class="field-hint" id="watchdog-hint">仅对已手动开始的正式模式和选定实例生效。</p></div>
+              <div class="resource-copy"><h3 id="watchdog-title">卡住时</h3><p class="field-hint" id="watchdog-hint">重新连接后应用于正式模式。</p></div>
               <div class="segmented watchdog-picker" role="group" aria-labelledby="watchdog-title" aria-describedby="watchdog-hint">
                 <label><input type="radio" name="watchdog" value="adb_restart" checked><span>ADB 自动重启</span></label>
                 <label><input type="radio" name="watchdog" value="pause"><span>暂停提醒</span></label>
               </div>
             </div>
             <div class="resource-row">
-              <div class="resource-copy"><h3><label for="complete-rounds">刷满轮数后停止</label></h3><p class="field-hint" id="rounds-hint">0 表示不限制轮数。</p></div>
+              <div class="resource-copy"><h3><label for="complete-rounds">刷满轮数后停止</label></h3><p class="field-hint" id="rounds-hint">重新连接后应用，0 表示不限轮数。</p></div>
               <input id="complete-rounds" type="number" min="0" max="65535" step="1" value="0" aria-describedby="rounds-hint">
             </div>
           </div>
         </section>
         <details class="surface advanced-paths" id="advanced-run-settings">
           <summary><svg class="icon" aria-hidden="true" viewBox="0 0 16 16"><path d="m6 4 4 4-4 4"/></svg>高级运行</summary>
+          <p class="field-hint">下次开始时应用。先处理当前待核交易。</p>
           <fieldset class="advanced-content run-settings-fields" id="advanced-run-fields" aria-label="高级运行" disabled>
             <label class="field" for="run-cadence">采帧节奏<select id="run-cadence"><option value="0">快速</option><option value="1">标准</option><option value="2">省资源</option></select></label>
             <label class="field" for="run-delay">操作延迟倍率<select id="run-delay"></select></label>
             <label class="run-checkbox"><input id="run-debug" type="checkbox">调试模式</label>
-            <label class="run-checkbox" id="run-debug-recovery-row" hidden><input id="run-debug-recovery" type="checkbox">长时间无进展时恢复</label>
+            <label class="run-checkbox" id="run-debug-recovery-row" hidden><input id="run-debug-recovery" type="checkbox">长时间无进展时暂停</label>
           </fieldset>
         </details>
         <details class="surface advanced-paths" id="advanced-paths">
           <summary><svg class="icon" aria-hidden="true" viewBox="0 0 16 16"><path d="m6 4 4 4-4 4"/></svg>高级路径与哈希配置</summary>
           <div class="advanced-content">
+            <p class="field-hint">截图目录在下次保存时使用。运行资源、ADB 和 OCR 路径需重新连接。更换不同哈希的 ONNX Runtime 需重启软件。</p>
             <div class="path-fields">
               <label class="field" for="asset-path">runtime-data.zip 路径<input id="asset-path" type="text" placeholder="留空时自动定位" autocomplete="off" spellcheck="false"></label>
               <label class="field" for="adb-path">ADB 可执行文件<input id="adb-path" type="text" placeholder="adb" autocomplete="off" spellcheck="false"></label>

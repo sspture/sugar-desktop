@@ -8,11 +8,15 @@ mod watchdog;
 
 use std::{
     path::PathBuf,
-    sync::{Arc, Mutex as StdMutex, MutexGuard},
+    sync::{
+        Arc, Mutex as StdMutex, MutexGuard,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use sugar_assets::Assets;
 use sugar_core::{
     GoalLedger, RunMode, TransactionId, Watchdog,
@@ -25,8 +29,8 @@ use sugar_driver::{
 };
 use sugar_ocr_onnx::{LocalOcr, ModelConfig};
 use sugar_runner::{
-    Control, Diagnosis, FrameTiming, LiveObserver, Observer, RunConfiguration, RunState, RunStatus,
-    Runner, StartError, TimingClock, TimingEvent, start_configured,
+    Control, Diagnosis, FrameTiming, LiveObserver, OBSERVATION_TIMEOUT, Observer, RunConfiguration,
+    RunState, RunStatus, Runner, StartError, TimingClock, TimingEvent, start_configured,
 };
 use sugar_vision::{Config, RgbaFrame};
 use tokio::{
@@ -47,6 +51,7 @@ use watchdog::RestartGame;
 const DRIVER_TIMEOUT: Duration = Duration::from_secs(5);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(8);
 const PREVIEW_INTERVAL: Duration = Duration::from_millis(334);
+static SESSION_INDEX: AtomicU64 = AtomicU64::new(0);
 
 pub struct RuntimeManager {
     review_mode: bool,
@@ -60,6 +65,7 @@ struct Session {
     preview: Arc<Mutex<Option<(Instant, Preview)>>>,
     worker: Worker,
     start_settings: Option<StartSettings>,
+    events: EventSink,
 }
 
 struct StartSettings {
@@ -93,6 +99,7 @@ struct Prepared {
     rules: RoundConfig,
     goals: GoalLedger,
     settings: SugarSettings,
+    resource_sha256: String,
 }
 
 impl RuntimeManager {
@@ -210,14 +217,6 @@ impl RuntimeManager {
         };
         let snapshot = lock(&session.display).snapshot.clone();
         *active = Some(session);
-        self.events.emit(RuntimeEvent::new(
-            "connection",
-            match mode {
-                ConnectionMode::ReadOnly => "已连接只读预览",
-                ConnectionMode::InputEnabled => "已连接运行模式，等待手动开始",
-            },
-            json!({"mode": mode, "routeNavigation": route_navigation}),
-        ));
         Ok(snapshot)
     }
 
@@ -236,12 +235,22 @@ impl RuntimeManager {
             complete_rounds: prepared.rules.entry.complete_rounds,
         });
         let clock = TimingClock::new();
+        let session_id = format!(
+            "{}-{}-{}",
+            clock.session_start_unix_us(),
+            std::process::id(),
+            SESSION_INDEX.fetch_add(1, Ordering::Relaxed)
+        );
+        let events = self.events.clone().for_session(session_id.clone());
         let started = Instant::now();
         let first = driver.capture_rgba().await.map_err(display_driver_error)?;
         let timing =
             FrameTiming::capture(clock, started.into(), started.into(), Instant::now().into());
         let (prepared, first, diagnosis) = observe(prepared, first, 0, clock, timing).await?;
         let mut snapshot = RuntimeSnapshot {
+            session_id: Some(session_id),
+            session_start_unix_us: Some(clock.session_start_unix_us()),
+            resource_sha256: Some(prepared.resource_sha256.clone()),
             mode: Some(mode),
             driver_source: source,
             ocr_backend: prepared.observer.ocr_backend_name(),
@@ -251,6 +260,23 @@ impl RuntimeManager {
             ..RuntimeSnapshot::default()
         };
         snapshot.use_diagnosis(&diagnosis, Some(elapsed_ms(started)));
+        events.emit(RuntimeEvent::new(
+            "connection",
+            match mode {
+                ConnectionMode::ReadOnly => "已连接只读预览",
+                ConnectionMode::InputEnabled => "已连接运行模式，等待手动开始",
+            },
+            json!({
+                "mode": mode,
+                "routeNavigation": !prepared.rules.disable_route_survey,
+                "appVersion": env!("CARGO_PKG_VERSION"),
+                "appCommit": option_env!("SUGAR_APP_COMMIT"),
+                "resourceSha256": snapshot.resource_sha256,
+                "ocrBackend": snapshot.ocr_backend.unwrap_or("disabled"),
+                "sessionStartUnixUs": snapshot.session_start_unix_us,
+                "driverSource": snapshot.driver_source,
+            }),
+        ));
         let display = Arc::new(StdMutex::new(Display {
             snapshot,
             image: Some(first),
@@ -264,7 +290,7 @@ impl RuntimeManager {
                     driver,
                     prepared,
                     display.clone(),
-                    self.events.clone(),
+                    events.clone(),
                     stop,
                     clock,
                 ));
@@ -284,11 +310,11 @@ impl RuntimeManager {
                 let round = Round::new(engine, rules, goals, 0);
                 let (runner, channels) = Runner::new(driver, observer, round);
                 let mut runner = runner
-                    .with_timing()
+                    .with_timing_clock(clock)
                     .with_route_diagnostics()
                     .with_player_diagnostics();
                 if let Some(restart) = restart {
-                    let events = self.events.clone();
+                    let events = events.clone();
                     runner = runner.with_formal_recovery(move |intent| {
                         restart.restart(intent.reason, events.clone())
                     });
@@ -297,7 +323,7 @@ impl RuntimeManager {
                     channels.status.clone(),
                     channels.events,
                     display.clone(),
-                    self.events.clone(),
+                    events.clone(),
                 ));
                 Worker::Runner {
                     control: channels.control,
@@ -313,6 +339,7 @@ impl RuntimeManager {
             preview: Arc::new(Mutex::new(None)),
             worker,
             start_settings,
+            events,
         })
     }
 
@@ -354,45 +381,61 @@ impl RuntimeManager {
     }
 
     pub async fn save_diagnostics(&self, directory: PathBuf) -> Result<SavedDiagnostic, String> {
-        let (snapshot, frame, history) = {
+        let requested_at_us = model::epoch_us();
+        let (display, events, runner) = {
             let sessions = self.session.lock().await;
             let session = sessions.as_ref().ok_or("尚未连接设备。")?;
-            let observed = if let Worker::Runner {
+            let runner = if let Worker::Runner {
                 control, status, ..
             } = &session.worker
             {
-                let mut fresh = status.clone();
-                let current = fresh.borrow().clone();
-                if current.state == RunState::Running {
-                    Some(current)
-                } else {
-                    let sequence = current.diagnosis.as_ref().map(|d| d.frame.sequence);
-                    control
-                        .send(Control::RefreshFrame)
-                        .await
-                        .map_err(|_| "运行会话已关闭。")?;
-                    let observed = tokio::time::timeout(
-                        CONTROL_TIMEOUT,
-                        fresh.wait_for(|state| {
-                            state
-                                .diagnosis
-                                .as_ref()
-                                .is_some_and(|d| Some(d.frame.sequence) != sequence)
-                        }),
-                    )
-                    .await
-                    .map_err(|_| "获取最新诊断画面超时。")?
-                    .map_err(|_| "运行会话已关闭。")?;
-                    Some(observed.clone())
-                }
+                Some((control.clone(), status.clone()))
             } else {
                 None
             };
-            let display = lock(&session.display);
+            (session.display.clone(), session.events.clone(), runner)
+        };
+        let observed = if let Some((control, mut status)) = runner {
+            let running = status.borrow().state == RunState::Running;
+            let deadline = if running {
+                Duration::from_secs(2)
+            } else {
+                CONTROL_TIMEOUT
+            };
+            tokio::time::timeout(deadline, async {
+                if !running && control.send(Control::RefreshFrame).await.is_err() {
+                    return None;
+                }
+                status
+                    .wait_for(|state| {
+                        state.latest_image.is_some()
+                            && state
+                                .diagnosis
+                                .as_ref()
+                                .and_then(|d| d.timing.as_ref())
+                                .is_some_and(|timing| {
+                                    timing
+                                        .session_start_unix_us
+                                        .saturating_add(timing.capture_end_us)
+                                        >= requested_at_us
+                                })
+                    })
+                    .await
+                    .ok()
+                    .map(|view| view.clone())
+            })
+            .await
+            .ok()
+            .flatten()
+        } else {
+            None
+        };
+        let (snapshot, frame, history) = {
+            let display = lock(&display);
             let mut snapshot = display.snapshot.clone();
             let frame = if let Some(observed) = observed {
                 snapshot.use_runner(&observed);
-                observed.latest_image.or_else(|| display.image.clone())
+                observed.latest_image
             } else {
                 display.image.clone()
             }
@@ -405,13 +448,18 @@ impl RuntimeManager {
             );
             (snapshot, frame, history)
         };
-        let saved =
-            tokio::task::spawn_blocking(move || save_capture(&directory, snapshot, frame, history))
-                .await
-                .map_err(|error| error.to_string())??;
-        self.events.emit(RuntimeEvent::new(
+        let saved = tokio::task::spawn_blocking(move || {
+            save_capture(&directory, snapshot, frame, history, requested_at_us)
+        })
+        .await
+        .map_err(|error| error.to_string())??;
+        events.emit(RuntimeEvent::new(
             "diagnostic",
-            "已保存原图和诊断",
+            if saved.stale {
+                "未取得新画面，已保存最后一帧"
+            } else {
+                "已保存原图和诊断"
+            },
             json!(&saved),
         ));
         Ok(saved)
@@ -456,7 +504,7 @@ impl RuntimeManager {
                 if status.borrow().pending.is_empty() {
                     applied_settings = Some((settings, config));
                 } else {
-                    self.events.emit(RuntimeEvent::new(
+                    session.events.emit(RuntimeEvent::new(
                         "control",
                         "先按原参数处理待核交易，新参数将在下一次开始时载入",
                         Value::Null,
@@ -516,7 +564,7 @@ impl RuntimeManager {
             }),
         );
         lock(&session.display).history.event(&event);
-        self.events.emit(event);
+        session.events.emit(event);
         Ok(())
     }
 
@@ -549,7 +597,7 @@ impl RuntimeManager {
         let mut display = lock(&session.display);
         display.snapshot.use_runner(&status.borrow());
         display.history.event(&event);
-        self.events.emit(event);
+        session.events.emit(event);
         Ok(display.snapshot.clone())
     }
 
@@ -558,29 +606,33 @@ impl RuntimeManager {
         let Some(session) = active.as_mut() else {
             return Ok(());
         };
-        match &mut session.worker {
+        if let Worker::Runner {
+            control, status, ..
+        } = &mut session.worker
+            && !control.is_closed()
+        {
+            stop_runner(control, status, false).await?;
+        }
+        let mut session = active.take().expect("an attached session was checked");
+        let result = match &mut session.worker {
             Worker::Preview { shutdown, task } => {
                 if let Some(signal) = shutdown.take() {
                     let _ = signal.send(());
                 }
-                finish_task(task).await?;
+                finish_task(task).await
             }
             Worker::Runner {
-                control,
-                status,
-                runner,
-                monitor,
-                ..
+                runner, monitor, ..
             } => {
-                stop_runner(control, status, false).await?;
-                finish_task(runner).await?;
-                finish_task(monitor).await?;
+                let runner = finish_task(runner).await;
+                let monitor = finish_task(monitor).await;
+                runner.and(monitor)
             }
-        }
-        *active = None;
-        self.events
+        };
+        session
+            .events
             .emit(RuntimeEvent::new("connection", "连接已断开", Value::Null));
-        Ok(())
+        result
     }
 }
 
@@ -663,7 +715,14 @@ fn prepare(
     models: Option<ModelConfig>,
     complete_rounds: u16,
 ) -> Result<Prepared, String> {
-    let mut observer = LiveObserver::load_local(&assets, Config::default(), models.as_ref())
+    let bytes = std::fs::read(&assets)
+        .map_err(|error| format!("无法加载运行资源 {} {error}", assets.display()))?;
+    let resource_sha256 = format!("{:x}", Sha256::digest(&bytes));
+    let data = Assets::from_runtime_zip(&bytes)
+        .map_err(|error| format!("无法加载运行资源 {} {error}", assets.display()))?;
+    drop(bytes);
+    let provider = models.as_ref().map(LocalOcr::load).unwrap_or_default();
+    let mut observer = LiveObserver::from_assets(data, Config::default(), provider, None)
         .map_err(|error| format!("无法加载运行资源 {} {error}", assets.display()))?
         .with_route_survey();
     let mut compiled = compile_run(observer.assets(), &settings, complete_rounds)?;
@@ -675,6 +734,7 @@ fn prepare(
         rules: compiled.rules,
         goals: compiled.goals,
         settings,
+        resource_sha256,
     })
 }
 
@@ -713,18 +773,24 @@ async fn observe(
     clock: TimingClock,
     mut timing: FrameTiming,
 ) -> Result<(Prepared, RgbaFrame, Diagnosis), String> {
-    let (prepared, frame, mut diagnosis, started, finished) =
-        tokio::task::spawn_blocking(move || {
+    let (done, observed) = oneshot::channel();
+    std::thread::Builder::new()
+        .name("sugar-preview-observer".into())
+        .spawn(move || {
             let started = Instant::now();
-            let diagnosis = prepared
+            let result = prepared
                 .observer
                 .observe(&frame, sequence, &prepared.rules, &prepared.goals)
-                .map_err(|error| error.to_string())?
-                .diagnosis;
-            Ok::<_, String>((prepared, frame, diagnosis, started, Instant::now()))
+                .map_err(|error| error.to_string())
+                .map(|observed| (prepared, frame, observed.diagnosis, started, Instant::now()));
+            let _ = done.send(result);
         })
-        .await
-        .map_err(|error| error.to_string())??;
+        .map_err(|error| error.to_string())?;
+    let (prepared, frame, mut diagnosis, started, finished) =
+        tokio::time::timeout(OBSERVATION_TIMEOUT, observed)
+            .await
+            .map_err(|_| format!("预览画面识别超过 {} ms", OBSERVATION_TIMEOUT.as_millis()))?
+            .map_err(|error| error.to_string())??;
     timing.sequence = Some(sequence);
     timing.observer_start_us = Some(clock.at(started.into()));
     timing.observer_end_us = Some(clock.at(finished.into()));
@@ -807,7 +873,7 @@ fn set_error(display: &StdMutex<Display>, events: &EventSink, error: String) {
     let mut display = lock(display);
     if display.snapshot.error.as_ref() != Some(&error) {
         display.snapshot.error = Some(error.clone());
-        let event = RuntimeEvent::new("error", error, Value::Null);
+        let event = events.stamp(RuntimeEvent::new("error", error, Value::Null));
         display.history.event(&event);
         drop(display);
         events.emit(event);
@@ -856,11 +922,11 @@ async fn monitor_runner(
                     if let sugar_runner::RunEvent::Decision(step, event, route) = &message {
                         lock(&display).snapshot.decision = Some(model::RuntimeDecision::from_step(
                             step,
-                            event.as_ref(),
+                            event.as_deref(),
                             route.as_deref(),
                         ));
                     }
-                    if let Some(event) = RuntimeEvent::from_runner(message) {
+                    if let Some(event) = RuntimeEvent::from_runner(message).map(|event| events.stamp(event)) {
                         {
                             let mut display = lock(&display);
                             if event.kind == "error" {
@@ -965,11 +1031,13 @@ async fn stop_runner(
 }
 
 async fn finish_task<T>(task: &mut JoinHandle<T>) -> Result<(), String> {
-    tokio::time::timeout(CONTROL_TIMEOUT, task)
-        .await
-        .map_err(|_| "等待运行线程结束超时。".to_owned())?
-        .map(|_| ())
-        .map_err(|error| error.to_string())
+    match tokio::time::timeout(CONTROL_TIMEOUT, &mut *task).await {
+        Ok(result) => result.map(|_| ()).map_err(|error| error.to_string()),
+        Err(_) => {
+            task.abort();
+            Err("等待运行线程结束超时，已退出会话。".into())
+        }
+    }
 }
 
 #[cfg(test)]

@@ -129,6 +129,7 @@ pub struct ExtraRewardObservation {
     pub unavailable: bool,
     pub ready: bool,
     pub count: Option<u16>,
+    pub existing_card_text: bool,
     pub view: ExtraRewardView,
     pub receipt: bool,
 }
@@ -214,6 +215,7 @@ struct ExtraPayment {
     phase: ExtraPhase,
     token: Option<ReceiptEvidence>,
     at: u64,
+    opening_count: Option<u16>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -381,6 +383,7 @@ impl CommonState {
             phase: ExtraPhase::Confirming,
             token: None,
             at,
+            opening_count: None,
         });
     }
 
@@ -572,6 +575,10 @@ impl CommonState {
                     phase,
                     token,
                     at: ctx.now_ms,
+                    opening_count: obs
+                        .extra_reward
+                        .count
+                        .or_else(|| self.extra_payment.and_then(|payment| payment.opening_count)),
                 });
             }
             ExtraRewardCancel => {
@@ -580,6 +587,7 @@ impl CommonState {
                     phase: ExtraPhase::Canceling,
                     token: None,
                     at: ctx.now_ms,
+                    opening_count: None,
                 });
             }
             StorageDelete if ctx.frame.page == PageId::StorageList => {
@@ -1166,10 +1174,17 @@ fn extra_reward(
         }) {
             return Some(RuleDecision::Idle);
         }
+        let previous_count = payment.and_then(|payment| payment.opening_count);
+        let count_proved = reward.count.is_some_and(|count| count > 0)
+            || reward.count.is_none()
+                && reward.existing_card_text
+                && previous_count.is_some_and(|count| count > 0);
+        let unread_expired = ctx.now_ms.saturating_sub(state.entered_at) >= 1_500;
         return Some(
             if !cfg.extra_reward
                 || reward.count == Some(0)
                 || reward.unavailable
+                || unread_expired && (!count_proved || !reward.ready)
                 || payment.is_some_and(|payment| payment.phase == ExtraPhase::Canceling)
             {
                 tap(
@@ -1177,7 +1192,7 @@ fn extra_reward(
                     LogicalPoint::new(450, 511),
                     Completion::Departed,
                 )
-            } else if reward.ready {
+            } else if reward.ready && count_proved {
                 transaction(
                     ExtraRewardConfirm,
                     LogicalPoint::new(824, 511),

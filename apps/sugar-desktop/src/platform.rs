@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sugar_assets::Assets;
 use sugar_ocr_onnx::{
-    DETECTOR_FILE, DICTIONARY_FILE, LocalOcr, ModelConfig, ModelHashes, RECOGNIZER_FILE,
-    RUNTIME_FILE,
+    DETECTOR_FILE, DICTIONARY_FILE, LocalOcr, ModelConfig, ModelHashes, OcrUnavailable,
+    RECOGNIZER_FILE, RUNTIME_FILE,
 };
 
 use crate::settings::write_json_atomic;
@@ -405,6 +405,10 @@ fn probe_ocr(pref: &DesktopPreferences) -> OcrView {
                             "模型已校验 · OCR 后端 {}",
                             provider.backend_name().unwrap_or("CPU")
                         ),
+                    ),
+                    Some(OcrUnavailable::RuntimeConflict(_)) => (
+                        "restartRequired",
+                        "当前软件已使用不同哈希的 ONNX Runtime。请重启软件后重新连接。".into(),
                     ),
                     Some(error) => ("invalid", format!("模型无法加载。{error}")),
                 }

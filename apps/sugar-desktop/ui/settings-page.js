@@ -542,24 +542,9 @@ function renderPowers(){
  $('season-strategy-title').textContent=rule?'S'+attribute.season+' 专属策略':'赛季策略';
  if(!rule){
   rememberSeasonTargets();values.c17=false;values.c20=false;
-  if(boot.s1TabooCards&&attribute.name&&attribute.name===boot.elements[1]){
-   var rows=$('season-rows'),cards=boot.s1TabooCards,ids=Object.keys(cards);
-   var taboo=seasonOptions.s1Taboo,locale=runOptions.recognitionLocale==='zh-TW'?1:0;
-   rows.appendChild(field('s1-taboo-card','指定禁忌卡牌',
-    ['不指定'].concat(ids.map(function(id){return cards[id][locale]})),null,[''].concat(ids),{
-     value:taboo?taboo.card:'',change:function(card){
-      if(card)seasonOptions.s1Taboo={card:card,count:taboo?taboo.count:1};
-      else delete seasonOptions.s1Taboo;
-      markChanged()
-     }
-    }));
-   if(taboo)rows.appendChild(field('s1-taboo-count',locale?'目標張數':'目标张数',locale?['1 張','2 張']:['1 张','2 张'],null,[1,2],{
-    value:taboo.count,change:function(count){taboo.count=count;markChanged()}
-   }));
-   var hint=document.createElement('p');
-   hint.textContent=locale?'指定後優先尋找次元隧道。要兩張時先領第一張，再用可複製禁忌卡的事件。暫不作為合格存檔條件。':'指定后优先寻找次元隧道。要两张时先领第一张，再用可复制禁忌卡的事件。暂不作为合格存档条件。';
-   rows.appendChild(hint);
-  }else $('season-rows').textContent='此属性暂无专属目标。';
+  $('season-rows').textContent=attribute.name&&attribute.name===boot.elements[1]
+   ?'S1 定向禁忌卡刷取暂未在正式版开放。'
+   :'此属性暂无专属目标。';
   $('season-strategy').textContent='此属性使用通用策略。';
   updateRows();return
  }

@@ -247,6 +247,7 @@ struct Replacement {
 
 #[derive(Clone, Debug, Default)]
 struct ListScan {
+    commands: u8,
     forward: bool,
     same: u8,
     previous: Option<Vec<bool>>,
@@ -820,6 +821,16 @@ impl CodexState {
             CodexTarget::Remembered { element } => (self.remembered_map, element),
         };
         let since = self.synthesis_at.unwrap_or(self.entered_at);
+        if !cfg.debug
+            && (ctx.now_ms.saturating_sub(self.entered_at) >= 18_000
+                || self.map_scan.commands >= 10
+                || self.element_scan.commands >= 10)
+            && (details.map.is_none()
+                || details.element.is_none()
+                || details_match(details, CodexDetails { map, element }).conflict)
+        {
+            return hold();
+        }
         if ctx.now_ms.saturating_sub(since) < 1000 {
             return idle();
         }
@@ -836,6 +847,7 @@ impl CodexState {
                 self.map_scan
                     .decide(ctx.now_ms, row, ev.synthesis.map_list.as_deref(), 185);
             if matches!(action.decision(), RuleDecision::Offer(_)) {
+                self.map_scan.commands = self.map_scan.commands.saturating_add(1);
                 self.synthesis_at = Some(ctx.now_ms);
             }
             return action;
@@ -866,6 +878,7 @@ impl CodexState {
                     382,
                 );
                 if matches!(action.decision(), RuleDecision::Offer(_)) {
+                    self.element_scan.commands = self.element_scan.commands.saturating_add(1);
                     self.synthesis_at = Some(ctx.now_ms);
                 }
                 return action;

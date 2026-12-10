@@ -1,6 +1,11 @@
 //! Explicit packaged-executable smoke entry point. It never constructs a device driver.
 
-use std::{fs, path::Path, path::PathBuf, time::Instant};
+use std::{
+    fs,
+    path::Path,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result, anyhow, ensure};
 use serde::Deserialize;
@@ -121,14 +126,26 @@ pub(crate) fn run(input: &Path, output: &Path) -> Result<()> {
         imported["selected"] != copy["selected"],
         "import overwrote a profile"
     );
+    let original_profile = sugar_core::settings::SettingsProfile::import_ds1(
+        &input.legacy_ds1,
+        None,
+        &SettingsCatalog::new(&assets)?,
+    )?;
     let mut draft = settings_action(
         "profile_load",
         json!({"id":copy["selected"],"confirmed":true}),
     )?["settings"]
         .clone();
+    for id in [32, 36] {
+        let imported = original_profile.settings().controls().choice(id);
+        ensure!(
+            draft["values"][format!("c{id}")].as_u64() == imported.map(u64::from),
+            "DS1 lost legacy c{id}"
+        );
+    }
     draft["values"]["c2"] = json!(2);
     settings_action("save", draft)?;
-    let reopened = LocalSettings::new(data);
+    let reopened = LocalSettings::new(data.clone());
     let active_settings = reopened.active(&assets).map_err(anyhow::Error::msg)?;
     ensure!(
         active_settings.controls().choice(2) == Some(2),
@@ -172,6 +189,7 @@ pub(crate) fn run(input: &Path, output: &Path) -> Result<()> {
         AffixExclusions::new(AffixFamily::ALL.into_iter().map(|family| (family, 1)));
     prepared.rules.codex.season_exclusions = prepared.rules.codex.codex_exclusions.clone();
     let mut frames = Vec::new();
+    let mut connection_frame = None;
     for (index, case) in input.frames.into_iter().enumerate() {
         prepared.observer.set_vision_config(Config {
             locale: Some("zh-CN".into()),
@@ -182,6 +200,7 @@ pub(crate) fn run(input: &Path, output: &Path) -> Result<()> {
         let bitmap = image::open(case.path)?.into_rgba8();
         let (width, height) = bitmap.dimensions();
         let frame = RgbaFrame::from_capture(bitmap.into_raw(), width, height)?;
+        connection_frame.get_or_insert_with(|| frame.clone());
         let start = Instant::now();
         let observed = prepared.observer.observe(
             &frame,
@@ -221,11 +240,72 @@ pub(crate) fn run(input: &Path, output: &Path) -> Result<()> {
         };
         frames.push(json!({"id":case.id,"page":page.raw(),"proof":observed.diagnosis.proof,"read":read,"cold_ms":start.elapsed().as_secs_f64()*1000.0}));
     }
+    let connection = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(replay_connection(
+            &data.join("logs"),
+            prepared,
+            connection_frame.context("a real replay frame is required")?,
+        ))?;
     fs::write(
         output,
         serde_json::to_vec_pretty(
-            &json!({"version":env!("CARGO_PKG_VERSION"),"app_id":id,"ocr":view["ocr"],"settings":{"legacy_read":true,"read_write":true,"ds1_roundtrip":true,"independent_import":true},"frames":frames}),
+            &json!({"version":env!("CARGO_PKG_VERSION"),"app_id":id,"ocr":view["ocr"],"settings":{"legacy_read":true,"read_write":true,"ds1_roundtrip":true,"independent_import":true,"ds1_legacy_controls":true},"connection":connection,"frames":frames}),
         )?,
     )?;
     Ok(())
+}
+
+async fn replay_connection(
+    logs: &Path,
+    prepared: super::Prepared,
+    frame: RgbaFrame,
+) -> Result<Value> {
+    let backend = prepared
+        .observer
+        .ocr_backend_name()
+        .context("missing replay OCR backend")?;
+    let hash = prepared.resource_sha256.clone();
+    let manager = super::RuntimeManager::for_mode(logs.to_owned(), true);
+    let driver = sugar_driver::ReplayDriver::new(vec![frame], None);
+    let session = manager
+        .attach(
+            driver,
+            prepared,
+            super::ConnectionMode::ReadOnly,
+            None,
+            None,
+        )
+        .await
+        .map_err(anyhow::Error::msg)?;
+    *manager.session.lock().await = Some(session);
+    manager.disconnect().await.map_err(anyhow::Error::msg)?;
+    let path = logs.join("runtime.jsonl");
+    let connection = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(record) = fs::read_to_string(&path).ok().and_then(|raw| {
+                raw.lines()
+                    .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                    .find(|record| record["kind"] == "connection")
+            }) {
+                break record;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("no runtime.jsonl connection record")?;
+    let data = &connection["data"];
+    ensure!(
+        connection["sessionId"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+            && data["appVersion"] == env!("CARGO_PKG_VERSION")
+            && option_env!("SUGAR_APP_COMMIT").is_some_and(|commit| data["appCommit"] == commit)
+            && data["resourceSha256"] == hash
+            && data["ocrBackend"] == backend,
+        "unexpected replay connection metadata: {connection}"
+    );
+    Ok(connection)
 }

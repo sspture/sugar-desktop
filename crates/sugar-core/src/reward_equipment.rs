@@ -314,6 +314,8 @@ impl EquipmentState {
                 stop()
             } else if view.refine_ready {
                 leave_recipient(true, false, age)
+            } else if age >= 2_500 {
+                stop()
             } else {
                 wait()
             });
@@ -346,6 +348,13 @@ impl EquipmentState {
             &mut self.unread[2],
             ctx.frame.sequence,
         ) {
+            GearRead::Pending if !cfg.debug && age >= 2_500 => {
+                return Some(if shop || view.refine_ready {
+                    leave_recipient(true, shop, age)
+                } else {
+                    stop()
+                });
+            }
             GearRead::Pending => return Some(wait()),
             GearRead::Blocked => return Some(stop()),
             GearRead::Ready(candidate) => candidate,
@@ -357,7 +366,12 @@ impl EquipmentState {
             || candidate.other_octopus
             || shop && view.engraving_only_shop && candidate.mark_fact().is_none()
         {
-            return Some(leave_recipient(true, shop, age));
+            let mut plan = leave_recipient(true, shop, age);
+            plan.commit.reject_wrong_shop_engraving = shop
+                && view.engraving_only_shop
+                && matches!(&view.recipient.mark, EngravingRead::Known(name)
+                    if marks.is_some_and(|target| !target.accepted().contains(name)));
+            return Some(plan);
         }
         if !candidate.facts.is_empty() {
             let wear = candidate.wear();
@@ -369,7 +383,13 @@ impl EquipmentState {
             && let Some(slot) = candidate.slot
         {
             let Some(empty) = view.empty_actors else {
-                return Some(wait());
+                return Some(if cfg.debug || age < 2_500 {
+                    wait()
+                } else if view.refine_ready {
+                    leave_recipient(true, false, age)
+                } else {
+                    stop()
+                });
             };
             let protected = ledger
                 .item(GoalKind::Gear(slot))

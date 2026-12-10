@@ -179,7 +179,7 @@ fn initialize_runtime(path: PathBuf, sha256: [u8; 32]) -> Result<(), OcrUnavaila
         .lock()
         .map_err(|_| OcrUnavailable::Runtime("prior initialization failed".into()))?;
     if let Some(active) = configured.as_ref() {
-        return if (active.path == path) && (active.sha256 == sha256) {
+        return if active.sha256 == sha256 {
             Ok(())
         } else {
             Err(OcrUnavailable::RuntimeConflict(active.path.clone()))
@@ -528,5 +528,39 @@ mod tests {
             LocalOcr::load(&cfg).unavailable_reason(),
             Some(OcrUnavailable::Runtime(_))
         ));
+    }
+
+    #[test]
+    #[ignore = "requires the four verified offline PP-OCR files in SUGAR_TEST_OCR_MODELS"]
+    fn reopens_an_identical_verified_runtime_from_a_second_model_directory() {
+        let first = PathBuf::from(std::env::var_os("SUGAR_TEST_OCR_MODELS").unwrap());
+        let second = ModelFixture::new();
+        let copy_hash = |name: &str| {
+            let bytes = fs::read(first.join(name)).unwrap();
+            fs::write(second.0.join(name), &bytes).unwrap();
+            Sha256::digest(bytes).into()
+        };
+        let hashes = ModelHashes {
+            detector: copy_hash(DETECTOR_FILE),
+            recognizer: copy_hash(RECOGNIZER_FILE),
+            dictionary: copy_hash(DICTIONARY_FILE),
+            runtime: copy_hash(RUNTIME_FILE),
+        };
+        assert_ne!(first, second.0);
+        for root in [&first, &second.0] {
+            let provider = LocalOcr::load(&ModelConfig::from_directory(root, hashes));
+            assert!(provider.available(), "{:?}", provider.unavailable_reason());
+            let frame = RgbaFrame::new(vec![0; 1280 * 720 * 4]).unwrap();
+            let crop = frame
+                .view(Rotation::Normal, None)
+                .crop(Rect {
+                    x: 5,
+                    y: 7,
+                    w: 24,
+                    h: 18,
+                })
+                .unwrap();
+            assert!(provider.infer(OcrSite::ShopCredits, crop).is_ok());
+        }
     }
 }

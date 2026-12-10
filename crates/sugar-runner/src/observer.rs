@@ -77,7 +77,16 @@ impl<P: OcrProvider> LiveObserver<P> {
         provider: P,
         exclusion: Option<Rect>,
     ) -> anyhow::Result<Self> {
-        let assets = Arc::new(Assets::load_runtime(path)?);
+        Self::from_assets(Assets::load_runtime(path)?, config, provider, exclusion)
+    }
+
+    pub fn from_assets(
+        assets: Assets,
+        config: Config,
+        provider: P,
+        exclusion: Option<Rect>,
+    ) -> anyhow::Result<Self> {
+        let assets = Arc::new(assets);
         let recognizer = Recognizer::from_shared(Arc::clone(&assets), exclusion)?;
         Ok(Self {
             assets,
@@ -153,10 +162,20 @@ impl<P: OcrProvider + Send + 'static> Observer for LiveObserver<P> {
             self.clear();
             self.source_size = Some(image.source_size());
         }
+        let actual_vision;
+        let vision = if let Some(actual) = config.entered_codex {
+            actual_vision = Config {
+                season: actual.element.map(i64::from),
+                ..self.config.clone()
+            };
+            &actual_vision
+        } else {
+            &self.config
+        };
         let previous_rotation = self.session.confirmed_rotation();
-        let result =
-            self.recognizer
-                .read_live(image, &mut self.session, &self.config, &self.provider);
+        let result = self
+            .recognizer
+            .read_live(image, &mut self.session, vision, &self.provider);
         if previous_rotation.is_some() && previous_rotation != self.session.confirmed_rotation() {
             self.provider.clear_cache();
             self.generation = self.generation.saturating_add(1);
@@ -164,7 +183,7 @@ impl<P: OcrProvider + Send + 'static> Observer for LiveObserver<P> {
         }
         let mut rules = self.recognizer.round_observation(
             image,
-            &self.config,
+            vision,
             &result,
             RoundVisionContext {
                 config,
@@ -177,7 +196,7 @@ impl<P: OcrProvider + Send + 'static> Observer for LiveObserver<P> {
             rules.route.survey_enabled = true;
             rules.route.survey_view =
                 self.recognizer
-                    .route_survey_view(image, &result, self.config.season);
+                    .route_survey_view(image, &result, vision.season);
         }
         if let Some(point) = self.gold_focus {
             rules.route.safety.focused_gold =
@@ -266,7 +285,7 @@ fn diagnostic_evidence(
                                 "row": row,
                                 "column": to.column(),
                                 "kind": format!("{:?}", tile.kind),
-                                "seasonReward": tile.season_reward_name(config.season.season),
+                                "seasonReward": tile.season_reward_name(config.run_season()),
                             })
                         })
                     })
@@ -354,6 +373,7 @@ fn diagnostic_evidence(
             "credits": rules.route.shop.credits,
             "refreshAvailable": rules.route.shop.refresh_available,
             "refreshPrice": rules.route.shop.refresh_price.map(|price| format!("{price:?}")),
+            "freeRefreshRemaining": rules.route.shop.free_remaining,
             "removalUnavailable": rules.route.shop.removal_unavailable,
             "shelves": rules.route.shop.items.iter().zip(&rules.shop_item_names).enumerate().map(
                 |(index, (item, name))| json!({

@@ -44,6 +44,44 @@ pub struct RoundConfig {
     pub neutral_season: Option<u8>,
     pub neutral_event_map: Option<String>,
     pub neutral_event_season: Option<u8>,
+    pub entered_codex: Option<crate::codex_entry::CodexDetails>,
+}
+
+impl RoundConfig {
+    pub fn run_element(&self) -> Option<u8> {
+        self.entered_codex.map_or(
+            self.neutral_event_season.or(self.neutral_season),
+            |actual| actual.element,
+        )
+    }
+
+    pub fn run_season(&self) -> Season {
+        self.entered_codex.map_or(self.season.season, |actual| {
+            actual
+                .element
+                .map_or(Season::Unspecified, Season::from_element)
+        })
+    }
+
+    fn run_map(&self) -> Option<&str> {
+        match self.entered_codex {
+            Some(actual) => actual
+                .map
+                .and_then(|id| self.codex.maps.get(usize::from(id.checked_sub(1)?)))
+                .map(|map| map.name.as_str()),
+            None => self.neutral_event_map.as_deref(),
+        }
+    }
+
+    fn run_season_config(&self) -> std::borrow::Cow<'_, SeasonConfig> {
+        if self.entered_codex.is_none() {
+            return std::borrow::Cow::Borrowed(&self.season);
+        }
+        let mut config = self.season.clone();
+        config.season = self.run_season();
+        config.event_season = config.season;
+        std::borrow::Cow::Owned(config)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -105,7 +143,11 @@ impl RouteDomain {
             PageId::Event => Some(Self::Event),
             PageId::Shop => Some(Self::Shop),
             PageId::Safety => Some(Self::Safety),
-            PageId::Confirmation if route.shop.refresh_confirmation.is_some() => Some(Self::Shop),
+            PageId::Confirmation
+                if route.shop.refresh_confirmation.is_some() || route.shop.free_refresh_owned =>
+            {
+                Some(Self::Shop)
+            }
             PageId::NetworkDialog if route.safety.meditation_dialog_verified => Some(Self::Safety),
             _ => None,
         }
@@ -177,7 +219,30 @@ pub struct Round {
     pub season: SeasonState,
     route_survey: crate::route_survey_runtime::SurveyRuntime,
     team_start: Option<(AttemptId, u64)>,
+    codex_entry_pending: Option<(AttemptId, u64, crate::codex_entry::CodexDetails)>,
+    confirmed_entry: Option<EntrySignature>,
     next_transaction: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EntrySignature {
+    chapter: crate::entry::Chapter,
+    difficulty: crate::entry::SeasonDifficulty,
+    target: crate::codex_entry::CodexTarget,
+    slot: crate::codex_entry::CodexSlot,
+    element: u8,
+}
+
+impl From<&RoundConfig> for EntrySignature {
+    fn from(config: &RoundConfig) -> Self {
+        Self {
+            chapter: config.entry.chapter,
+            difficulty: config.entry.difficulty,
+            target: config.codex.target,
+            slot: config.codex.slot,
+            element: config.codex.regular_element,
+        }
+    }
 }
 
 impl Round {
@@ -209,6 +274,8 @@ impl Round {
             season: SeasonState::default(),
             route_survey: Default::default(),
             team_start: None,
+            codex_entry_pending: None,
+            confirmed_entry: None,
             memory_assignment: None,
             reward_commit: BTreeMap::new(),
             cards,
@@ -246,14 +313,26 @@ impl Round {
         config: RoundConfig,
         goals: GoalLedger,
     ) {
+        let last_entry = self
+            .confirmed_entry
+            .unwrap_or_else(|| EntrySignature::from(&self.config));
+        let entry_changed = last_entry != EntrySignature::from(&config);
         let mut next = Self::with_engine(self.engine.restart(now_ms, engine), config, goals);
+        if entry_changed || self.entry.requires_home() {
+            next.entry.require_entry_recheck();
+            next.config.entered_codex = None;
+        } else {
+            next.config.entered_codex = self.config.entered_codex;
+            next.codex_entry_pending = self.codex_entry_pending;
+            next.confirmed_entry = self.confirmed_entry;
+        }
         next.next_transaction = self.next_transaction;
         *self = next;
     }
 
     pub fn route_chart(&self) -> Option<crate::route_survey_runtime::RouteChart> {
         self.route_survey.chart().map(|mut chart| {
-            chart.season = self.config.season.season;
+            chart.season = self.config.run_season();
             chart
         })
     }
@@ -286,6 +365,11 @@ impl Round {
             frame.page = PageId::ExpandedMap;
             frame.quality = crate::FrameQuality::Known;
             frame.rotation = original.season.s1.expanded_rotation.or(frame.rotation);
+        }
+        if frame.page == PageId::Unknown {
+            frame.flags.route_survey_exit = self
+                .route_survey
+                .release_if_unclassified(now_ms, self.config.disable_route_survey);
         }
         frame.flags.crystal_spend = frame
             .flags
@@ -413,6 +497,20 @@ impl Round {
                     self.route_survey = Default::default();
                 }
                 self.route_survey.observe(frame.page);
+                if let Some((_, sequence, details)) = self.codex_entry_pending
+                    && frame.sequence > sequence
+                    && matches!(
+                        frame.page,
+                        PageId::Formation
+                            | PageId::NightmarePrompt
+                            | PageId::Route
+                            | PageId::Battle
+                    )
+                {
+                    self.config.entered_codex = Some(details);
+                    self.codex_entry_pending = None;
+                }
+                let season_config = self.config.run_season_config();
                 if let Some((_, starting_sequence)) = self.team_start
                     && frame.sequence > starting_sequence
                     && matches!(
@@ -441,7 +539,9 @@ impl Round {
                         self.cards.arm_opening_card(
                             &self.goals,
                             &self.config.neutral,
-                            self.config.neutral_season,
+                            self.config
+                                .entered_codex
+                                .map_or(self.config.neutral_season, |actual| actual.element),
                         );
                     }
                     self.power = PowerState::default();
@@ -472,28 +572,39 @@ impl Round {
                 common.notice.removal_submitted |= self.cards.removal_submitted();
                 common.notice.removal_complete |= readback.removal_complete;
                 let mut route = original.route.clone();
+                if frame.page == PageId::Shop {
+                    route.shop.match_names(
+                        &original.shop_item_names,
+                        &self.goals,
+                        self.config.recipient.desire_target.as_ref(),
+                        &self.config.equipment,
+                    );
+                }
                 if matches!(frame.page, PageId::Route | PageId::Shop | PageId::Safety)
                     && !self.config.routes.event.collecting
                 {
                     route.card_demand = crate::route_handlers::CardRouteDemand::from_goals(
                         &self.goals,
                         &self.config.neutral,
-                        self.config.neutral_event_map.as_deref(),
-                        self.config
-                            .neutral_event_season
-                            .or(self.config.neutral_season),
+                        self.config.run_map(),
+                        self.config.run_element(),
                     );
                 }
                 let linked = self.routes.last_frame.map(|anchor| anchor.page);
-                let owned_refresh = route.shop.refresh_dialog_candidate
-                    && linked == Some(PageId::Shop)
-                    && self.routes.shop.payment_pending()
+                let shop_owns_confirmation = linked == Some(PageId::Shop)
                     && !self.routes.shop.removal_requested()
                     && !self.cards.protect_modal()
                     && readback.removal_modal.is_none()
                     && original.codex.modal.is_none()
                     && !transaction_in_flight
                     && !context.has_suspended;
+                let owned_refresh = shop_owns_confirmation
+                    && route.shop.refresh_dialog_candidate
+                    && self.routes.shop.payment_pending();
+                route.shop.free_refresh_owned = shop_owns_confirmation
+                    && route.shop.free_refresh_confirm.is_some()
+                    && self.routes.shop.free_refresh_pending()
+                    && !self.routes.shop.payment_pending();
                 if route.shop.refresh_confirmation.is_some() || owned_refresh {
                     route.shop.refresh_confirmation = id;
                 }
@@ -523,11 +634,11 @@ impl Round {
                 season.s3.floor1_end_shop |= arrival.is_some_and(|arrival| arrival.first_floor_end);
                 season.s3.before_boss_shop |= arrival.is_some_and(|arrival| arrival.before_boss);
                 season.s3.octopus_retry_needed |= self.equipment.octopus_retry_pending;
-                let watch_octopus = self.config.season.season == Season::S3
-                    && self.config.season.s3.first_floor_octopus
+                let watch_octopus = season_config.season == Season::S3
+                    && season_config.s3.first_floor_octopus
                     && self.config.entry.mode == crate::entry::TeamMode::Nightmare
                     && self.entry.active_run()
-                    && !self.config.season.collecting
+                    && !season_config.collecting
                     && season.floor == Some(FloorProgress::First);
                 season.s3.octopus_seen = season.s3.octopus_seen.or_else(|| {
                     (watch_octopus && !self.equipment.first_floor_octopus_unread)
@@ -546,10 +657,11 @@ impl Round {
                         .any(|slot| self.goals.wants(crate::GoalKind::Gear(slot), None));
                 season.blocked_transaction |= transaction_in_flight || context.has_suspended;
                 season.escaping |= self.common.escape_requested;
-                self.season.observe(&context, &self.config.season, &season);
+                self.season
+                    .observe(&context, season_config.as_ref(), &season);
                 let mut cards = original.cards.clone();
                 cards.linked_page = linked;
-                cards.reserved_taboo_copy |= self.config.season.s1.copies == 2
+                cards.reserved_taboo_copy |= season_config.s1.copies == 2
                     && self.routes.events.confirmed_taboo_copy()
                     && self
                         .goals
@@ -680,13 +792,13 @@ impl Round {
                 }
                 if frame.page == PageId::DesireReward {
                     let before = self.desire_shop.clone();
-                    let season_policy = (self.config.season.season == Season::S4).then(|| {
+                    let season_policy = (season_config.season == Season::S4).then(|| {
                         (
                             &season.s4,
-                            &self.config.season.s4.target,
+                            &season_config.s4.target,
                             self.season
                                 .s4
-                                .paid_goal_ready(&self.config.season, &season.s4),
+                                .paid_goal_ready(season_config.as_ref(), &season.s4),
                         )
                     });
                     if let Some(plan) = self.desire_shop.decide_with_season(
@@ -718,7 +830,7 @@ impl Round {
                 }
                 if let Some(plan) =
                     self.season
-                        .decide(&context, &self.config.season, &season, &self.goals, id)
+                        .decide(&context, season_config.as_ref(), &season, &self.goals, id)
                 {
                     if matches!(plan.decision(), RuleDecision::Offer(_)) {
                         rewards_undo = Some(RewardChange::Season(Box::new(before_season)));
@@ -771,9 +883,11 @@ impl Round {
                 ) {
                     let mut recipient = original.recipient.clone();
                     let mut recipient_config = self.config.recipient.clone();
-                    if self.config.season.season == Season::S4 {
-                        recipient_config.desire_target =
-                            self.season.desire_shop_target(&self.config.season).cloned();
+                    if season_config.season == Season::S4 {
+                        recipient_config.desire_target = self
+                            .season
+                            .desire_shop_target(season_config.as_ref())
+                            .cloned();
                     }
                     let mut gear = original.equipment.clone();
                     let prior = self.routes.prior_business();
@@ -819,15 +933,25 @@ impl Round {
                             recipient
                                 .shop
                                 .or_else(|| match choice.map(|choice| choice.item)? {
-                                    ShopItemKind::Card => {
-                                        Some(RecipientShop::Card { planned: None })
-                                    }
+                                    ShopItemKind::Card => Some(RecipientShop::Card {
+                                        planned: self.routes.shop.planned_name().cloned(),
+                                    }),
                                     ShopItemKind::Desire => self
                                         .config
                                         .recipient
                                         .desire_target
                                         .clone()
                                         .map(|planned| RecipientShop::Desire { planned }),
+                                    ShopItemKind::UnreadCard => self
+                                        .config
+                                        .recipient
+                                        .desire_target
+                                        .clone()
+                                        .filter(|name| {
+                                            recipient.desire_title.as_ref() == Some(name)
+                                        })
+                                        .map(|planned| RecipientShop::Desire { planned })
+                                        .or(Some(RecipientShop::Card { planned: None })),
                                     ShopItemKind::Gear => None,
                                 });
                     }
@@ -948,15 +1072,15 @@ impl Round {
                 let mut route_cfg = self.config.routes.clone();
                 self.season.configure_route(
                     &context,
-                    &self.config.season,
+                    season_config.as_ref(),
                     &season,
                     &self.goals,
                     &mut route_cfg,
                     &mut route,
                 );
-                let s1_taboo = self.config.season.s1.taboo_target.is_some()
-                    && (self.config.season.season == Season::S1
-                        || self.config.season.event_season == Season::S1);
+                let s1_taboo = season_config.s1.taboo_target.is_some()
+                    && (season_config.season == Season::S1
+                        || season_config.event_season == Season::S1);
                 if frame.page == PageId::Route
                     && !self.config.disable_route_survey
                     && route.survey_enabled
@@ -1064,7 +1188,11 @@ impl Round {
                 self.route_survey.dispatched(intent);
                 if let Some((ctx, common)) = prepared {
                     self.record_dispatch(intent, &ctx, &common, undo);
+                    if intent.action == crate::ActionTag::ShopOpen {
+                        self.routes.shop.record_name(&original.shop_item_names);
+                    }
                     if intent.action == crate::ActionTag::TeamEnter {
+                        self.confirmed_entry = Some(EntrySignature::from(&self.config));
                         self.team_start = Some((intent.attempt, ctx.frame.sequence));
                     }
                     if intent.action == crate::ActionTag::EscapeMenu {
@@ -1077,6 +1205,11 @@ impl Round {
                         }
                     }
                     if intent.action == crate::ActionTag::CodexEnter {
+                        self.codex_entry_pending = Some((
+                            intent.attempt,
+                            ctx.frame.sequence,
+                            original.codex.slot_details,
+                        ));
                         self.entry.accept_verified_team();
                     }
                     if let Some(change) = rewards_undo {
@@ -1127,8 +1260,10 @@ impl Round {
                             receipt: Some(card.clone()),
                             ..crate::season_s4::S4Evidence::default()
                         };
-                        self.season
-                            .accept_paid_desire(&evidence, &self.config.season);
+                        self.season.accept_paid_desire(
+                            &evidence,
+                            self.config.run_season_config().as_ref(),
+                        );
                     }
                     self.desire_shop.clear();
                 }
@@ -1179,9 +1314,14 @@ impl Round {
             self.clear_receipt_owner(token.transaction, Some((token, visit)), true);
         }
         self.retain_live_attempts();
+        let route_page = if frame.flags.route_survey_exit {
+            PageId::ExpandedMap
+        } else {
+            frame.page
+        };
         RoundStep {
-            route_decision: self.route_survey.decision(frame.page).map(|mut decision| {
-                decision.season = self.config.season.season;
+            route_decision: self.route_survey.decision(route_page).map(|mut decision| {
+                decision.season = self.config.run_season();
                 decision
             }),
             event_decision: self
@@ -1294,6 +1434,7 @@ impl Round {
                 false,
             );
             self.team_start = None;
+            self.codex_entry_pending = None;
         }
         if resuming && !matches!(step, EngineStep::Wait(crate::WaitReason::StaleInput)) {
             self.power.resume();
@@ -1310,6 +1451,13 @@ impl Round {
             self.common.record_delivery(id, report);
             if report == DeliveryReport::NotSent {
                 self.route_survey.not_sent(id);
+                if self
+                    .codex_entry_pending
+                    .is_some_and(|(attempt, _, _)| attempt == id)
+                {
+                    self.codex_entry_pending = None;
+                    self.entry.revoke_verified_team();
+                }
             }
             if report == DeliveryReport::NotSent
                 && self.team_start.is_some_and(|(attempt, _)| attempt == id)
@@ -1324,6 +1472,11 @@ impl Round {
             if let Some(commit) = self.reward_commit.remove(&id)
                 && report != DeliveryReport::NotSent
             {
+                if commit.reject_wrong_shop_engraving
+                    && let Some(choice) = self.routes.shop.choice()
+                {
+                    self.routes.shop.reject_wrong_engraving(choice.index);
+                }
                 if commit.clear_queued_event_removal {
                     self.routes.events.clear_removal();
                 }

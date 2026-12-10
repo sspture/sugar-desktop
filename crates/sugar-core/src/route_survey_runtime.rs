@@ -58,15 +58,25 @@ pub(crate) struct SurveyRuntime {
 struct Scan {
     start_row: u8,
     started: u64,
+    last_open: u64,
     ready: u64,
     stable: Option<(MapView, u64, u64)>,
     board: Option<Arc<MapView>>,
     swipes: u8,
     rescans: usize,
     last_advance: u16,
-    open_retried: bool,
+    opens: u8,
+    open_attempt: Option<AttemptId>,
+    pan: Option<Pan>,
+    pan_retry: bool,
     opened: bool,
     closing: bool,
+}
+
+struct Pan {
+    from: u16,
+    to: u16,
+    attempt: Option<AttemptId>,
 }
 
 impl Scan {
@@ -76,9 +86,14 @@ impl Scan {
     }
 
     fn swipe(&mut self, now_ms: u64, from: u16, to: u16) -> RuleDecision {
-        self.swipes += 1;
         self.ready = now_ms.saturating_add(1_100);
         self.stable = None;
+        self.pan = Some(Pan {
+            from,
+            to,
+            attempt: None,
+        });
+        self.pan_retry = false;
         let swipe = InputCommand::Swipe {
             from: LogicalPoint::new(from, 423),
             to: LogicalPoint::new(to, 423),
@@ -180,6 +195,21 @@ impl SurveyRuntime {
         self.scan.is_some()
     }
 
+    pub fn release_if_unclassified(&mut self, now_ms: u64, disabled: bool) -> bool {
+        let Some(scan) = self
+            .scan
+            .take_if(|scan| disabled || now_ms.saturating_sub(scan.started) >= SCAN_LIMIT_MS)
+        else {
+            return false;
+        };
+        self.guide = None;
+        self.status(
+            RouteDecisionState::Fallback,
+            "扫图结束，关闭位置未核实；交还当前画面的安全恢复",
+        );
+        scan.opened
+    }
+
     pub fn observe(&mut self, page: PageId) {
         if matches!(
             page,
@@ -244,15 +274,15 @@ impl SurveyRuntime {
         }
         if let Some(scan) = &mut self.scan {
             if !scan.closing && !scan.opened {
-                let elapsed = ctx.now_ms.saturating_sub(scan.started);
-                if !scan.open_retried
+                let elapsed = ctx.now_ms.saturating_sub(scan.last_open);
+                if scan.opens < 2
                     && elapsed >= 1_200
+                    && ctx.now_ms.saturating_sub(scan.started) < SCAN_LIMIT_MS
                     && origin.column() == 1
                     && origin.row() == scan.start_row
                     && preview == Some(true)
                 {
-                    scan.open_retried = true;
-                    scan.started = ctx.now_ms;
+                    scan.last_open = ctx.now_ms;
                     scan.ready = ctx.now_ms.saturating_add(600);
                     self.status(
                         RouteDecisionState::Scanning,
@@ -260,14 +290,14 @@ impl SurveyRuntime {
                     );
                     return Some(map_tap([505, 472], PageId::ExpandedMap));
                 }
-                if elapsed < 4_000 {
+                if elapsed < 4_000 && ctx.now_ms.saturating_sub(scan.started) < SCAN_LIMIT_MS {
                     return Some(RuleDecision::Idle);
                 }
             }
             if !scan.closing {
                 let reason = if scan.opened {
                     "扫图期间地图已关闭，继续按当前分路选择"
-                } else if scan.open_retried {
+                } else if scan.opens >= 2 {
                     "重试后仍未识别到展开地图，继续按当前分路选择"
                 } else {
                     "未识别到展开地图，继续按当前分路选择"
@@ -305,13 +335,17 @@ impl SurveyRuntime {
             self.scan = Some(Scan {
                 start_row: origin.row(),
                 started: ctx.now_ms,
+                last_open: ctx.now_ms,
                 ready: ctx.now_ms.saturating_add(600),
                 stable: None,
                 board: None,
                 swipes: 0,
                 rescans: 0,
                 last_advance: PAN_WIDTH,
-                open_retried: false,
+                opens: 0,
+                open_attempt: None,
+                pan: None,
+                pan_retry: false,
                 opened: false,
                 closing: false,
             });
@@ -479,17 +513,33 @@ impl SurveyRuntime {
         close_verified: bool,
     ) -> Option<RuleDecision> {
         let scan = self.scan.as_mut()?;
+        scan.opened = true;
+        let expired = ctx.now_ms.saturating_sub(scan.started) >= SCAN_LIMIT_MS;
+        if scan.closing || expired {
+            let reason = if expired && !scan.closing {
+                let verified = scan.board.as_ref().map_or(0, |board| board.columns.len());
+                format!("扫图超时，已核实 {verified} 列，继续按当前分路选择")
+            } else {
+                "结束扫图，继续按当前分路选择".to_owned()
+            };
+            if !close_verified {
+                self.release_unread_close(&reason);
+                return Some(map_back());
+            }
+            self.scan = None;
+            if self.guide.is_none() {
+                self.status(RouteDecisionState::Fallback, &reason);
+            }
+            return Some(map_tap([104, 670], PageId::Route));
+        }
         if !close_verified || ctx.now_ms < scan.ready {
             return Some(RuleDecision::Idle);
         }
-        if scan.closing {
-            return Some(map_tap([104, 670], PageId::Route));
+        if scan.pan_retry
+            && let Some(pan) = &scan.pan
+        {
+            return Some(scan.swipe(ctx.now_ms, pan.from, pan.to));
         }
-        if !scan.opened {
-            scan.opened = true;
-            scan.started = ctx.now_ms;
-        }
-        let expired = ctx.now_ms.saturating_sub(scan.started) >= SCAN_LIMIT_MS;
         let settled = view.is_some_and(|view| {
             scan.stable.as_ref().is_some_and(|(old, since, sequence)| {
                 old == view
@@ -497,7 +547,7 @@ impl SurveyRuntime {
                     && ctx.now_ms.saturating_sub(*since) >= 200
             })
         });
-        if !settled && !expired {
+        if !settled {
             if let Some(view) = view {
                 if scan.stable.as_ref().is_none_or(|(old, _, _)| old != view) {
                     scan.stable = Some((view.clone(), ctx.now_ms, ctx.frame.sequence));
@@ -507,16 +557,11 @@ impl SurveyRuntime {
             }
             return Some(RuleDecision::Idle);
         }
-        let joined = if settled {
-            view.and_then(|view| match &scan.board {
-                Some(board) => board.append(view),
-                None => (view.start == Some((0, scan.start_row))).then(|| view.clone()),
-            })
-        } else {
-            None
-        };
+        let joined = view.and_then(|view| match &scan.board {
+            Some(board) => board.append(view),
+            None => (view.start == Some((0, scan.start_row))).then(|| view.clone()),
+        });
         let anchored = scan.rescans == 1
-            && settled
             && scan
                 .board
                 .as_ref()
@@ -542,9 +587,7 @@ impl SurveyRuntime {
         } else {
             let verified = scan.board.as_ref().map_or(0, |board| board.columns.len());
             let exhausted = scan.swipes >= MAX_SWIPES;
-            let problem = if expired {
-                format!("扫图超时，已核实 {verified} 列")
-            } else if let Some(board) = joined {
+            let problem = if let Some(board) = joined {
                 let columns = board.columns.len();
                 if !board.boss_from.is_empty() {
                     format!("已读到首领和 {columns} 列，但有分支未验证连通")
@@ -573,7 +616,7 @@ impl SurveyRuntime {
                 let visible = view.map_or(0, |board| board.columns.len());
                 format!("已核实 {verified} 列，当前画面读出 {visible} 列，重叠节点和连线未能接续")
             };
-            if !expired && !exhausted && scan.board.is_some() && scan.rescans < 2 {
+            if !exhausted && scan.board.is_some() && scan.rescans < 2 {
                 scan.rescans += 1;
                 let (decision, next) = if scan.rescans == 1 {
                     (
@@ -601,6 +644,24 @@ impl SurveyRuntime {
     }
 
     pub fn dispatched(&mut self, intent: &ActionIntent) {
+        if let Some(scan) = &mut self.scan {
+            if !scan.opened
+                && intent.action == ActionTag::Navigate
+                && intent.input == InputCommand::Tap(LogicalPoint::new(505, 472))
+            {
+                scan.opens += 1;
+                scan.open_attempt = Some(intent.attempt);
+            }
+            if intent.action == ActionTag::Scroll
+                && let Some(pan) = scan.pan.as_mut().filter(|pan| pan.attempt.is_none())
+                && matches!(&intent.input, InputCommand::Swipe {from, to, ..}
+                    if *from == LogicalPoint::new(pan.from, 423)
+                        && *to == LogicalPoint::new(pan.to, 423))
+            {
+                scan.swipes += 1;
+                pan.attempt = Some(intent.attempt);
+            }
+        }
         if intent.action != ActionTag::RouteSelect {
             return;
         }
@@ -643,6 +704,18 @@ impl SurveyRuntime {
     }
 
     pub fn not_sent(&mut self, id: AttemptId) {
+        if let Some(scan) = &mut self.scan {
+            if scan.open_attempt == Some(id) {
+                scan.open_attempt = None;
+                scan.opens = scan.opens.saturating_sub(1);
+            }
+            if let Some(pan) = scan.pan.as_mut().filter(|pan| pan.attempt == Some(id)) {
+                scan.swipes = scan.swipes.saturating_sub(1);
+                pan.attempt = None;
+                scan.ready = 0;
+                scan.pan_retry = true;
+            }
+        }
         if let Some(guide) = &mut self.guide
             && guide
                 .crossing
@@ -651,6 +724,15 @@ impl SurveyRuntime {
         {
             guide.crossing = None;
         }
+    }
+
+    fn release_unread_close(&mut self, reason: &str) {
+        self.scan = None;
+        self.guide = None;
+        self.status(
+            RouteDecisionState::Fallback,
+            &format!("{reason}；关闭按钮未核实，交由国服前台核验返回"),
+        );
     }
 
     fn status(&mut self, state: RouteDecisionState, reason: &str) {
@@ -690,6 +772,17 @@ fn map_tap(point: [u16; 2], destination: PageId) -> RuleDecision {
     RuleDecision::Offer(
         ActionSpec::input(ActionTag::Navigate, point, Completion::Page(destination))
             .expect("fixed map control point"),
+    )
+}
+
+fn map_back() -> RuleDecision {
+    RuleDecision::Offer(
+        ActionSpec::with_input(
+            ActionTag::RecoveryBack,
+            InputCommand::Back,
+            Completion::Page(PageId::Route),
+        )
+        .expect("verified foreground back from the expanded route map"),
     )
 }
 

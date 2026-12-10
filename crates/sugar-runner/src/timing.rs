@@ -30,6 +30,10 @@ impl TimingClock {
     pub fn at(self, instant: Instant) -> u64 {
         instant.saturating_duration_since(self.started).as_micros() as u64
     }
+
+    pub fn session_start_unix_us(self) -> u64 {
+        self.session_start_unix_us
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]

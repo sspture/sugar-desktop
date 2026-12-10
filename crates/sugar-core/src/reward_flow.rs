@@ -83,6 +83,7 @@ pub enum RewardProof {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct RewardCommit {
     pub clear_queued_event_removal: bool,
+    pub reject_wrong_shop_engraving: bool,
     pub consume_opening: bool,
     pub desire_purchase: bool,
     pub memory_exhausted: bool,

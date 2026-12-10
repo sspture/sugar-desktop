@@ -314,6 +314,15 @@ impl Recognizer<'_> {
             .map(|line| line.text.clone())
             .collect();
         out.crystal_spend = text.crystal;
+        out.common.extra_reward.existing_card_text = text.crystal.is_none()
+            && out.dialog_ocr_lines.iter().any(|line| {
+                let line: String = line.chars().filter(|ch| !ch.is_whitespace()).collect();
+                line.contains("验证卡")
+                    && ["消耗", "使用"].iter().any(|word| line.contains(word))
+                    && !["不足", "购买", "兑换"]
+                        .iter()
+                        .any(|word| line.contains(word))
+            });
         out.common.modal.safe_cancel = text.cancel;
         out.common.modal.ocr_confirm = text.confirm;
         out.common.modal.ocr_non_crystal_verified = text.ocr_non_crystal_verified;
@@ -321,6 +330,21 @@ impl Recognizer<'_> {
         out.common.modal.free_equipment_refine_confirm = text.free_equipment_refine_confirm;
         out.common.modal.memory_skip_confirm = text.memory_skip_confirm;
         out.route.shop.refresh_dialog_candidate &= text.credit_refresh;
+        if modal_page
+            && out.dice.stage.is_none()
+            && out.cards.readback.removal_modal.is_none()
+            && !out.cards.flash_unique_warning
+        {
+            out.route.shop.free_refresh_confirm = text.free_shop_refresh;
+        }
+        if result.frame.page_id == PageId::Shop.raw()
+            && out.route.shop.refresh_price == Some(RefreshPrice::Free)
+            && let Some(provider) =
+                crate::entry_ocr::for_site(context.ocr, crate::OcrSite::ShopFreeRefreshCount)
+        {
+            out.route.shop.free_remaining =
+                shop_free_remaining(self.rule_pixels(image, result), provider);
+        }
         out.codex = self.codex_evidence_with_confirmation(
             image,
             config,
@@ -791,6 +815,9 @@ impl Recognizer<'_> {
                         shelf.stock = shop_stock(&shelf.items, &out.shop_item_names);
                     }
                 }
+                if observation.known && !observation.incomplete && !flag("networkRetry") {
+                    shelf.shelf_art = shop_shelf_art(pixels, &shelf.items);
+                }
                 shelf.refresh_available = pixels
                     .crop(Rect {
                         x: 220,
@@ -907,6 +934,43 @@ fn storage_delete_point([y, x]: [i32; 2]) -> Option<LogicalPoint> {
     }
     // The reference stores portrait coordinates; output a logical landscape tap.
     Some(LogicalPoint::new((x + 42) as u16, (719 - (y + 11)) as u16))
+}
+
+fn shop_shelf_art(pixels: Pixels<'_>, items: &[ShopItem; 5]) -> Option<BoardFingerprint> {
+    let mut hash = Sha256::new();
+    for (item, center) in items.iter().zip([145, 395, 645, 895, 1145]) {
+        let is_card = match item.category? {
+            ShelfCategory::Card => true,
+            ShelfCategory::Gear => false,
+            ShelfCategory::Other => return None,
+        };
+        hash.update([u8::from(is_card)]);
+        // Interior artwork, excluding labels, price and borders.
+        for y in [375, 398, 421] {
+            for x in [center - 26, center, center + 26] {
+                hash.update(pixels.absolute(x, y)?.map(|channel| channel >> 4));
+            }
+        }
+    }
+    Some(fingerprint(hash.finalize().into()))
+}
+
+fn shop_free_remaining(pixels: Pixels<'_>, provider: &dyn crate::OcrProvider) -> Option<u8> {
+    let text = crate::entry_ocr::line(
+        pixels,
+        provider,
+        crate::OcrSite::ShopFreeRefreshCount,
+        Rect {
+            x: 267,
+            y: 652,
+            w: 158,
+            h: 37,
+        },
+    )?;
+    text.strip_prefix("剩余次数:")?
+        .strip_suffix('次')?
+        .parse()
+        .ok()
 }
 
 fn shop_stock(items: &[ShopItem; 5], names: &[Option<GoalName>; 5]) -> Option<BoardFingerprint> {

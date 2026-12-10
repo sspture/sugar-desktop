@@ -14,6 +14,7 @@ pub(crate) struct DialogText {
     pub confirm: Option<LogicalPoint>,
     pub ocr_non_crystal_verified: bool,
     pub credit_refresh: bool,
+    pub free_shop_refresh: Option<LogicalPoint>,
     pub free_card_skip_confirm: Option<LogicalPoint>,
     pub free_equipment_refine_confirm: Option<LogicalPoint>,
     pub memory_skip_confirm: Option<LogicalPoint>,
@@ -127,6 +128,17 @@ pub(crate) fn classify(lines: &[OcrLine]) -> DialogText {
             && left.0[1].abs_diff(right.0[1]) <= 12)
             .then_some(right)
     });
+    let free_shop_refresh = cancel.zip(confirm).and_then(|(left, right)| {
+        (!crystal
+            && !risky
+            && matches!(
+                normalized_body.as_str(),
+                "是否要刷新商品" | "是否要更新商品"
+            )
+            && left.0[0] < 640
+            && left.0[1].abs_diff(right.0[1]) <= 12)
+            .then_some(right)
+    });
     DialogText {
         crystal: crystal.then(|| cancel.map_or(CrystalSpend::ConfirmOnly, CrystalSpend::Cancel)),
         cancel,
@@ -135,6 +147,7 @@ pub(crate) fn classify(lines: &[OcrLine]) -> DialogText {
         credit_refresh: !crystal
             && body.contains("信用点")
             && (body.contains("更新商品") || body.contains("刷新")),
+        free_shop_refresh,
         free_card_skip_confirm,
         free_equipment_refine_confirm,
         memory_skip_confirm,

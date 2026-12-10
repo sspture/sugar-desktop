@@ -43,6 +43,7 @@ impl Observation {
             overlay_incomplete: flag("overlayIncomplete")?,
             blank_flash: flag("blankFlash")?,
             startup_season_observation: flag("startupSeasonObservation")?,
+            route_survey_exit: false,
             crystal_spend: evidence.crystal_spend,
         };
         let quality = if self.incomplete || flags.overlay_incomplete {

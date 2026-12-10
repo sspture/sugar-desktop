@@ -367,6 +367,7 @@ async fn verified_cancel_routes_to_session_then_clears_monitor_warning() {
         display,
         preview: Arc::new(Mutex::new(None)),
         start_settings: None,
+        events: manager.events.clone(),
         worker: Worker::Runner {
             control,
             status,
@@ -508,7 +509,9 @@ async fn start_uses_saved_script_and_stop_keeps_the_same_device_session() {
 impl DeviceDriver for CaptureOnly {
     fn capture_rgba(&mut self) -> Operation<'_, RgbaFrame> {
         Box::pin(async {
-            self.fetches.fetch_add(1, Ordering::Relaxed);
+            if self.fetches.fetch_add(1, Ordering::Relaxed) != 0 {
+                return Err(DriverError::EndOfReplay);
+            }
             RgbaFrame::from_capture(vec![100; 1280 * 720 * 4], 1280, 720)
                 .map_err(|_| DriverError::InvalidFrame("fixture"))
         })
@@ -554,14 +557,15 @@ async fn current_decision_updates_from_waits_without_logging_every_frame() {
     message_tx
         .send(sugar_runner::RunEvent::Decision(
             EngineStep::Wait(WaitReason::Confirming),
-            Some(sugar_core::route_events::EventDecision {
+            Some(Arc::new(sugar_core::route_events::EventDecision {
                 identity: sugar_core::route_events::EventIdentity::Verified,
                 title: sugar_core::route_events::EventTitle::Verified,
                 name: Some("可能性画廊".into()),
                 choice: None,
                 text_review: None,
                 safe_exits: None,
-            }),
+                recovery_reason: None,
+            })),
             None,
         ))
         .unwrap();
@@ -666,13 +670,22 @@ async fn current_decision_shows_the_planned_route_and_clears_it_on_the_next_scen
 #[tokio::test]
 #[ignore = "requires local replay resources and catalogs"]
 async fn diagnostics_fetch_the_current_frame_while_connected_and_idle() {
-    let resources = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.baseline/ascript/res/runtime-data.zip");
+    let resources = std::env::var_os("SUGAR_TEST_RUNTIME_ASSETS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../.baseline/ascript/res/runtime-data.zip")
+        });
     let assets = sugar_assets::Assets::load_runtime(&resources).unwrap();
+    let resource_hash = {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(std::fs::read(&resources).unwrap()))
+    };
     let settings = SugarSettings::defaults(&SettingsCatalog::new(&assets).unwrap()).unwrap();
     let prepared = prepare(resources, settings, None, 0).unwrap();
     let temp = tempfile::tempdir().unwrap();
     let manager = RuntimeManager::for_mode(temp.path().join("logs"), false);
+    let mut logged = manager.subscribe();
     let frame = |value| RgbaFrame::from_capture(vec![value; 1280 * 720 * 4], 1280, 720).unwrap();
     let driver = sugar_driver::ReplayDriver::new(vec![frame(91), frame(111), frame(121)], None)
         .with_simulated_delivery([]);
@@ -681,19 +694,47 @@ async fn diagnostics_fetch_the_current_frame_while_connected_and_idle() {
         .await
         .unwrap();
     *manager.session.lock().await = Some(session);
+    let connection = logged.recv().await.unwrap();
+    assert_eq!(connection.kind, "connection");
+    let session = connection.session_id.as_ref().unwrap();
+    assert_eq!(connection.data["appVersion"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        connection.data["appCommit"],
+        json!(option_env!("SUGAR_APP_COMMIT"))
+    );
+    assert_eq!(connection.data["resourceSha256"], resource_hash);
+    assert_eq!(connection.data["ocrBackend"], "disabled");
+    assert!(connection.data["sessionStartUnixUs"].is_number());
     let diagnostics = temp.path().join("diagnostics");
     for (sequence, value) in [(1, 111), (2, 121)] {
         let saved = manager.save_diagnostics(diagnostics.clone()).await.unwrap();
+        let png_sha = {
+            use sha2::{Digest, Sha256};
+            format!("{:x}", Sha256::digest(std::fs::read(&saved.image).unwrap()))
+        };
         let pixels = image::open(saved.image).unwrap().into_rgba8();
         assert!(pixels.as_raw().iter().all(|pixel| *pixel == value));
         let info: Value = serde_json::from_slice(&std::fs::read(saved.diagnosis).unwrap()).unwrap();
         assert_eq!(info["state"], "idle");
         assert_eq!(info["previewSequence"], sequence);
-        assert_eq!(info["schemaVersion"], 3);
+        assert_eq!(info["schemaVersion"], 4);
+        assert_eq!(info["sessionId"], *session);
+        assert_eq!(info["resourceSha256"], resource_hash);
+        assert_eq!(info["imageSha256"], png_sha);
+        assert!(
+            info["capturedAtUnixUs"].as_u64().unwrap()
+                >= info["requestedAtUnixUs"].as_u64().unwrap()
+        );
+        assert!(info["frameAgeMs"].is_number());
+        assert_eq!(info["stale"], false);
         assert_eq!(info["frameDiagnostic"]["sequence"], sequence);
         assert_eq!(info["frameDiagnostic"]["complete"], false);
         assert!(info["frameDiagnostic"]["lastDecision"].is_null());
         let timing = &info["frameDiagnostic"]["timing"];
+        assert_eq!(
+            timing["timestamps"]["sessionStartUnixUs"],
+            connection.data["sessionStartUnixUs"]
+        );
         assert_eq!(timing["timestamps"]["sequence"], sequence);
         assert_eq!(timing["timestamps"]["outcome"], "refreshOnly");
         assert!(timing["durationUs"]["recognition"].is_number());
@@ -702,13 +743,46 @@ async fn diagnostics_fetch_the_current_frame_while_connected_and_idle() {
         assert!(info["captureCadence"].is_string());
     }
     manager.disconnect().await.unwrap();
+
+    let log = temp.path().join("logs/runtime.jsonl");
+    let entries = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let entries: Vec<Value> = std::fs::read_to_string(&log)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .collect();
+            if entries
+                .last()
+                .is_some_and(|row| row["detail"] == "连接已断开")
+            {
+                break entries;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(entries[0]["data"], connection.data);
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|row| row["kind"] == "diagnostic")
+            .count(),
+        2
+    );
+    assert!(entries.iter().all(|row| row["sessionId"] == *session));
 }
 
 #[tokio::test]
 #[ignore = "requires local replay resources and catalogs"]
 async fn preview_connection_never_constructs_a_runner_and_saves_original_pixels() {
-    let resources = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.baseline/ascript/res/runtime-data.zip");
+    let resources = std::env::var_os("SUGAR_TEST_RUNTIME_ASSETS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../.baseline/ascript/res/runtime-data.zip")
+        });
     let assets = sugar_assets::Assets::load_runtime(&resources).unwrap();
     let catalog = SettingsCatalog::new(&assets).unwrap();
     let settings = SugarSettings::defaults(&catalog).unwrap();
@@ -748,6 +822,8 @@ async fn preview_connection_never_constructs_a_runner_and_saves_original_pixels(
     assert!(preview.data_url.starts_with("data:image/png;base64,"));
     let diagnostics = temp.path().join("diagnostics");
     let saved = manager.save_diagnostics(diagnostics.clone()).await.unwrap();
+    assert!(saved.stale);
+    assert!(saved.frame_age_ms.is_some());
     assert_eq!(saved.image.parent(), Some(diagnostics.as_path()));
     assert_eq!(saved.diagnosis.parent(), Some(diagnostics.as_path()));
     let original = image::open(saved.image).unwrap().into_rgba8();
@@ -755,7 +831,11 @@ async fn preview_connection_never_constructs_a_runner_and_saves_original_pixels(
     assert!(original.as_raw().iter().all(|value| *value == 100));
     let info: Value = serde_json::from_slice(&std::fs::read(saved.diagnosis).unwrap()).unwrap();
     assert_eq!(info["mode"], "readOnly");
-    assert_eq!(info["schemaVersion"], 3);
+    assert_eq!(info["schemaVersion"], 4);
+    assert_eq!(info["stale"], true);
+    assert!(
+        info["capturedAtUnixUs"].as_u64().unwrap() < info["requestedAtUnixUs"].as_u64().unwrap()
+    );
     let timing = &info["frameDiagnostic"]["timing"];
     assert_eq!(timing["timestamps"]["sequence"], info["previewSequence"]);
     assert_eq!(timing["timestamps"]["outcome"], "previewOnly");

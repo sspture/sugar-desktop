@@ -464,7 +464,9 @@ function renderDecision() {
   renderRouteChart(chart, route);
   byId("decision-event").hidden = !event;
   if (event) {
-    byId("decision-event-name").textContent = event.name || event.status;
+    byId("decision-event-name").textContent = event.recoveryReason
+      ? [event.name, event.recoveryReason].filter(Boolean).join(" · ")
+      : event.name || event.status;
     byId("decision-event-option").hidden = !event.choice;
     byId("decision-event-choice").textContent = eventChoiceText(event.choice);
   }
@@ -730,8 +732,10 @@ function renderPreferences(state) {
   byId("asset-resolved").textContent = state.asset_error || state.effective_assets || "保存后校验资源包并用于下一次连接。";
   byId("asset-resolved").title = byId("asset-resolved").textContent;
   const ocr = state.ocr;
-  pill(byId("ocr-status"), ocr?.state === "ready" ? "本地 OCR 已就绪" : "纯视觉模式",
-    ocr?.state === "ready" ? "good" : ocr?.state === "invalid" ? "warn" : "neutral");
+  const ocrLabel = ocr?.state === "ready" ? "本地 OCR 已就绪"
+    : ocr?.state === "restartRequired" ? "OCR 待重启" : "纯视觉模式";
+  pill(byId("ocr-status"), ocrLabel,
+    ocr?.state === "ready" ? "good" : ["invalid", "restartRequired"].includes(ocr?.state) ? "warn" : "neutral");
   byId("ocr-note").textContent = ocr?.detail || "哈希值来自你信任的模型分发清单。";
   for (const key of fileKeys) {
     const file = ocr?.files?.find((item) => item.key === key);
@@ -830,7 +834,9 @@ async function savePreferences() {
   } else {
     await loadRunControls();
   }
-  announce(connection ? "已保存。新设置将在下次连接时使用。" : "已保存并检查本地配置。");
+  announce(connection
+    ? "已保存。高级运行参数下次开始生效，资源和连接设置重新连接后生效。"
+    : "已保存并检查本地配置。");
 }
 
 document.querySelectorAll(".navigation [data-page]").forEach((button) =>
@@ -853,7 +859,11 @@ byId("log-scroll").addEventListener("scroll", (event) => {
 byId("refresh-preview").addEventListener("click", () => void refreshPreview());
 byId("save-diagnostics").addEventListener("click", () => void protectedAction(async () => {
   const paths = await invoke("runtime_save_diagnostics");
-  announce(`已保存原图和诊断。原图 ${paths.image}，诊断 ${paths.diagnosis}`);
+  const freshness = paths.stale
+    ? (paths.frame_age_ms == null ? "帧龄未知" : `帧龄 ${paths.frame_age_ms} ms`)
+    : "已保存点击后的新帧";
+  const detail = paths.stale ? `未取到新画面，已保存最后一帧（${freshness}）。` : `${freshness}。`;
+  announce(`${detail}原图 ${paths.image}，诊断 ${paths.diagnosis}`, paths.stale);
 }));
 const actions = {
   "run-start": "start", "run-pause": "pause", "run-resume": "resume", "run-stop": "stop",

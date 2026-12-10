@@ -68,7 +68,7 @@ fn shop_cancel_loop_emits_one_key_with_matching_frames_and_real_changes_reset_it
         let cancel = click(n * 2 + 1, ActionTag::DismissModal, 395, 505);
         assert!(dispatch(&mut trace, PageId::Confirmation, n * 2 + 1, &modal, cancel).is_none());
     }
-    assert_eq!(records.len(), 7);
+    assert_eq!(records.len(), 9);
     assert!(records.iter().all(|item| item.key == records[0].key));
     assert_eq!(
         records[0]
@@ -76,7 +76,7 @@ fn shop_cancel_loop_emits_one_key_with_matching_frames_and_real_changes_reset_it
             .iter()
             .map(|frame| frame.diagnosis.frame.sequence)
             .collect::<Vec<_>>(),
-        [6, 7, 8]
+        [2, 3, 4]
     );
     for n in 11..=20 {
         shop.route.shop.credits = Some(n * 100);
@@ -345,7 +345,7 @@ async fn player_diagnostics_replays_a_cancelled_refresh_without_real_input() {
         }
     })
     .await
-    .expect("three actual refresh loops should trigger automatic evidence");
+    .expect("the retry after a cancelled free refresh should capture automatic evidence");
     assert!(incident.key.ends_with(":cancelLoop"));
     assert_eq!(
         incident

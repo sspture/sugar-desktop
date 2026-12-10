@@ -13,12 +13,13 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use image::{ColorType, ImageEncoder, ImageResult, codecs::png::PngEncoder, imageops};
 use serde::Serialize;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use sugar_runner::TimingEvent;
 use sugar_vision::RgbaFrame;
 use tokio::sync::{broadcast, mpsc};
 
 use super::incidents::{Evidence, Store};
-use super::model::{RuntimeEvent, RuntimeSnapshot, epoch_ms};
+use super::model::{RuntimeEvent, RuntimeSnapshot, epoch_us};
 use crate::platform::PlatformStore;
 
 static SNAPSHOT_INDEX: AtomicU64 = AtomicU64::new(0);
@@ -33,6 +34,7 @@ struct IncidentJob {
     evidence: Evidence,
     time: u64,
     timeline: serde_json::Value,
+    session_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -48,6 +50,8 @@ pub struct Preview {
 pub struct SavedDiagnostic {
     pub image: PathBuf,
     pub diagnosis: PathBuf,
+    pub stale: bool,
+    pub frame_age_ms: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -55,6 +59,7 @@ pub(super) struct EventSink {
     broadcast: broadcast::Sender<RuntimeEvent>,
     archive: mpsc::Sender<LogEntry>,
     incidents: Option<mpsc::Sender<IncidentJob>>,
+    session_id: Option<String>,
 }
 
 impl EventSink {
@@ -76,7 +81,20 @@ impl EventSink {
             broadcast,
             archive,
             incidents: None,
+            session_id: None,
         }
+    }
+
+    pub fn for_session(mut self, id: String) -> Self {
+        self.session_id = Some(id);
+        self
+    }
+
+    pub fn stamp(&self, mut event: RuntimeEvent) -> RuntimeEvent {
+        if event.session_id.is_none() {
+            event.session_id.clone_from(&self.session_id);
+        }
+        event
     }
 
     pub fn with_incidents(mut self, platform: Arc<PlatformStore>) -> Self {
@@ -91,7 +109,7 @@ impl EventSink {
                             .archive(&Store::new(prefs.diagnostic_path()), job.time, job.timeline)
                             .map_err(|error| format!("{error:#}"))
                     });
-                    let event = match result {
+                    let mut event = match result {
                         Ok(record) => RuntimeEvent::new(
                             "diagnostic",
                             if record.count == 1 {
@@ -107,6 +125,7 @@ impl EventSink {
                             json!({"stage": "incidentArchive"}),
                         ),
                     };
+                    event.session_id = job.session_id;
                     events.emit(event);
                 }
             }) {
@@ -120,13 +139,17 @@ impl EventSink {
         self
     }
 
-    pub fn archive_incident(&self, evidence: Evidence, timeline: serde_json::Value) {
+    pub fn archive_incident(&self, evidence: Evidence, mut timeline: serde_json::Value) {
+        if let Some(session) = &self.session_id {
+            timeline["sessionId"] = json!(session);
+        }
         if let Some(queue) = &self.incidents
             && queue
                 .try_send(IncidentJob {
                     evidence,
-                    time: epoch_ms(),
+                    time: epoch_us() / 1_000,
                     timeline,
+                    session_id: self.session_id.clone(),
                 })
                 .is_err()
         {
@@ -139,6 +162,7 @@ impl EventSink {
     }
 
     pub fn emit(&self, event: RuntimeEvent) {
+        let event = self.stamp(event);
         self.enqueue(LogEntry::Runtime(event.clone()));
         let _ = self.broadcast.send(event);
     }
@@ -280,13 +304,32 @@ pub(super) fn save_capture(
     snapshot: RuntimeSnapshot,
     frame: RgbaFrame,
     history: serde_json::Value,
+    requested_at_us: u64,
 ) -> Result<SavedDiagnostic, String> {
-    let saved_at = epoch_ms();
+    let saved_at_us = epoch_us();
+    let saved_at = saved_at_us / 1_000;
     let png = encode_png(frame.bytes(), frame.source_size()).map_err(|error| error.to_string())?;
     let mut metadata = serde_json::to_value(&snapshot).map_err(|error| error.to_string())?;
-    metadata["schemaVersion"] = 3.into();
+    let captured_at_us = snapshot
+        .frame_diagnostic
+        .as_ref()
+        .and_then(|diagnosis| diagnosis.timing.as_ref())
+        .and_then(|timing| {
+            timing
+                .session_start_unix_us
+                .checked_add(timing.capture_end_us)
+        });
+    let stale = captured_at_us.is_none_or(|capture| capture < requested_at_us);
+    let frame_age_ms = captured_at_us.map(|capture| saved_at_us.saturating_sub(capture) / 1_000);
+    metadata["schemaVersion"] = 4.into();
     metadata["savedAtUnixMs"] = saved_at.into();
+    metadata["requestedAtUnixUs"] = requested_at_us.into();
+    metadata["capturedAtUnixUs"] = json!(captured_at_us);
+    metadata["frameAgeMs"] = json!(frame_age_ms);
+    metadata["stale"] = stale.into();
+    metadata["imageSha256"] = format!("{:x}", Sha256::digest(&png)).into();
     metadata["appVersion"] = env!("CARGO_PKG_VERSION").into();
+    metadata["appCommit"] = json!(option_env!("SUGAR_APP_COMMIT"));
     metadata["timeline"] = history;
     if let Some(diagnosis) = &snapshot.frame_diagnostic {
         metadata["frameDiagnostic"] = super::diagnostics::frame_description(diagnosis);
@@ -309,7 +352,12 @@ pub(super) fn save_capture(
         let _ = fs::remove_file(&image);
         return Err(error.to_string());
     }
-    Ok(SavedDiagnostic { image, diagnosis })
+    Ok(SavedDiagnostic {
+        image,
+        diagnosis,
+        stale,
+        frame_age_ms,
+    })
 }
 
 fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {

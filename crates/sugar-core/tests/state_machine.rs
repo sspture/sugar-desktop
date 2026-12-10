@@ -264,6 +264,7 @@ fn drive(mode: RunMode, flow: Vec<Input>, coverage: &Coverage) -> TestCaseResult
                     prop_assert!(matches!(
                         reason,
                         PauseReason::CrystalSpendGuard
+                            | PauseReason::CrystalSpendGuardBlocked
                             | PauseReason::User
                             | PauseReason::RunComplete
                     ));

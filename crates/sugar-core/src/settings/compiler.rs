@@ -174,6 +174,7 @@ impl SugarSettings {
                 .ok_or(SettingsError::Asset("season memory target"))?;
             let identity = match season.memory {
                 17 | 18 => MemoryIdentity::Target,
+                19 => MemoryIdentity::AnyOf(vec!["约定".into()]),
                 6..=13 => MemoryIdentity::AnyOf(vec![
                     [
                         "压抑",
@@ -454,13 +455,12 @@ impl SugarSettings {
         Ok(CompiledSettings {
             engine,
             round: RoundConfig {
+                entered_codex: None,
                 disable_route_survey: false,
                 neutral: catalog.neutral.clone(),
                 neutral_event_map: chapter.map.map(str::to_owned),
                 neutral_event_season: chapter.event_season,
-                neutral_season: chapter
-                    .effective
-                    .or((season.season != 0).then_some(season.season)),
+                neutral_season: chapter.effective,
                 common,
                 routes: route_config,
                 cards,

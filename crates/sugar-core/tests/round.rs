@@ -23,6 +23,186 @@ fn round() -> Round {
 }
 
 #[test]
+fn opening_map_without_a_verified_close_releases_ownership_with_a_guarded_back() {
+    use sugar_core::{
+        InputCommand,
+        route_map::{MapEvidence, MapTile, NodePosition, RouteNode},
+    };
+
+    for (disable, unknown) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut round = round();
+        round.config.routes.map.farming = true;
+        let mut map = MapEvidence::default();
+        let origin = NodePosition::new(3, 1).unwrap();
+        let next = NodePosition::new(3, 2).unwrap();
+        map.set_origin(origin, Some(true));
+        map.graph.set_tile(
+            next,
+            Some(MapTile {
+                kind: RouteNode::Battle,
+                reward: Default::default(),
+            }),
+        );
+        map.graph.set_link(origin, next, Some(true));
+        let mut observation = RoundObservation::default();
+        observation.route.map = Some(map);
+        observation.route.survey_enabled = true;
+        observation.season.s1.preview_control = Some(true);
+        let frame = |now, sequence, page, round: &mut Round| {
+            round.on_frame(now, FrameSnapshot::known(sequence, page), &observation)
+        };
+        frame(100, 1, PageId::Route, &mut round);
+        let EngineStep::Act(open) = frame(200, 2, PageId::Route, &mut round).engine else {
+            panic!("opening map button should be used");
+        };
+        round.control(
+            220,
+            EngineEvent::Delivery(open.attempt, DeliveryReport::Sent),
+        );
+        frame(800, 3, PageId::ExpandedMap, &mut round);
+        frame(1100, 4, PageId::ExpandedMap, &mut round);
+        if disable {
+            round.set_route_navigation(false);
+        }
+        let at = if disable { 1_500 } else { 18_200 };
+        let step = if unknown {
+            round.on_frame(at, FrameSnapshot::unknown(5, None), &observation)
+        } else {
+            frame(at, 5, PageId::ExpandedMap, &mut round)
+        };
+        assert!(
+            matches!(step.engine, EngineStep::Act(ref action) if action.action == ActionTag::RecoveryBack && action.input == InputCommand::Back),
+            "{disable}/{unknown}: {step:?}"
+        );
+        let EngineStep::Act(back) = step.engine else {
+            unreachable!()
+        };
+        round.control(
+            at + 50,
+            EngineEvent::Delivery(back.attempt, DeliveryReport::Sent),
+        );
+        frame(at + 600, 6, PageId::Route, &mut round);
+        assert!(
+            !matches!(frame(at+800, 7, PageId::Route, &mut round).engine, EngineStep::Act(ref action) if action.action == ActionTag::Navigate),
+            "fallback must not reopen the survey"
+        );
+    }
+}
+
+#[test]
+fn a_conflicting_event_cannot_idle_past_its_own_review_budget() {
+    use sugar_core::{Recovery, route_events::EventIdentity};
+
+    let mut round = round();
+    round.config.routes.event.enabled = true;
+    let mut observation = RoundObservation::default();
+    observation.route.event.identity = EventIdentity::Ambiguous;
+    observation.route.event.require_verified_options = true;
+    observation.route.event.configured_followup = true;
+    let event = |seq| FrameSnapshot {
+        subtype: Some(3),
+        ..FrameSnapshot::known(seq, PageId::Event)
+    };
+    for (seq, now) in [(1, 100), (2, 250), (3, 900)] {
+        round.on_frame(now, event(seq), &observation);
+    }
+    let result = round.on_frame(6_000, event(4), &observation);
+    assert!(
+        matches!(result.engine, EngineStep::Recover(recovery) if recovery.reason == Recovery::StaticUnknown && recovery.ticket.is_some()),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn recognition_recheck_does_not_short_circuit_the_engine_watchdog() {
+    use sugar_core::{Engine, Recovery, RuleDecision, Watchdog};
+
+    let mut engine = Engine::new(
+        EngineConfig {
+            watchdog: Watchdog::Recover,
+            ..Default::default()
+        },
+        0,
+    );
+    let event = |seq| FrameSnapshot::known(seq, PageId::Event);
+    let recheck = |_| RuleDecision::Recover(Recovery::RecheckFrame);
+    engine.on_frame(100, event(1), recheck);
+    engine.on_frame(200, event(2), recheck);
+    assert!(
+        matches!(engine.on_frame(180_300, event(3), recheck), EngineStep::Recover(recovery) if recovery.reason == Recovery::Watchdog && recovery.ticket.is_some())
+    );
+}
+
+#[test]
+fn unsent_map_drags_do_not_spend_the_physical_sweep_budget() {
+    use sugar_core::{
+        InputCommand,
+        route_map::{MapEvidence, MapTile, NodePosition, RouteNode},
+        route_survey::MapView,
+    };
+
+    let mut round = round();
+    round.config.routes.map.farming = true;
+    let origin = NodePosition::new(3, 1).unwrap();
+    let mut map = MapEvidence::default();
+    map.set_origin(origin, Some(true));
+    let mut observation = RoundObservation::default();
+    observation.route.map = Some(map);
+    observation.route.survey_enabled = true;
+    observation.season.s1.preview_control = Some(true);
+    round.on_frame(100, FrameSnapshot::known(1, PageId::Route), &observation);
+    let EngineStep::Act(open) = round
+        .on_frame(200, FrameSnapshot::known(2, PageId::Route), &observation)
+        .engine
+    else {
+        panic!("expected map button")
+    };
+    round.control(
+        250,
+        EngineEvent::Delivery(open.attempt, DeliveryReport::Sent),
+    );
+
+    let mut columns = vec![[None; 5]; 3];
+    for (column, kind) in [RouteNode::Empty, RouteNode::Battle, RouteNode::Safety]
+        .into_iter()
+        .enumerate()
+    {
+        columns[column][2] = Some(MapTile {
+            kind,
+            reward: Default::default(),
+        });
+    }
+    observation.season.s1.expanded_controls_verified = true;
+    observation.route.survey_view = Some(MapView {
+        start: Some((0, 3)),
+        columns,
+        ..Default::default()
+    });
+    let expanded = |seq| FrameSnapshot::known(seq, PageId::ExpandedMap);
+    round.on_frame(800, expanded(3), &observation);
+    round.on_frame(1_100, expanded(4), &observation);
+    for seq in 5..=16 {
+        let at = 1_400 + (seq - 5) * 300;
+        let step = round.on_frame(at, expanded(seq), &observation);
+        let EngineStep::Act(drag) = step.engine else {
+            panic!("expected same retryable swipe at #{seq}: {step:?}")
+        };
+        assert_eq!(drag.action, ActionTag::Scroll);
+        assert!(
+            matches!(drag.input, InputCommand::Swipe {from, to, ..} if from.0 == [850,423] && to.0 == [530,423])
+        );
+        round.control(
+            at + 10,
+            EngineEvent::Delivery(drag.attempt, DeliveryReport::NotSent),
+        );
+    }
+    assert!(
+        matches!(round.on_frame(18_200, expanded(17), &observation).engine,
+        EngineStep::Act(ref action) if action.action == ActionTag::Navigate && matches!(action.input, InputCommand::Tap(_)))
+    );
+}
+
+#[test]
 fn battle_vote_needs_distinct_confirmed_frames_and_same_page_departure_releases_attempt() {
     let mut round = round();
     let mut evidence = RoundObservation::default();

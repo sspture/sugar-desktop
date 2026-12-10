@@ -24,6 +24,7 @@ pub enum OcrSite {
     MemoryTitle,
     MemoryRefreshCount,
     ShopCredits,
+    ShopFreeRefreshCount,
     S1TabooTitle,
     AffixTag,
     CodexStorage,

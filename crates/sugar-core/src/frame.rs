@@ -90,6 +90,8 @@ pub struct FrameFlags {
     pub overlay_incomplete: bool,
     pub blank_flash: bool,
     pub startup_season_observation: bool,
+    /// The local survey released a map whose close position became unreadable.
+    pub route_survey_exit: bool,
     pub crystal_spend: Option<CrystalSpend>,
 }
 
@@ -125,6 +127,7 @@ impl FrameSnapshot {
                 overlay_incomplete: false,
                 blank_flash: false,
                 startup_season_observation: false,
+                route_survey_exit: false,
                 crystal_spend: None,
             },
             board: None,

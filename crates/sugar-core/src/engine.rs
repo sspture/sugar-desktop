@@ -58,6 +58,7 @@ pub struct ProgressMark(pub u64);
 pub enum PauseReason {
     User,
     CrystalSpendGuard,
+    CrystalSpendGuardBlocked,
     ReceiptUnverified(ReceiptEvidence),
     UnknownInDebug,
     StalledInDebug,
@@ -299,6 +300,7 @@ struct CrystalGuard {
     clear_frames: u8,
     cancels: u8,
     cancel_attempt: Option<AttemptId>,
+    blocked_before_send: bool,
     retry_at: u64,
     started_at: u64,
     last_seen: u64,
@@ -677,6 +679,7 @@ impl Engine {
             if report == DeliveryReport::NotSent {
                 guard.cancels = guard.cancels.saturating_sub(1);
             }
+            guard.blocked_before_send = report == DeliveryReport::NotSent;
             return self.paused.map_or(
                 EngineStep::Wait(WaitReason::AwaitingEvidence),
                 EngineStep::HoldForUser,
@@ -826,7 +829,10 @@ impl Engine {
             if self.config.mode == RunMode::Formal
                 && !matches!(
                     reason,
-                    PauseReason::CrystalSpendGuard | PauseReason::User | PauseReason::RunComplete
+                    PauseReason::CrystalSpendGuard
+                        | PauseReason::CrystalSpendGuardBlocked
+                        | PauseReason::User
+                        | PauseReason::RunComplete
                 )
             {
                 return self.exit_screen(frame);
@@ -836,6 +842,11 @@ impl Engine {
         if let RuleDecision::Recover(reason) = decision {
             if self.has_actions() {
                 return EngineStep::Wait(WaitReason::BlockedTransaction);
+            }
+            if matches!(reason, Recovery::ClearRecognition | Recovery::RecheckFrame)
+                && self.watchdog_due(self.last_progress, frame.flags.blank_flash)
+            {
+                return self.watchdog(frame.flags.blank_flash);
             }
             return match reason {
                 Recovery::ClearRecognition | Recovery::RecheckFrame => Self::recheck(reason),
@@ -952,6 +963,7 @@ impl Engine {
             clear_frames: 0,
             cancels: 0,
             cancel_attempt: None,
+            blocked_before_send: false,
             retry_at: self.now,
             started_at: self.now,
             last_seen: self.now,
@@ -970,6 +982,11 @@ impl Engine {
             1
         };
         guard.evidence = Some(evidence);
+        if guard.blocked_before_send
+            && self.now.saturating_sub(guard.started_at) >= CRYSTAL_PROOF_WAIT_MS
+        {
+            return Some(self.hold(PauseReason::CrystalSpendGuardBlocked));
+        }
         if guard.consecutive < 2 {
             if self.now.saturating_sub(guard.started_at) >= CRYSTAL_PROOF_WAIT_MS {
                 return Some(self.hold(PauseReason::CrystalSpendGuard));
@@ -1411,6 +1428,15 @@ impl Engine {
         {
             self.quiet = None;
             return EngineStep::Wait(WaitReason::Unknown);
+        }
+        if frame.flags.route_survey_exit
+            && self
+                .current
+                .is_some_and(|key| key.page == PageId::ExpandedMap)
+            && !self.has_actions()
+            && !self.unknown_from_receipt
+        {
+            return self.recovery_input(ActionTag::RecoveryBack, InputCommand::Back);
         }
         let Some(sample) = frame.motion else {
             self.quiet = None;

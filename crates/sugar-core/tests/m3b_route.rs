@@ -171,20 +171,20 @@ fn an_unverified_static_event_without_a_safe_exit_defers_to_recovery() {
         ],
         ..Default::default()
     };
-    for (sequence, now) in [(1, 100), (2, 800), (3, 1400), (4, 50_099)] {
-        assert_eq!(
+    for (sequence, now) in [(1, 100), (2, 800), (3, 1400), (4, 1600)] {
+        assert!(matches!(
             events.decide(&ctx(sequence, now, 1, PageId::Event), &config, &event),
-            RuleDecision::Idle
-        );
+            RuleDecision::Idle | RuleDecision::Recover(sugar_core::Recovery::RecheckFrame)
+        ));
     }
     event.other_transaction_pending = true;
     assert_ne!(
-        events.decide(&ctx(5, 50_100, 1, PageId::Event), &config, &event),
+        events.decide(&ctx(5, 6_000, 1, PageId::Event), &config, &event),
         RuleDecision::Recover(sugar_core::Recovery::StaticUnknown),
     );
     event.other_transaction_pending = false;
     assert_eq!(
-        events.decide(&ctx(6, 50_101, 1, PageId::Event), &config, &event),
+        events.decide(&ctx(6, 6_001, 1, PageId::Event), &config, &event),
         RuleDecision::Recover(sugar_core::Recovery::StaticUnknown),
     );
 }

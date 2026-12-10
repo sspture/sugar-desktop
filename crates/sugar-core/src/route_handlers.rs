@@ -347,8 +347,8 @@ impl Routes {
         }
         if matches!(page, PageId::Confirmation | PageId::NetworkDialog) {
             if page == PageId::Confirmation
-                && observation.shop.refresh_confirmation.is_some()
-                && self.shop.payment_pending()
+                && (observation.shop.refresh_confirmation.is_some() && self.shop.payment_pending()
+                    || observation.shop.free_refresh_owned && self.shop.free_refresh_pending())
             {
                 return Some(self.shop.decide(ctx, &cfg.shop, &observation.shop));
             }

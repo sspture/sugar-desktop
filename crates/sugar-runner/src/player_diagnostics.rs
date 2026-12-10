@@ -259,7 +259,9 @@ impl IncidentTrace {
         if let EngineStep::HoldForUser(reason) = view.step {
             let code = match reason {
                 PauseReason::User | PauseReason::RunComplete => return None,
-                PauseReason::CrystalSpendGuard => "crystalGuard",
+                PauseReason::CrystalSpendGuard | PauseReason::CrystalSpendGuardBlocked => {
+                    "crystalGuard"
+                }
                 PauseReason::ReceiptUnverified(_) => "receiptUnverified",
                 PauseReason::UnknownInDebug => "unrecognized",
                 PauseReason::StalledInDebug => "stalled",
@@ -292,14 +294,24 @@ impl IncidentTrace {
             self.unread_event = None;
             return None;
         }
-        if !matches!(
+        let recovering = matches!(
             view.step,
-            EngineStep::Wait(WaitReason::Idle)
-                | EngineStep::Recover(RecoveryIntent {
-                    reason: Recovery::RecheckFrame,
-                    ..
-                })
-        ) {
+            EngineStep::Recover(RecoveryIntent {
+                reason: Recovery::Watchdog | Recovery::StaticUnknown,
+                ticket: Some(_),
+                ..
+            })
+        );
+        if !recovering
+            && !matches!(
+                view.step,
+                EngineStep::Wait(WaitReason::Idle)
+                    | EngineStep::Recover(RecoveryIntent {
+                        reason: Recovery::RecheckFrame,
+                        ..
+                    })
+            )
+        {
             return None;
         }
         let scene = event_scene(event);
@@ -324,8 +336,8 @@ impl IncidentTrace {
         }
         let event = self.unread_event.as_mut().expect("event just initialized");
         event.samples = event.samples.saturating_add(1);
-        let ready =
-            event.samples >= 3 && view.now_ms.saturating_sub(event.first_ms) >= EVENT_GRACE_MS;
+        let ready = recovering
+            || event.samples >= 3 && view.now_ms.saturating_sub(event.first_ms) >= EVENT_GRACE_MS;
         if !ready
             || event
                 .last_report_ms
@@ -386,7 +398,13 @@ impl IncidentTrace {
                         return None;
                     }
                     misses = history.misses.saturating_add(1);
-                    (misses >= REPEATED_FAILURES).then(|| {
+                    // Free refreshes leave after the second unchanged attempt.
+                    let threshold = if cancelled && stock.refresh_price == Some(RefreshPrice::Free) {
+                        1
+                    } else {
+                        REPEATED_FAILURES
+                    };
+                    (misses >= threshold).then(|| {
                         let mut frames = vec![history.action.frame.clone()];
                         frames.extend(history.modal.iter().map(|(frame, _)| frame.clone()));
                         frames.push(action.frame.clone());

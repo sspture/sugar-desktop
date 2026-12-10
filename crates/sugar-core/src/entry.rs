@@ -152,12 +152,21 @@ impl EntryState {
         self.home_required
     }
 
+    pub(crate) fn require_entry_recheck(&mut self) {
+        self.home_required = true;
+        self.navigation_verified = false;
+    }
+
     pub fn last_business(&self) -> Option<PageId> {
         self.business
     }
     pub fn accept_verified_team(&mut self) {
         self.navigation_verified = true;
         self.home_required = false;
+    }
+
+    pub(crate) fn revoke_verified_team(&mut self) {
+        self.navigation_verified = false;
     }
 
     pub fn confirmed_codex_reward(&mut self) {
@@ -501,7 +510,7 @@ impl EntryState {
             }
             if selection.retried {
                 if self.difficulty.returned {
-                    return RuleDecision::Idle;
+                    return hold();
                 }
                 self.difficulty.returned = true;
                 return tap(

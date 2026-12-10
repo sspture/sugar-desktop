@@ -350,6 +350,33 @@ fn crystal_cancel_only_charges_attempts_that_may_have_reached_the_device() {
 }
 
 #[test]
+fn visible_crystal_cancel_with_permanent_pre_send_failure_stops() {
+    let mut engine = Engine::new(EngineConfig::default(), 0);
+    let never = |_| panic!("a crystal dialog must always preempt business rules");
+    let crystal = |sequence| {
+        let mut frame = FrameSnapshot::known(sequence, PageId::Confirmation);
+        frame.flags.crystal_spend = Some(CrystalSpend::Cancel(LogicalPoint::new(423, 484)));
+        frame
+    };
+    engine.on_frame(1, crystal(1), never);
+    for index in 0..5 {
+        let now = 2 + 1_000 * index;
+        let EngineStep::Act(intent) = engine.on_frame(now, crystal(index + 2), never) else {
+            panic!("failed before the guard deadline");
+        };
+        assert_eq!(intent.action, ActionTag::CrystalCancel);
+        engine.step(
+            now + 1,
+            EngineEvent::Delivery(intent.attempt, DeliveryReport::NotSent),
+        );
+    }
+    assert_eq!(
+        engine.on_frame(5_002, crystal(7), never),
+        EngineStep::HoldForUser(PauseReason::CrystalSpendGuardBlocked)
+    );
+}
+
+#[test]
 fn crystal_cancel_requires_fresh_evidence_and_a_persistent_dialog_stops() {
     let mut engine = Engine::new(EngineConfig::default(), 0);
     let cancel = LogicalPoint::new(423, 484);

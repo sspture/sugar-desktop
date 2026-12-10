@@ -198,6 +198,7 @@ pub struct EventDecision {
     pub text_review: Option<EventTextReview>,
     /// Available options independently verified as exits, when only such exits are allowed.
     pub safe_exits: Option<usize>,
+    pub recovery_reason: Option<&'static str>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -280,7 +281,6 @@ pub struct RouteEvents {
     title_preset_failed: bool,
     title_attempts: Vec<(u64, u64)>,
     unread_opening_sequence: Option<u64>,
-    identity_wait_at: Option<u64>,
     titleless_wait: Option<(usize, u64, u64)>,
     fallback_reprobed: bool,
     tunnel_record_sent: bool,
@@ -290,7 +290,20 @@ pub struct RouteEvents {
     confirmed_taboo_copy: bool,
     automatic_cards: Vec<GoalName>,
     opening_neutral: Option<NeutralTransition>,
+    review_retry: Option<ReviewRetry>,
 }
+
+#[derive(Clone, Debug)]
+struct ReviewRetry {
+    started: u64,
+    last: Option<(u64, u64)>,
+    retries: u8,
+    reason: &'static str,
+}
+
+const REVIEW_LIMIT_MS: u64 = 4_500;
+const REVIEW_INTERVAL_MS: u64 = 500;
+const REVIEW_RETRIES: u8 = 3;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum NeutralTransition {
@@ -330,6 +343,7 @@ impl RouteEvents {
             name: verified.then(|| view.name.clone()).flatten(),
             choice,
             text_review: view.text_review.clone(),
+            recovery_reason: self.review_retry.as_ref().map(|retry| retry.reason),
             safe_exits: (!verified
                 && view.require_verified_options
                 && !view.fallback_panels.is_empty())
@@ -430,13 +444,18 @@ impl RouteEvents {
             ));
         }
         if exhausted {
-            return Some(RewardPlan::plain(guard(cfg)));
+            return Some(RewardPlan::plain(self.guard(
+                ctx,
+                cfg,
+                view,
+                "宝库领取仍未核实",
+            )));
         }
         if witness.visible.iter().any(Option::is_none) {
             let start = *self.treasury.unread_since.get_or_insert(ctx.now_ms);
             return Some(RewardPlan::plain(
                 if ctx.now_ms.saturating_sub(start) >= 2500 {
-                    guard(cfg)
+                    self.guard(ctx, cfg, view, "宝库选项未读全")
                 } else {
                     RuleDecision::Idle
                 },
@@ -491,7 +510,7 @@ impl RouteEvents {
             .filter(|n| (1..=3).contains(n))
             .map(usize::from)
         else {
-            return RuleDecision::Idle;
+            return self.guard(ctx, cfg, view, "事件选项数量未核实");
         };
         if self.visit != Some(ctx.visit) && self.selected.is_none() {
             self.new_visit(ctx);
@@ -534,7 +553,7 @@ impl RouteEvents {
                 if view.options.len() != layout
                     || view.options.iter().any(|option| option.available.is_none())
                 {
-                    return RuleDecision::Idle;
+                    return self.guard(ctx, cfg, view, "开局中立卡事件选项未读全");
                 }
                 let option = view.options.iter().enumerate().find(|(i, option)| {
                     option.available == Some(true)
@@ -569,7 +588,7 @@ impl RouteEvents {
                     || view.stage.is_none()
                     || view.partial)
             {
-                return RuleDecision::Idle;
+                return self.guard(ctx, cfg, view, "开局中立卡事件未核实");
             }
         }
         if cfg.declare_battle && !(neutral.is_some() && view.messenger) {
@@ -657,18 +676,15 @@ impl RouteEvents {
         }
         if view.identity != EventIdentity::Verified {
             if remove_two {
-                return self.unread_opening(ctx, cfg);
+                return self.unread_opening(ctx, cfg, view);
             }
             if view.identity == EventIdentity::Pending {
-                let since = *self.identity_wait_at.get_or_insert(ctx.now_ms);
-                return if !cfg.debug && ctx.now_ms.saturating_sub(since) >= 3_000 {
-                    self.fallback(ctx, cfg, view, layout)
-                } else {
+                return if cfg.debug {
                     RuleDecision::Idle
+                } else {
+                    self.guard(ctx, cfg, view, "事件正文或选项暂未读全")
                 };
             }
-        } else {
-            self.identity_wait_at = None;
         }
         let has_binding = view.stage.is_some();
         if (view.identity != EventIdentity::Verified
@@ -681,7 +697,12 @@ impl RouteEvents {
         if (view.configured_followup && !has_binding)
             || (view.needs_waypoint && !view.waypoint_active)
         {
-            return guard(cfg);
+            let reason = if !has_binding && view.configured_followup {
+                "事件后续阶段未绑定"
+            } else {
+                "事件需要的航路点未核实"
+            };
+            return self.guard(ctx, cfg, view, reason);
         }
         if view.identity != EventIdentity::Verified {
             return self.fallback(ctx, cfg, view, layout);
@@ -690,9 +711,9 @@ impl RouteEvents {
             || view.options.iter().any(|option| option.available.is_none())
         {
             return if remove_two {
-                self.unread_opening(ctx, cfg)
+                self.unread_opening(ctx, cfg, view)
             } else {
-                RuleDecision::Idle
+                self.guard(ctx, cfg, view, "事件选项数量或可用状态冲突")
             };
         }
         if self.rejected_id != view.event_id {
@@ -701,7 +722,7 @@ impl RouteEvents {
         }
         if remove_two {
             if layout != 3 {
-                return self.unread_opening(ctx, cfg);
+                return self.unread_opening(ctx, cfg, view);
             }
             let ordinal = view
                 .options
@@ -720,7 +741,7 @@ impl RouteEvents {
                 );
             }
             if view.partial || ordinal.is_some() {
-                return self.unread_opening(ctx, cfg);
+                return self.unread_opening(ctx, cfg, view);
             }
             // Confirm a missing removal option on a fresh frame before abandoning the run.
             let first = *self
@@ -797,7 +818,7 @@ impl RouteEvents {
             self.removal = None;
         }
         Some(if cfg.debug {
-            guard(cfg)
+            RuleDecision::Hold(PauseReason::ActionNeedsUser)
         } else {
             RuleDecision::Idle
         })
@@ -812,7 +833,6 @@ impl RouteEvents {
         self.title_preset_failed = false;
         self.title_attempts.clear();
         self.unread_opening_sequence = None;
-        self.identity_wait_at = None;
         self.titleless_wait = None;
         self.fallback_reprobed = false;
         self.tunnel_record_sent = false;
@@ -851,15 +871,73 @@ impl RouteEvents {
         }
     }
 
-    fn unread_opening(&mut self, ctx: &RuleContext, cfg: &EventConfig) -> RuleDecision {
+    fn unread_opening(
+        &mut self,
+        ctx: &RuleContext,
+        cfg: &EventConfig,
+        view: &EventEvidence,
+    ) -> RuleDecision {
         let first = *self
             .unread_opening_sequence
             .get_or_insert(ctx.frame.sequence);
         if ctx.frame.sequence <= first || ctx.now_ms.saturating_sub(self.began_ms) < 3_000 {
             RuleDecision::Idle
         } else {
-            guard(cfg)
+            self.guard(ctx, cfg, view, "开局删两张选项未核实")
         }
+    }
+
+    fn guard(
+        &mut self,
+        ctx: &RuleContext,
+        cfg: &EventConfig,
+        view: &EventEvidence,
+        reason: &'static str,
+    ) -> RuleDecision {
+        if cfg.debug {
+            return RuleDecision::Hold(PauseReason::ActionNeedsUser);
+        }
+        if view.other_transaction_pending || ctx.has_suspended {
+            return RuleDecision::Idle;
+        }
+        let retry = self.review_retry.get_or_insert(ReviewRetry {
+            started: ctx.now_ms,
+            last: None,
+            retries: 0,
+            reason,
+        });
+        retry.reason = reason;
+        let new_read = retry.last.is_none_or(|(sequence, last)| {
+            ctx.frame.sequence > sequence && ctx.now_ms.saturating_sub(last) >= REVIEW_INTERVAL_MS
+        });
+        let expired = ctx.now_ms.saturating_sub(retry.started) >= REVIEW_LIMIT_MS;
+        if !expired && (!new_read || retry.retries < REVIEW_RETRIES) {
+            if new_read {
+                retry.retries += 1;
+                retry.last = Some((ctx.frame.sequence, ctx.now_ms));
+                return RuleDecision::Recover(Recovery::RecheckFrame);
+            }
+            return RuleDecision::Idle;
+        }
+        if let Some(layout) = ctx.frame.subtype.map(usize::from)
+            && (1..=3).contains(&layout)
+            && !view.partial
+            && self.selected.is_none()
+            && view.fallback_panels.len() == layout
+            && let Some((i, &panel)) = view.fallback_panels.iter().enumerate().find(|(i, panel)| {
+                panel.available && panel.safe_exit && !self.rejected.contains(&(i + 1))
+            })
+        {
+            return self.select(
+                ctx,
+                view,
+                layout,
+                i + 1,
+                SelectionKind::Fallback(panel),
+                None,
+            );
+        }
+        RuleDecision::Recover(Recovery::StaticUnknown)
     }
 
     fn fallback(
@@ -870,7 +948,7 @@ impl RouteEvents {
         layout: usize,
     ) -> RuleDecision {
         if cfg.debug || view.other_transaction_pending || view.fallback_panels.len() != layout {
-            return guard(cfg);
+            return self.guard(ctx, cfg, view, "事件版面与选项识别冲突");
         }
         let available = |rejected: &[usize]| {
             view.fallback_panels
@@ -896,14 +974,7 @@ impl RouteEvents {
         }
         let Some(first) = candidates.first().copied() else {
             self.titleless_wait = None;
-            return if view.require_verified_options
-                && view.identity != EventIdentity::Verified
-                && ctx.now_ms.saturating_sub(self.began_ms) >= crate::engine::UNKNOWN_RESTART_MS
-            {
-                RuleDecision::Recover(Recovery::StaticUnknown)
-            } else {
-                RuleDecision::Idle
-            };
+            return self.guard(ctx, cfg, view, "事件未绑定，未核实可安全退出的选项");
         };
         let safe = candidates
             .iter()
@@ -971,7 +1042,12 @@ impl RouteEvents {
             return RuleDecision::Idle;
         };
         let x = CENTERS[layout - 1][index];
-        let option = view.options.get(index).cloned().unwrap_or_default();
+        // A proven escape does not verify the catalog row that happened to occupy its slot.
+        let option = if matches!(kind, SelectionKind::Fallback(panel) if panel.safe_exit) {
+            EventOption::default()
+        } else {
+            view.options.get(index).cloned().unwrap_or_default()
+        };
         let target = match kind {
             SelectionKind::Fixed | SelectionKind::Fallback(_) => {
                 LogicalPoint::new(FIXED_POINTS[layout - 1][index], 664)
@@ -1035,7 +1111,7 @@ impl RouteEvents {
                 return RuleDecision::Idle;
             }
             self.reject_selection();
-            return guard(cfg);
+            return self.guard(ctx, cfg, view, "事件确认后未见可核实的进展");
         }
         let elapsed = ctx.now_ms.saturating_sub(selected.at_ms);
         if elapsed < 500 || ctx.frame.sequence <= selected.sequence {
@@ -1112,7 +1188,7 @@ impl RouteEvents {
                 return RuleDecision::Idle;
             }
             self.reject_selection();
-            return guard(cfg);
+            return self.guard(ctx, cfg, view, "事件选项点击后未核实选中");
         }
         let target = LogicalPoint::new(selected.selection_x, if is_fixed { 664 } else { 683 });
         selected.confirmation = Some((ctx.frame.sequence, ctx.now_ms));
@@ -1149,6 +1225,9 @@ impl RouteEvents {
         {
             return;
         }
+        if page != PageId::Event {
+            self.review_retry = None;
+        }
         if page == PageId::Event && view.treasury.is_none() {
             self.treasury.reward_verified = false;
         }
@@ -1181,6 +1260,7 @@ impl RouteEvents {
                             && selected.option.next_stages.contains(stage)
                     });
                 if selected.confirmation.is_some() || known_followup {
+                    self.review_retry = None;
                     if matches!(page, PageId::Story | PageId::CardRecipient) {
                         self.automatic_cards = selected.option.automatic_cards.clone();
                     }
@@ -1483,14 +1563,6 @@ fn legacy_score(cfg: &EventConfig, row: &EventOption, ord: i64) -> [i64; 7] {
     [5, 1, rank, amount, tie, 0, 0]
 }
 
-fn guard(cfg: &EventConfig) -> RuleDecision {
-    if cfg.debug {
-        RuleDecision::Hold(PauseReason::ActionNeedsUser)
-    } else {
-        RuleDecision::Recover(Recovery::RecheckFrame)
-    }
-}
-
 fn escape() -> RuleDecision {
     offer(
         ActionTag::EscapeMenu,
@@ -1611,10 +1683,10 @@ mod neutral_event_tests {
             ..Default::default()
         };
         for (sequence, at) in [(1, 200), (2, 800), (3, 4_000)] {
-            assert_eq!(
+            assert!(matches!(
                 state.decide(&frame(PageId::Event, sequence, at), &cfg, &view),
-                RuleDecision::Idle
-            );
+                RuleDecision::Idle | RuleDecision::Recover(Recovery::RecheckFrame)
+            ));
         }
         view.fallback_panels[1].safe_exit = true;
         assert!(matches!(
@@ -1710,7 +1782,7 @@ mod neutral_event_tests {
         view.identity = EventIdentity::Pending;
         assert_eq!(
             state.decide(&frame(PageId::Event, 10, 1000), &cfg, &view),
-            RuleDecision::Idle
+            RuleDecision::Recover(Recovery::RecheckFrame)
         );
         view.identity = EventIdentity::Verified;
         assert!(
