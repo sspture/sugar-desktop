@@ -1,0 +1,46 @@
+<!-- 本地桌面适配，底稿来自冻结的 v3-111 settings.html。 -->
+<!doctype html><html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>友纪战力巡查终端 · 运行参数</title><link rel="icon" type="image/png" href="app-icon.png"><link rel="stylesheet" href="theme.css"><link rel="stylesheet" href="settings-style.css"></head><body><div class="shell"><div class="workspace"><nav class="nav" aria-label="运行参数">
+  <div class="nav-tabs"><button data-page="start" aria-selected="true">本局规则</button><button data-page="equipment" aria-selected="false">目标</button><button data-page="preferences" aria-selected="false">策略</button><button data-page="events" aria-selected="false">可选事件</button></div>
+  <button class="btn" type="button" id="profiles-open" data-page="profiles" aria-controls="page-profiles">设置存档</button>
+</nav><main class="content"><div id="error" class="error" role="alert" hidden></div><p id="settings-loading" role="status">正在读取设置…</p>
+<section id="page-start" class="form-section primary-page"><div class="section-columns">
+ <div class="panel"><h2>入口</h2><div class="mode-picker" id="mode-picker" role="group" aria-label="入口"><button data-mode="0" aria-pressed="false"><b>赛季</b></button><button data-mode="1" aria-pressed="false"><b>卡厄思</b></button></div><div class="grid" id="route-fields"></div></div>
+ <div class="panel season-panel"><div class="grid" id="actor-field"></div><div class="goal-heading"><h2>本次目标</h2><button class="btn" type="button" data-page="equipment">编辑目标</button></div><ul id="goal-summary" class="goal-summary"></ul><div class="grid" id="codex-fields"></div><div class="grid" id="common-fields"></div></div>
+</div></section>
+<section id="page-equipment" class="form-section primary-page" hidden><div class="section-columns"><div class="panel"><h2>通用目标</h2><div id="equipment-rows"></div><div id="power-rows"></div></div><div class="panel season-panel"><h2>赛季目标</h2><div id="season-fields"></div><div id="season-rows"></div></div></div></section>
+<section id="page-events" class="form-section" hidden><div class="panel"><div class="checks"><label class="check"><input type="checkbox" id="event-combat"><span>有战斗统统战斗</span></label></div><div class="checks"><button type="button" class="btn" id="event-reward-toggle" aria-expanded="false">奖励优先级</button><span id="event-reward-summary"></span><button type="button" class="btn" id="event-reset">恢复默认自动选择</button></div><div id="event-rewards" hidden></div><div class="grid"><label class="field">目标删卡数<input id="event-remove-goal" type="number" min="0" step="1" required></label><label class="field">目标复制数<input id="event-copy-goal" type="number" min="0" step="1" required></label></div><p>填 0 沿用原优先级。数量达标后让位给其他奖励，不影响存档达标。</p><div class="grid" id="event-fields"></div><p id="event-note"></p><div class="equipment-columns event-columns"><section><p class="equipment-order-title">可选项目</p><div id="event-available" class="equipment-list"></div></section><section><div class="event-order-heading"><p class="equipment-order-title">选择顺序 · 越靠上越优先</p><button type="button" class="btn" id="event-auto">恢复自动</button></div><div id="event-priority" class="equipment-list"></div></section></div></div></section>
+<section id="page-preferences" class="form-section primary-page" hidden>
+  <div class="section-columns">
+    <div class="panel">
+      <h2>路线与消费</h2>
+      <div id="common-strategy"></div>
+      <div class="grid" id="shop-fields"></div>
+      <div id="equipment-policy"></div>
+      <div class="checks" id="removal-checks"></div>
+      <div>
+        <h2>安全区与治疗</h2>
+        <div class="checks"><label class="check"><input type="checkbox" id="safe-meditation"><span>逛完商店后优先冥想</span></label></div>
+        <div class="field"><label for="meditation-minimum">信用点超过（0 不限）</label><input class="select" id="meditation-minimum" type="number" inputmode="numeric" min="0" step="1" required></div>
+        <div class="grid" id="recovery-fields"></div>
+      </div>
+    </div>
+    <div class="strategy-side">
+      <div class="panel season-panel">
+        <h2 id="season-strategy-title">赛季策略</h2>
+        <div id="season-strategy"></div>
+      </div>
+      <div class="panel">
+        <h2>结算与奖励</h2>
+        <div class="checks" id="reward-checks"></div>
+        <p id="collection-hint" class="readonly" hidden>采集期间按所选范围采样，玩家目标和重刷规则暂不生效。</p>
+      </div>
+    </div>
+  </div>
+</section>
+<section id="page-profiles" class="form-section" hidden><div id="profiles-editor" class="panel"><h2 id="profiles-title">设置存档 <span class="profile-count" id="profiles-count"></span></h2><div class="profiles-content"><div class="profile-row"><label for="profiles-name">存档名称</label><input id="profiles-name" class="select" type="text" maxlength="40" placeholder="输入角色或配装名称" autocomplete="off"></div><div class="profile-actions"><button type="button" class="btn primary" id="profiles-save-new">保存新档</button><button type="button" class="btn" id="profiles-overwrite">更新此档</button><button type="button" class="btn" id="profiles-rename">重命名</button></div><div class="profile-row"><label for="profiles-select">已存档</label><button type="button" id="profiles-select" class="select" aria-label="已保存的设置存档" aria-haspopup="listbox" aria-expanded="false"></button></div><div class="profile-actions"><button type="button" class="btn primary" id="profiles-load">载入</button><button type="button" class="btn" id="profiles-delete">删除</button></div><div id="profiles-confirm" class="profile-confirm" role="group" aria-label="确认存档操作" hidden><p id="profiles-confirm-text"></p><div class="actions"><button type="button" class="btn" id="profiles-no">取消</button><button type="button" class="btn primary" id="profiles-yes">确认</button></div></div><div class="profile-code"><button type="button" class="btn" id="profiles-export">导出设置码</button><label for="profiles-code">设置码</label><textarea id="profiles-code" rows="3" spellcheck="false" placeholder="粘贴设置码"></textarea><div class="profile-row"><label for="profiles-import-name">导入名称</label><input class="select" type="text" id="profiles-import-name" maxlength="40" placeholder="留空沿用原名" autocomplete="off"></div><div class="profile-actions"><button type="button" class="btn" id="profiles-copy">复制设置码</button><button type="button" class="btn primary" id="profiles-import">导入为预设</button></div></div><p id="profiles-status" class="profile-feedback" role="status">导入后可在存档列表手动载入。</p><p id="profiles-error" class="profile-feedback profile-error" role="alert" hidden></p></div></div></section>
+</main><footer class="footer"><div class="language-switch" hidden role="group" aria-label="游戏识别语言"><button type="button" data-recognition-locale="zh-CN" aria-label="简体" aria-pressed="true">简</button><button type="button" data-recognition-locale="zh-TW" aria-label="繁体" aria-pressed="false">繁</button></div><div class="save-info"><span id="saved-state" role="status">修改后自动保存</span><span id="summary" class="summary"></span></div><div class="actions" id="save-retry-actions" hidden><button type="button" class="btn" id="settings-save-retry">重试保存</button></div></footer></div></div>
+<div id="picker" class="picker" hidden><div class="picker-box" role="group" aria-labelledby="picker-title"><div class="picker-head"><span id="picker-title"></span><button id="picker-close">关闭选项</button></div><div id="picker-list" class="picker-list" role="listbox"></div></div></div>
+<div id="equipment-editor" class="equipment-editor" hidden><div class="equipment-box" role="dialog" aria-modal="true" aria-labelledby="equipment-title"><header><b id="equipment-title">选择装备</b><span id="equipment-count" role="status"></span><button type="button" class="btn" id="equipment-close">完成</button></header><div class="equipment-columns"><section><div id="equipment-filters" class="equipment-filters" aria-label="装备稀有度"></div><div id="equipment-available" class="equipment-list"></div></section><section><p class="equipment-order-title">已选顺序</p><div id="equipment-priority" class="equipment-list"></div></section></div><footer><span id="equipment-limit" role="status"></span></footer></div></div>
+<div id="route-editor" class="equipment-editor" hidden><div class="equipment-box" role="dialog" aria-modal="true" aria-labelledby="route-title"><header><b id="route-title">路线优先级</b><button type="button" class="btn" id="route-auto">恢复自动</button><button type="button" class="btn" id="route-close">完成</button></header><div class="equipment-columns"><section id="route-node-types"><p class="equipment-order-title" id="route-node-title">节点类型</p><div id="route-available" class="equipment-list"></div></section><section><p class="equipment-order-title">选择顺序</p><div id="route-priority" class="equipment-list"></div></section></div></div></div>
+
+<script src="settings-page.js" defer></script></body></html>

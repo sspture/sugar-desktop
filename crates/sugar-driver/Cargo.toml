@@ -1,0 +1,13 @@
+[package]
+license.workspace = true
+name = "sugar-driver"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+tokio.workspace = true
+sugar-vision.workspace = true
+image.workspace = true
+serde_json.workspace = true
+serde.workspace = true

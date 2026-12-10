@@ -1,0 +1,22 @@
+[workspace]
+members = ["crates/sugar-core", "crates/sugar-assets", "crates/sugar-vision", "crates/sugar-driver", "crates/sugar-oracle", "crates/sugar-runner", "crates/sugar-ocr-onnx", "apps/sugar-desktop"]
+resolver = "3"
+
+[workspace.package]
+license = "GPL-3.0-only"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+sha2 = "0.10"
+zip = { version = "4", default-features = false, features = ["deflate"] }
+image = { version = "0.25", default-features = false, features = ["png", "webp"] }
+tokio = { version = "1", features = ["rt", "time", "macros", "sync", "process", "io-util"] }
+flate2 = "1"
+sugar-assets = { path = "crates/sugar-assets" }
+sugar-vision = { path = "crates/sugar-vision" }
+sugar-driver = { path = "crates/sugar-driver" }

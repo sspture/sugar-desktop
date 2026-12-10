@@ -1,0 +1,132 @@
+{
+  "mask_effects.json": {
+    "sha256": "f3faff8bf3d838577e5b7791067288774079ebf70a850f44008bf65161006c95",
+    "bytes": 813253,
+    "fields": 708
+  },
+  "controls.json": {
+    "sha256": "e41a6660522dc510ab54ab28e06a4cbf6c7c542be95ea14823eb7577232ab4cb",
+    "bytes": 65138,
+    "fields": 924
+  },
+  "entry_data.json": {
+    "sha256": "b5d6197caf5db2d9f1c67c00843497336edc9c3a9714e0ee36d881414ead22fc",
+    "bytes": 1159508,
+    "fields": 1337
+  },
+  "model_data.json": {
+    "sha256": "655a02722369cd04792204156e08aec4d3ff6ab90d7bcf8e298ffb827771823a",
+    "bytes": 143708,
+    "fields": 350
+  },
+  "object_data.json": {
+    "sha256": "eebd6e5021dc6698cb2d86d417be48313597e21681e233394ae5215e9b5a774b",
+    "bytes": 55405379,
+    "fields": 46258
+  },
+  "pause.png": {
+    "sha256": "e072ae55a886e125e5ce95f2912485cd35bfc7bc57d1c5ad6855204b857abb85",
+    "bytes": 1802,
+    "fields": null
+  },
+  "play.png": {
+    "sha256": "3b680c37f27d1e5f8aed9ab61147198043f6ce9e51d045cccd3630dcb12b687f",
+    "bytes": 1987,
+    "fields": null
+  },
+  "reference.json": {
+    "sha256": "044b0f21c047d9c59bfc9e3f987e716333015550f939e350f7a12c7e3c85aaae",
+    "bytes": 53803,
+    "fields": 377
+  },
+  "route_private.json": {
+    "sha256": "901d10fdc0694ead254a668a1a43203361df907786e47be8c2fd2da81b69ceb1",
+    "bytes": 6032,
+    "fields": 92
+  },
+  "scene_data.json": {
+    "sha256": "40a0772606023753de93b40e42870eb141facdca7ce2e84f69999265177bfc70",
+    "bytes": 1059323,
+    "fields": 13418
+  },
+  "scene_private.json": {
+    "sha256": "7e3f79104a6c622a1c84bc05f40d249ee12df3fe9250fbf89456f1d41913d76a",
+    "bytes": 3240445,
+    "fields": 3543
+  },
+  "settings-import.json": {
+    "sha256": "5094e2bac606bb663f45836ff0cbd4de030348610d53546acc8ca9c1a7f0dbb3",
+    "bytes": 880,
+    "fields": 44
+  },
+  "settings-moon.webp": {
+    "sha256": "cd44c28e7a010113b2c923187351351aa4028168ac2ddba675614d3c3335c295",
+    "bytes": 1560,
+    "fields": null
+  },
+  "settings-companions.webp": {
+    "sha256": "555e2d53fae35bca9d901de0fd5c88dbb6335a095055af7892d858b0ee8f2f44",
+    "bytes": 21098,
+    "fields": null
+  },
+  "settings-orbit.webp": {
+    "sha256": "e6e1909be00d7cc3790c760ffff2871bdfa8d4dab0c2e48aee64a30cdee6ebca",
+    "bytes": 13456,
+    "fields": null
+  },
+  "destiny_opening.json": {
+    "sha256": "63140e6224ddab66261444514772236cdd6b00603745077921c5528dde4256ae",
+    "bytes": 11849,
+    "fields": 287
+  },
+  "settings.html": {
+    "sha256": "ff21e4cafff295ae595e4d58a2b4625c8b82d9d8295c9d60a752dc83f32d925e",
+    "bytes": 110945,
+    "fields": null
+  },
+  "target_names_tw.json": {
+    "sha256": "4b1f560a63ffd8f0dbade60d0fd10400f58107d1978bde4caed6bf54315e3d21",
+    "bytes": 23022,
+    "fields": 397
+  },
+  "controls.html": {
+    "sha256": "ce790b2834750151249ecf4385885ebe1cb56d00e0af18ba1714935ad9ed128c",
+    "bytes": 2253,
+    "fields": null
+  },
+  "controls-app-icon.png": {
+    "sha256": "b6cf52fe2cce995f63cccdbb21b5f759a03f0e20c0e1ea1a28118fd95f128a3c",
+    "bytes": 34506,
+    "fields": null
+  },
+  "stop.png": {
+    "sha256": "0f84e14f9bffbd7f7f84b97c8b871501fbff0695439e0cefbd378542a5b420f3",
+    "bytes": 1789,
+    "fields": null
+  },
+  "fixtures/memory32.png": {
+    "sha256": "faa8ee498ae1b02281232d8f0705186d31671505490137d6bf25772a81d65701",
+    "bytes": 1099983,
+    "fields": null
+  },
+  "settings.png": {
+    "sha256": "9c1a2bc8bfdfbcf1294ee178d85b5f0eff83c0f1e8090231813eee83245789ae",
+    "bytes": 2025,
+    "fields": null
+  },
+  "equipment_icons.json": {
+    "sha256": "a5f942e507f2a2c126c44844e60d8a169596bd67eeedaf841319cf9fe75354c1",
+    "bytes": 1239542,
+    "fields": 1528
+  },
+  "desire_data.json": {
+    "sha256": "ffcd11a99d88ae49fd1881935a85ec8675766694d05b4d5ee5a56f3eb357388f",
+    "bytes": 373905,
+    "fields": 2197
+  },
+  "event_catalog.json": {
+    "sha256": "0e4bc709c43dad7cca75898a432f920bb25dcf099fc74da64fe34aaf44cb19fd",
+    "bytes": 1496319,
+    "fields": 43557
+  }
+}

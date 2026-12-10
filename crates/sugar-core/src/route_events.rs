@@ -1,0 +1,1750 @@
+//! Event selection policy and continuation state for confirmed route boards.
+use crate::opening_neutral::NeutralRarity;
+use crate::reward_flow::{RewardPlan, RewardProof, TreasuryLayout, TreasuryWitness};
+use crate::{
+    ActionSpec, ActionTag, BoardFingerprint, Completion, EngineStep, FrameSnapshot, GoalName,
+    LogicalPoint, PageId, PageVisit, PauseReason, Recovery, RuleContext, RuleDecision,
+};
+use std::collections::BTreeMap;
+
+const CENTERS: [&[u16]; 3] = [&[640], &[472, 807], &[305, 640, 975]];
+const FIXED_POINTS: [[u16; 3]; 3] = [[723, 0, 0], [388, 890, 0], [388, 723, 890]];
+const OPENING_STAGES: &[&str] = &[
+    "uk_sys_s01_01",
+    "uk_sys_s02_01",
+    "uk_sys_s02_01a",
+    "uk_sys_s03_01",
+    "uk_sys_s04_01",
+];
+
+macro_rules! event_id {
+    ($($name:ident),+ $(,)?) => {$(
+        #[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Hash)]
+        pub struct $name(pub String);
+
+        impl From<&str> for $name {
+            fn from(value: &str) -> Self { Self(value.to_owned()) }
+        }
+
+        impl From<String> for $name {
+            fn from(value: String) -> Self { Self(value) }
+        }
+
+        impl $name {
+            pub fn as_str(&self) -> &str { &self.0 }
+        }
+    )+};
+}
+
+event_id!(EventId, EventStageId, EventOptionId);
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum OpeningPolicy {
+    #[default]
+    Auto,
+    First,
+    RemoveTwo,
+    NeutralCard,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum EventIdentity {
+    #[default]
+    Pending,
+    Unknown,
+    Ambiguous,
+    Verified,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum EventTitle {
+    #[default]
+    Unread,
+    Collapsed,
+    OcrAttempted,
+    Verified,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SelectionProof {
+    #[default]
+    Unread,
+    SameBoard,
+    Selected,
+    ChangedBoard,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RewardKind {
+    Copy,
+    Remove,
+    Credits,
+    Flash,
+    Reflash,
+    Equipment,
+    Engraving,
+    Leave,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct EventRewards {
+    pub kinds: Vec<RewardKind>,
+    pub equipment: Vec<GoalName>,
+    pub remove: u16,
+    pub copy: u16,
+    pub credits: u32,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct EventOption {
+    pub key: EventOptionId,
+    pub label: Option<String>,
+    pub target: Option<LogicalPoint>,
+    pub available: Option<bool>,
+    pub opening_remove_two: bool,
+    pub removes_now: bool,
+    pub repeats: bool,
+    pub risk: u8,
+    pub direct: EventRewards,
+    pub downstream: EventRewards,
+    pub next_stages: Vec<EventStageId>,
+    pub card_priority: Option<(usize, bool)>,
+    pub automatic_cards: Vec<GoalName>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct EventConfig {
+    pub enabled: bool,
+    pub debug: bool,
+    pub collecting: bool,
+    pub declare_battle: bool,
+    pub opening_policy: OpeningPolicy,
+    pub smart: bool,
+    pub remove_remaining: u16,
+    pub copy_remaining: u16,
+    pub prefer_engraving: bool,
+    pub preferred: BTreeMap<EventStageId, Vec<EventOptionId>>,
+    pub reward_order: Option<Vec<RewardKind>>,
+    // Ranks are keyed by the canonical equipment name from the goal ledger.
+    pub equipment_targets: BTreeMap<GoalName, (u8, usize)>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct FallbackPanel {
+    pub available: bool,
+    pub safe_exit: bool,
+    pub title: Option<BoardFingerprint>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct EventTextReview {
+    pub title: Option<String>,
+    pub options: Vec<Option<String>>,
+    pub issue: Option<EventReviewIssue>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EventReviewIssue {
+    IncompleteOptions,
+    UnknownOrder,
+    AmbiguousOrder,
+    ContradictingOrder,
+    UnverifiedBody,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct EventEvidence {
+    pub escaping: bool,
+    pub can_declare_battle: Option<bool>,
+    pub tunnel_record_ready: bool,
+    pub other_transaction_pending: bool,
+    pub messenger: bool,
+    pub neutral_opening: Option<NeutralRarity>,
+    pub needs_waypoint: bool,
+    pub waypoint_active: bool,
+    pub identity: EventIdentity,
+    pub name: Option<String>,
+    pub text_review: Option<EventTextReview>,
+    /// An OCR board without a unique binding permits only independently proven exits.
+    pub require_verified_options: bool,
+    pub reveal_title_before_choice: bool,
+    pub event_id: Option<EventId>,
+    pub stage: Option<EventStageId>,
+    pub board: Option<BoardFingerprint>,
+    pub route_preference_applies: bool,
+    pub options: Vec<EventOption>,
+    // Ordinals are one-based, in physical order on the verified layout.
+    pub fixed: Option<usize>,
+    pub title_preset: Option<usize>,
+    pub title: EventTitle,
+    pub selected: SelectionProof,
+    pub selected_ordinal: Option<usize>,
+    pub partial: bool,
+    pub configured_followup: bool,
+    pub seasonal: Vec<usize>,
+    pub blocked: Vec<usize>,
+    pub outside: Vec<usize>,
+    /// Independently read option panels in display order, for the formal recognition fallback.
+    pub fallback_panels: Vec<FallbackPanel>,
+    pub treasury: Option<TreasuryWitness>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EventDecision {
+    pub identity: EventIdentity,
+    pub title: EventTitle,
+    pub name: Option<String>,
+    pub choice: Option<EventDecisionChoice>,
+    pub text_review: Option<EventTextReview>,
+    /// Available options independently verified as exits, when only such exits are allowed.
+    pub safe_exits: Option<usize>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EventDecisionChoice {
+    pub ordinal: usize,
+    pub label: Option<String>,
+    pub confirming: bool,
+    pub fallback: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EventRemoval {
+    pub required: Option<u8>,
+    pub entered: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EventChain {
+    pub stage: EventStageId,
+    pub option: EventOptionId,
+    pub expected: Vec<EventStageId>,
+    pub confirmed_sequence: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SelectionKind {
+    Fixed,
+    Catalog,
+    OpeningGlyph,
+    OpeningNeutral,
+    Preset,
+    Fallback(FallbackPanel),
+}
+
+#[derive(Clone, Debug)]
+struct Selection {
+    layout: usize,
+    ordinal: usize,
+    event_id: Option<EventId>,
+    stage: Option<EventStageId>,
+    board: Option<BoardFingerprint>,
+    source_visit: PageVisit,
+    option: EventOption,
+    kind: SelectionKind,
+    titles: Vec<Option<BoardFingerprint>>,
+    required: Option<u8>,
+    selection_x: u16,
+    sequence: u64,
+    at_ms: u64,
+    retried: bool,
+    confirmation: Option<(u64, u64)>,
+}
+
+#[derive(Clone, Debug)]
+struct DialogueReturn {
+    layout: usize,
+    ordinal: usize,
+    titles: Vec<Option<BoardFingerprint>>,
+    rejected: Vec<usize>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct TreasuryRound {
+    visit: Option<PageVisit>,
+    attempts: [u8; 3],
+    unread_since: Option<u64>,
+    reward_verified: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RouteEvents {
+    visit: Option<PageVisit>,
+    began_ms: u64,
+    selected: Option<Selection>,
+    chain: Option<EventChain>,
+    removal: Option<EventRemoval>,
+    rejected: Vec<usize>,
+    rejected_id: Option<EventId>,
+    title_revealed: bool,
+    title_preset_failed: bool,
+    title_attempts: Vec<(u64, u64)>,
+    unread_opening_sequence: Option<u64>,
+    identity_wait_at: Option<u64>,
+    titleless_wait: Option<(usize, u64, u64)>,
+    fallback_reprobed: bool,
+    tunnel_record_sent: bool,
+    dialogue: Option<DialogueReturn>,
+    treasury: TreasuryRound,
+    waypoint: Option<(PageVisit, bool)>,
+    confirmed_taboo_copy: bool,
+    automatic_cards: Vec<GoalName>,
+    opening_neutral: Option<NeutralTransition>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum NeutralTransition {
+    Offer,
+    Restart,
+}
+
+impl RouteEvents {
+    pub(crate) fn decision(
+        &self,
+        frame: FrameSnapshot,
+        view: &EventEvidence,
+        step: &EngineStep,
+    ) -> Option<EventDecision> {
+        if frame.page != PageId::Event || !frame.is_complete() {
+            return None;
+        }
+        let verified = view.identity == EventIdentity::Verified;
+        let choice = self.selected.as_ref().and_then(|selection| {
+            let selecting = matches!(step, EngineStep::Act(intent)
+                if matches!(intent.action, ActionTag::EventChoice | ActionTag::EventFallbackConfirm));
+            let issued_now = selecting && (selection.sequence == frame.sequence
+                || selection.confirmation.is_some_and(|(sequence, _)| sequence == frame.sequence));
+            let still_visible = (selecting || matches!(step, EngineStep::Wait(_)))
+                && selection.board.is_some() && selection.board == view.board
+                && !view.partial && view.selected != SelectionProof::ChangedBoard;
+            (issued_now || still_visible).then(|| EventDecisionChoice {
+                ordinal: selection.ordinal,
+                label: verified.then(|| selection.option.label.clone()).flatten(),
+                confirming: selection.confirmation.is_some(),
+                fallback: matches!(selection.kind, SelectionKind::Fallback(_)),
+            })
+        });
+        Some(EventDecision {
+            identity: view.identity,
+            title: view.title,
+            name: verified.then(|| view.name.clone()).flatten(),
+            choice,
+            text_review: view.text_review.clone(),
+            safe_exits: (!verified
+                && view.require_verified_options
+                && !view.fallback_panels.is_empty())
+            .then(|| {
+                view.fallback_panels
+                    .iter()
+                    .filter(|panel| panel.available && panel.safe_exit)
+                    .count()
+            }),
+        })
+    }
+
+    pub(crate) fn take_opening_neutral(&mut self) -> Option<NeutralTransition> {
+        self.opening_neutral.take()
+    }
+
+    pub(crate) fn automatically_granted(&self, name: &GoalName) -> bool {
+        self.automatic_cards.contains(name)
+    }
+    pub(crate) fn take_waypoint(&mut self) -> Option<(PageVisit, bool)> {
+        self.waypoint.take()
+    }
+
+    pub(crate) fn confirmed_taboo_copy(&self) -> bool {
+        self.confirmed_taboo_copy
+    }
+
+    pub fn selection_active(&self) -> bool {
+        self.selected.is_some()
+    }
+
+    pub fn chain(&self) -> Option<&EventChain> {
+        self.chain.as_ref()
+    }
+
+    pub fn removal(&self) -> Option<EventRemoval> {
+        self.removal
+    }
+
+    pub fn clear_removal(&mut self) {
+        self.removal = None;
+    }
+
+    pub fn forget_visit(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn decide_treasury(
+        &mut self,
+        ctx: &RuleContext,
+        cfg: &EventConfig,
+        view: &EventEvidence,
+        tx: Option<crate::TransactionId>,
+    ) -> Option<RewardPlan> {
+        if !cfg.enabled
+            || view.escaping
+            || ctx.frame.page != PageId::Event
+            || !ctx.frame.is_complete()
+        {
+            return None;
+        }
+        let witness = view.treasury?;
+        if self.treasury.visit != Some(ctx.visit) {
+            self.treasury = TreasuryRound {
+                visit: Some(ctx.visit),
+                ..TreasuryRound::default()
+            };
+        }
+        let positions: [[u16; 2]; 3] = match witness.layout {
+            TreasuryLayout::Live => [[670, 355], [874, 273], [1024, 344]],
+            TreasuryLayout::Legacy => [[669, 307], [824, 342], [1024, 311]],
+        };
+        let mut exhausted = false;
+        for (slot, (visible, point)) in witness.visible.into_iter().zip(positions).enumerate() {
+            if visible != Some(true) {
+                continue;
+            }
+            if self.treasury.attempts[slot] >= 2 {
+                exhausted = true;
+                continue;
+            }
+            if view.other_transaction_pending || self.selected.is_some() {
+                return Some(RewardPlan::plain(RuleDecision::Idle));
+            }
+            let Some(id) = tx else {
+                return Some(RewardPlan::plain(RuleDecision::Hold(
+                    PauseReason::CounterExhausted,
+                )));
+            };
+            self.treasury.attempts[slot] += 1;
+            self.treasury.unread_since = None;
+            let spec = ActionSpec::transaction(ActionTag::TreasuryPickup, point, id)
+                .expect("fixed treasury action");
+            return Some(RewardPlan::tracked(
+                spec,
+                None,
+                RewardProof::Treasury { slot: slot as u8 },
+            ));
+        }
+        if exhausted {
+            return Some(RewardPlan::plain(guard(cfg)));
+        }
+        if witness.visible.iter().any(Option::is_none) {
+            let start = *self.treasury.unread_since.get_or_insert(ctx.now_ms);
+            return Some(RewardPlan::plain(
+                if ctx.now_ms.saturating_sub(start) >= 2500 {
+                    guard(cfg)
+                } else {
+                    RuleDecision::Idle
+                },
+            ));
+        }
+        self.treasury.unread_since = None;
+        None
+    }
+
+    pub fn acknowledge_treasury(&mut self, frame: FrameSnapshot) {
+        self.treasury.reward_verified = true;
+        self.treasury_following(frame);
+    }
+
+    fn treasury_following(&mut self, frame: FrameSnapshot) {
+        if !self.treasury.reward_verified || frame.is_interrupt() || frame.page == PageId::Event {
+            return;
+        }
+        match frame.page {
+            PageId::EquipmentRecipient if frame.subtype.unwrap_or(0) == 0 => {
+                if self.removal.is_some_and(|removal| !removal.entered) {
+                    self.removal = None;
+                }
+            }
+            PageId::Removal if self.removal.is_none() => {
+                self.removal = Some(EventRemoval {
+                    required: None,
+                    entered: true,
+                });
+            }
+            _ => {}
+        }
+        self.treasury.reward_verified = false;
+    }
+
+    pub fn decide(
+        &mut self,
+        ctx: &RuleContext,
+        cfg: &EventConfig,
+        view: &EventEvidence,
+    ) -> RuleDecision {
+        if !ctx.frame.is_complete() {
+            return RuleDecision::Idle;
+        }
+        self.observe_transition(ctx, view);
+        if ctx.frame.page != PageId::Event {
+            return RuleDecision::Idle;
+        }
+        let Some(layout) = ctx
+            .frame
+            .subtype
+            .filter(|n| (1..=3).contains(n))
+            .map(usize::from)
+        else {
+            return RuleDecision::Idle;
+        };
+        if self.visit != Some(ctx.visit) && self.selected.is_none() {
+            self.new_visit(ctx);
+        }
+        if cfg.enabled && view.escaping {
+            return escape();
+        }
+        if let Some(action) = self.return_from_dialogue(ctx, cfg, view, layout) {
+            return action;
+        }
+        if view.tunnel_record_ready {
+            if self.tunnel_record_sent
+                || self.selected.is_some()
+                || self.removal.is_some()
+                || view.other_transaction_pending
+            {
+                return RuleDecision::Idle;
+            }
+            self.tunnel_record_sent = true;
+            return offer(
+                ActionTag::TunnelRecord,
+                LogicalPoint::new(608, 365),
+                Completion::Advanced,
+            );
+        }
+        if self.selected.is_some() {
+            return self.continue_selection(ctx, cfg, view, layout);
+        }
+        if !cfg.enabled {
+            let ordinal = view.fixed.unwrap_or(if layout == 3 { 2 } else { 1 });
+            return self.fixed(ctx, view, layout, ordinal);
+        }
+        let opening_stage = view
+            .stage
+            .as_ref()
+            .is_some_and(|stage| OPENING_STAGES.contains(&stage.as_str()));
+        let neutral = view.neutral_opening.filter(|_| !cfg.collecting);
+        if let Some(rarity) = neutral {
+            if opening_stage && view.identity == EventIdentity::Verified && !view.partial {
+                if view.options.len() != layout
+                    || view.options.iter().any(|option| option.available.is_none())
+                {
+                    return RuleDecision::Idle;
+                }
+                let option = view.options.iter().enumerate().find(|(i, option)| {
+                    option.available == Some(true)
+                        && !self.rejected.contains(&(i + 1))
+                        && matches!(
+                            (rarity, option.key.as_str()),
+                            (NeutralRarity::Rare, "uk_sys_s02_01a_s5")
+                                | (
+                                    NeutralRarity::Legend,
+                                    "uk_sys_s02_01a_s9" | "uk_sys_s02_01a_s10"
+                                )
+                        )
+                });
+                return if let Some((index, _)) = option {
+                    self.select(
+                        ctx,
+                        view,
+                        layout,
+                        index + 1,
+                        SelectionKind::OpeningNeutral,
+                        None,
+                    )
+                } else if view.other_transaction_pending {
+                    RuleDecision::Idle
+                } else {
+                    self.opening_neutral = Some(NeutralTransition::Restart);
+                    escape()
+                };
+            }
+            if view.messenger
+                && (view.identity != EventIdentity::Verified
+                    || view.stage.is_none()
+                    || view.partial)
+            {
+                return RuleDecision::Idle;
+            }
+        }
+        if cfg.declare_battle && !(neutral.is_some() && view.messenger) {
+            match view.can_declare_battle {
+                None => return RuleDecision::Idle,
+                Some(true) => {
+                    return offer(
+                        ActionTag::EventChoice,
+                        LogicalPoint::new(1185, 599),
+                        Completion::Departed,
+                    );
+                }
+                Some(false) => {}
+            }
+        }
+        if let Some(ordinal) = view.fixed {
+            return self.fixed(ctx, view, layout, ordinal);
+        }
+        if layout == 1
+            && view.identity == EventIdentity::Verified
+            && self.chain.as_ref().is_some_and(|chain| {
+                chain.expected.len() == 1
+                    && view.stage.as_ref() == chain.expected.first()
+                    && view.stage.as_ref() != Some(&chain.stage)
+                    && ctx.frame.sequence > chain.confirmed_sequence
+                    && view.options.len() == 1
+                    && view.options[0].next_stages.is_empty()
+            })
+        {
+            return self.fixed(ctx, view, layout, 1);
+        }
+        let opening = !cfg.collecting
+            && matches!(
+                cfg.opening_policy,
+                OpeningPolicy::First | OpeningPolicy::RemoveTwo
+            )
+            && view.messenger;
+        if opening && (!view.require_verified_options || view.identity == EventIdentity::Verified) {
+            match cfg.opening_policy {
+                OpeningPolicy::First
+                    if view
+                        .options
+                        .first()
+                        .and_then(|option| option.available)
+                        .is_none() =>
+                {
+                    return RuleDecision::Idle;
+                }
+                OpeningPolicy::First
+                    if view
+                        .options
+                        .first()
+                        .is_some_and(|o| o.available == Some(true)) =>
+                {
+                    return self.select(ctx, view, layout, 1, SelectionKind::OpeningGlyph, None);
+                }
+                OpeningPolicy::RemoveTwo if layout == 3 => {
+                    if let Some(ordinal) = view
+                        .options
+                        .iter()
+                        .take(3)
+                        .position(|o| o.opening_remove_two && o.available == Some(true))
+                    {
+                        return self.select(
+                            ctx,
+                            view,
+                            layout,
+                            ordinal + 1,
+                            SelectionKind::OpeningGlyph,
+                            Some(2),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        let remove_two = opening && cfg.opening_policy == OpeningPolicy::RemoveTwo;
+        if !(neutral.is_some() && view.messenger)
+            && (!view.require_verified_options || view.identity == EventIdentity::Verified)
+            && !self.title_preset_failed
+            && !remove_two
+            && let Some(ordinal) = view.title_preset
+        {
+            return self.select(ctx, view, layout, ordinal, SelectionKind::Preset, None);
+        }
+        if view.identity != EventIdentity::Verified {
+            if remove_two {
+                return self.unread_opening(ctx, cfg);
+            }
+            if view.identity == EventIdentity::Pending {
+                let since = *self.identity_wait_at.get_or_insert(ctx.now_ms);
+                return if !cfg.debug && ctx.now_ms.saturating_sub(since) >= 3_000 {
+                    self.fallback(ctx, cfg, view, layout)
+                } else {
+                    RuleDecision::Idle
+                };
+            }
+        } else {
+            self.identity_wait_at = None;
+        }
+        let has_binding = view.stage.is_some();
+        if (view.identity != EventIdentity::Verified
+            || view.reveal_title_before_choice
+            || (!cfg.preferred.is_empty() && !has_binding))
+            && let Some(action) = self.title(ctx, view)
+        {
+            return action;
+        }
+        if (view.configured_followup && !has_binding)
+            || (view.needs_waypoint && !view.waypoint_active)
+        {
+            return guard(cfg);
+        }
+        if view.identity != EventIdentity::Verified {
+            return self.fallback(ctx, cfg, view, layout);
+        }
+        if view.options.len() != layout
+            || view.options.iter().any(|option| option.available.is_none())
+        {
+            return if remove_two {
+                self.unread_opening(ctx, cfg)
+            } else {
+                RuleDecision::Idle
+            };
+        }
+        if self.rejected_id != view.event_id {
+            self.rejected_id.clone_from(&view.event_id);
+            self.rejected.clear();
+        }
+        if remove_two {
+            if layout != 3 {
+                return self.unread_opening(ctx, cfg);
+            }
+            let ordinal = view
+                .options
+                .iter()
+                .position(|option| option.available == Some(true) && option.direct.remove == 2);
+            if let Some(index) = ordinal
+                && !self.rejected.contains(&(index + 1))
+            {
+                return self.select(
+                    ctx,
+                    view,
+                    layout,
+                    index + 1,
+                    SelectionKind::Catalog,
+                    Some(2),
+                );
+            }
+            if view.partial || ordinal.is_some() {
+                return self.unread_opening(ctx, cfg);
+            }
+            // Confirm a missing removal option on a fresh frame before abandoning the run.
+            let first = *self
+                .unread_opening_sequence
+                .get_or_insert(ctx.frame.sequence);
+            if ctx.frame.sequence <= first || ctx.now_ms.saturating_sub(self.began_ms) < 3_000 {
+                return RuleDecision::Idle;
+            }
+            self.unread_opening_sequence = None;
+            return escape();
+        }
+        if let Some(ordinal) = self.best_option(cfg, view) {
+            self.select(ctx, view, layout, ordinal, SelectionKind::Catalog, None)
+        } else {
+            self.fallback(ctx, cfg, view, layout)
+        }
+    }
+
+    fn return_from_dialogue(
+        &mut self,
+        ctx: &RuleContext,
+        cfg: &EventConfig,
+        view: &EventEvidence,
+        layout: usize,
+    ) -> Option<RuleDecision> {
+        let prior = self.dialogue.as_ref()?;
+        let same = if prior.layout != layout {
+            Some(false)
+        } else {
+            let observed = view
+                .fallback_panels
+                .iter()
+                .map(|panel| panel.title)
+                .collect::<Vec<_>>();
+            let witnesses = prior
+                .titles
+                .iter()
+                .zip(&observed)
+                .enumerate()
+                .filter(|(index, (old, new))| {
+                    *index + 1 != prior.ordinal && old.is_some() && new.is_some()
+                })
+                .map(|(_, (old, new))| old == new)
+                .collect::<Vec<_>>();
+            let selected = prior.ordinal.checked_sub(1).and_then(|index| {
+                Some((
+                    prior.titles.get(index).copied().flatten()?,
+                    observed.get(index).copied().flatten()?,
+                ))
+            });
+            if witnesses.contains(&false) {
+                Some(false)
+            } else if let Some((old, new)) = selected {
+                Some(old == new)
+            } else if !witnesses.is_empty() {
+                Some(true)
+            } else {
+                None
+            }
+        };
+        if same.is_none() && ctx.now_ms.saturating_sub(self.began_ms) < 1500 {
+            return Some(RuleDecision::Idle);
+        }
+        let prior = self.dialogue.take()?;
+        if same == Some(false) {
+            return None;
+        }
+        self.rejected = prior.rejected;
+        if !self.rejected.contains(&prior.ordinal) {
+            self.rejected.push(prior.ordinal);
+        }
+        self.rejected_id.clone_from(&view.event_id);
+        if self.removal.is_some_and(|removal| !removal.entered) {
+            self.removal = None;
+        }
+        Some(if cfg.debug {
+            guard(cfg)
+        } else {
+            RuleDecision::Idle
+        })
+    }
+
+    fn new_visit(&mut self, ctx: &RuleContext) {
+        self.visit = Some(ctx.visit);
+        self.began_ms = ctx.now_ms;
+        self.rejected.clear();
+        self.rejected_id = None;
+        self.title_revealed = false;
+        self.title_preset_failed = false;
+        self.title_attempts.clear();
+        self.unread_opening_sequence = None;
+        self.identity_wait_at = None;
+        self.titleless_wait = None;
+        self.fallback_reprobed = false;
+        self.tunnel_record_sent = false;
+    }
+
+    fn title(&mut self, ctx: &RuleContext, view: &EventEvidence) -> Option<RuleDecision> {
+        match view.title {
+            EventTitle::Collapsed if !self.title_revealed => {
+                self.title_revealed = true;
+                Some(offer(
+                    ActionTag::EventTitleReveal,
+                    LogicalPoint::new(43, 164),
+                    Completion::SamePage,
+                ))
+            }
+            EventTitle::OcrAttempted => {
+                if self.title_attempts.len() < 3
+                    && self.title_attempts.last().is_none_or(|(at, sequence)| {
+                        ctx.frame.sequence > *sequence && ctx.now_ms.saturating_sub(*at) >= 500
+                    })
+                {
+                    self.title_attempts.push((ctx.now_ms, ctx.frame.sequence));
+                }
+                (self.title_attempts.len() < 3
+                    && ctx.now_ms.saturating_sub(self.title_attempts[0].0) < 3_000)
+                    .then_some(RuleDecision::Idle)
+            }
+            EventTitle::Unread
+                if self.title_attempts.first().is_some_and(|(at, _)| {
+                    self.title_attempts.len() < 3 && ctx.now_ms.saturating_sub(*at) < 3_000
+                }) =>
+            {
+                Some(RuleDecision::Idle)
+            }
+            _ => None,
+        }
+    }
+
+    fn unread_opening(&mut self, ctx: &RuleContext, cfg: &EventConfig) -> RuleDecision {
+        let first = *self
+            .unread_opening_sequence
+            .get_or_insert(ctx.frame.sequence);
+        if ctx.frame.sequence <= first || ctx.now_ms.saturating_sub(self.began_ms) < 3_000 {
+            RuleDecision::Idle
+        } else {
+            guard(cfg)
+        }
+    }
+
+    fn fallback(
+        &mut self,
+        ctx: &RuleContext,
+        cfg: &EventConfig,
+        view: &EventEvidence,
+        layout: usize,
+    ) -> RuleDecision {
+        if cfg.debug || view.other_transaction_pending || view.fallback_panels.len() != layout {
+            return guard(cfg);
+        }
+        let available = |rejected: &[usize]| {
+            view.fallback_panels
+                .iter()
+                .enumerate()
+                .filter(|(index, panel)| {
+                    panel.available
+                        && (!view.require_verified_options || panel.safe_exit)
+                        && !rejected.contains(&(index + 1))
+                })
+                .map(|(i, _)| i)
+                .collect::<Vec<_>>()
+        };
+        let mut candidates = available(&self.rejected);
+        if candidates.is_empty() && !self.fallback_reprobed && !self.rejected.is_empty() {
+            let retry = available(&[]);
+            if !retry.is_empty() {
+                self.rejected.clear();
+                self.fallback_reprobed = true;
+                self.titleless_wait = None;
+                candidates = retry;
+            }
+        }
+        let Some(first) = candidates.first().copied() else {
+            self.titleless_wait = None;
+            return if view.require_verified_options
+                && view.identity != EventIdentity::Verified
+                && ctx.now_ms.saturating_sub(self.began_ms) >= crate::engine::UNKNOWN_RESTART_MS
+            {
+                RuleDecision::Recover(Recovery::StaticUnknown)
+            } else {
+                RuleDecision::Idle
+            };
+        };
+        let safe = candidates
+            .iter()
+            .copied()
+            .find(|&i| view.fallback_panels[i].safe_exit);
+        if layout == 3 {
+            candidates.reverse();
+        }
+        let title = candidates
+            .iter()
+            .copied()
+            .find(|&i| view.fallback_panels[i].title.is_some());
+        let index = if let Some(index) = safe.or(title) {
+            index
+        } else {
+            let chosen = if layout == 3 {
+                *candidates.first().unwrap_or(&first)
+            } else {
+                first
+            };
+            match self.titleless_wait {
+                Some((index, at, seq)) if index == chosen => {
+                    if ctx.now_ms.saturating_sub(at) < 500 || ctx.frame.sequence == seq {
+                        return RuleDecision::Idle;
+                    }
+                }
+                _ => {
+                    self.titleless_wait = Some((chosen, ctx.now_ms, ctx.frame.sequence));
+                    return RuleDecision::Idle;
+                }
+            }
+            chosen
+        };
+        self.titleless_wait = None;
+        self.select(
+            ctx,
+            view,
+            layout,
+            index + 1,
+            SelectionKind::Fallback(view.fallback_panels[index]),
+            None,
+        )
+    }
+
+    fn fixed(
+        &mut self,
+        ctx: &RuleContext,
+        view: &EventEvidence,
+        layout: usize,
+        ordinal: usize,
+    ) -> RuleDecision {
+        self.select(ctx, view, layout, ordinal, SelectionKind::Fixed, None)
+    }
+
+    fn select(
+        &mut self,
+        ctx: &RuleContext,
+        view: &EventEvidence,
+        layout: usize,
+        ordinal: usize,
+        kind: SelectionKind,
+        required: Option<u8>,
+    ) -> RuleDecision {
+        let Some(index) = ordinal.checked_sub(1).filter(|index| *index < layout) else {
+            return RuleDecision::Idle;
+        };
+        let x = CENTERS[layout - 1][index];
+        let option = view.options.get(index).cloned().unwrap_or_default();
+        let target = match kind {
+            SelectionKind::Fixed | SelectionKind::Fallback(_) => {
+                LogicalPoint::new(FIXED_POINTS[layout - 1][index], 664)
+            }
+            SelectionKind::OpeningGlyph | SelectionKind::Preset => LogicalPoint::new(x, 575),
+            SelectionKind::Catalog | SelectionKind::OpeningNeutral => {
+                option.target.unwrap_or(LogicalPoint::new(x, 575))
+            }
+        };
+        if !target.in_bounds() || self.rejected.contains(&ordinal) {
+            return RuleDecision::Idle;
+        }
+        self.unread_opening_sequence = None;
+        self.selected = Some(Selection {
+            layout,
+            ordinal,
+            event_id: view.event_id.clone(),
+            stage: view.stage.clone(),
+            board: view.board,
+            source_visit: ctx.visit,
+            option,
+            kind,
+            titles: view
+                .fallback_panels
+                .iter()
+                .map(|panel| panel.title)
+                .collect(),
+            required,
+            selection_x: target.0[0],
+            sequence: ctx.frame.sequence,
+            at_ms: ctx.now_ms,
+            retried: false,
+            confirmation: None,
+        });
+        offer(ActionTag::EventChoice, target, Completion::SamePage)
+    }
+
+    fn continue_selection(
+        &mut self,
+        ctx: &RuleContext,
+        cfg: &EventConfig,
+        view: &EventEvidence,
+        layout: usize,
+    ) -> RuleDecision {
+        let selected = self
+            .selected
+            .as_mut()
+            .expect("an event selection is active");
+        let same_catalog = selected.board.is_some()
+            && selected.board == view.board
+            && view.identity == EventIdentity::Verified
+            && !view.partial;
+        if selected.layout != layout
+            || view.selected == SelectionProof::ChangedBoard && !same_catalog
+        {
+            self.selected = None;
+            return RuleDecision::Idle;
+        }
+        if let Some((_, at)) = selected.confirmation {
+            if ctx.now_ms.saturating_sub(at) < 3_000 {
+                return RuleDecision::Idle;
+            }
+            self.reject_selection();
+            return guard(cfg);
+        }
+        let elapsed = ctx.now_ms.saturating_sub(selected.at_ms);
+        if elapsed < 500 || ctx.frame.sequence <= selected.sequence {
+            return RuleDecision::Idle;
+        }
+        let available = view
+            .options
+            .get(selected.ordinal - 1)
+            .and_then(|option| option.available);
+        if available == Some(false) {
+            self.reject_selection();
+            return RuleDecision::Idle;
+        }
+        let is_fixed = matches!(
+            selected.kind,
+            SelectionKind::Fixed | SelectionKind::Fallback(_)
+        );
+        if let SelectionKind::Fallback(prior) = selected.kind {
+            let current = view.fallback_panels.get(selected.ordinal - 1);
+            let same = current.is_some_and(|panel| {
+                panel.available
+                    && panel.title == prior.title
+                    && (!prior.safe_exit || panel.safe_exit)
+            });
+            if !same {
+                self.reject_selection();
+                return RuleDecision::Idle;
+            }
+        }
+        if view.require_verified_options && !is_fixed && !same_catalog {
+            if elapsed >= 1_500 {
+                self.reject_selection();
+            }
+            return RuleDecision::Idle;
+        }
+        if selected.kind == SelectionKind::OpeningNeutral
+            && (!same_catalog
+                && (view.stage != selected.stage || view.identity != EventIdentity::Verified)
+                || view.selected_ordinal != Some(selected.ordinal))
+        {
+            if elapsed >= 1500 {
+                self.reject_selection();
+            }
+            return RuleDecision::Idle;
+        }
+        if !is_fixed
+            && (view.selected != SelectionProof::Selected
+                || view
+                    .selected_ordinal
+                    .is_some_and(|ordinal| ordinal != selected.ordinal)
+                || available != Some(true))
+        {
+            if elapsed < 1_500 {
+                return RuleDecision::Idle;
+            }
+            if selected.kind == SelectionKind::OpeningGlyph
+                && available == Some(true)
+                && view.messenger
+                && view.selected == SelectionProof::SameBoard
+                && !selected.retried
+            {
+                selected.retried = true;
+                selected.at_ms = ctx.now_ms;
+                selected.sequence = ctx.frame.sequence;
+                return offer(
+                    ActionTag::EventChoice,
+                    LogicalPoint::new(selected.selection_x, 575),
+                    Completion::SamePage,
+                );
+            }
+            if selected.kind == SelectionKind::Preset {
+                self.title_preset_failed = true;
+                self.selected = None;
+                return RuleDecision::Idle;
+            }
+            self.reject_selection();
+            return guard(cfg);
+        }
+        let target = LogicalPoint::new(selected.selection_x, if is_fixed { 664 } else { 683 });
+        selected.confirmation = Some((ctx.frame.sequence, ctx.now_ms));
+        if selected.kind == SelectionKind::OpeningGlyph && selected.required.is_some() {
+            self.removal = Some(EventRemoval {
+                required: selected.required,
+                entered: false,
+            });
+        }
+        let tag = if matches!(selected.kind, SelectionKind::Fallback(_)) {
+            ActionTag::EventFallbackConfirm
+        } else {
+            ActionTag::EventChoice
+        };
+        offer(tag, target, Completion::Advanced)
+    }
+
+    fn reject_selection(&mut self) {
+        if let Some(selected) = self.selected.take() {
+            self.rejected_id = selected.event_id;
+            if !self.rejected.contains(&selected.ordinal) {
+                self.rejected.push(selected.ordinal);
+            }
+        }
+    }
+
+    /// Apply confirmed business transitions even when the destination belongs to another rule.
+    pub fn observe_transition(&mut self, ctx: &RuleContext, view: &EventEvidence) {
+        let page = ctx.frame.page;
+        if !ctx.frame.is_complete()
+            || crate::is_interrupt_page(page)
+            || ctx.frame.flags.network_retry
+            || page == PageId::Event && !matches!(ctx.frame.subtype, Some(1..=3))
+        {
+            return;
+        }
+        if page == PageId::Event && view.treasury.is_none() {
+            self.treasury.reward_verified = false;
+        }
+        if !matches!(page, PageId::Story | PageId::CardRecipient) {
+            self.automatic_cards.clear();
+        }
+        self.treasury_following(ctx.frame);
+        if let Some(selected) = self.selected.as_ref() {
+            let same_board = selected.board.is_some()
+                && selected.board == view.board
+                && view.identity == EventIdentity::Verified
+                && !view.partial;
+            let changed_stage = (view.identity == EventIdentity::Verified
+                && (view.event_id.is_some() && view.event_id != selected.event_id
+                    || view.stage.is_some() && view.stage != selected.stage
+                    || selected.board.zip(view.board).is_some_and(|(a, b)| a != b)))
+                || view.selected == SelectionProof::ChangedBoard && !same_board;
+            let sequence = selected
+                .confirmation
+                .map_or(selected.sequence, |(sequence, _)| sequence);
+            if ctx.frame.sequence > sequence
+                && (page != PageId::Event
+                    || changed_stage
+                    || ctx.frame.subtype.map(usize::from) != Some(selected.layout))
+            {
+                let selected = self.selected.take().expect("selection just matched");
+                let known_followup = page == PageId::Event
+                    && view.stage.as_ref().is_some_and(|stage| {
+                        selected.stage.as_ref() != Some(stage)
+                            && selected.option.next_stages.contains(stage)
+                    });
+                if selected.confirmation.is_some() || known_followup {
+                    if matches!(page, PageId::Story | PageId::CardRecipient) {
+                        self.automatic_cards = selected.option.automatic_cards.clone();
+                    }
+                    if selected.kind == SelectionKind::OpeningNeutral {
+                        self.opening_neutral = match page {
+                            PageId::Story | PageId::CardOffer => Some(NeutralTransition::Offer),
+                            PageId::Route | PageId::Safety => Some(NeutralTransition::Restart),
+                            _ => None,
+                        };
+                    }
+                    self.confirmed_taboo_copy =
+                        crate::season_s1::is_taboo_copy_option(&selected.option.key);
+                    if selected
+                        .event_id
+                        .as_ref()
+                        .is_some_and(|id| id.as_str() == "waypoint-activate")
+                        && selected.confirmation.is_some()
+                    {
+                        let reward = page == PageId::EquipmentOffer
+                            || page == PageId::EquipmentRecipient
+                                && ctx.frame.subtype.unwrap_or(0) == 0;
+                        self.waypoint = Some((selected.source_visit, reward));
+                    }
+                    if page == PageId::Story && selected.confirmation.is_some() {
+                        self.dialogue = Some(DialogueReturn {
+                            layout: selected.layout,
+                            ordinal: selected.ordinal,
+                            titles: selected.titles,
+                            rejected: self.rejected.clone(),
+                        });
+                    }
+                    if let Some(stage) = selected.stage
+                        && !selected.option.next_stages.is_empty()
+                    {
+                        self.chain = Some(EventChain {
+                            stage,
+                            option: selected.option.key,
+                            expected: selected.option.next_stages,
+                            confirmed_sequence: ctx.frame.sequence,
+                        });
+                    } else {
+                        self.chain = None;
+                    }
+                    if (selected.option.removes_now || selected.required.is_some())
+                        && matches!(
+                            page,
+                            PageId::Story
+                                | PageId::Settlement
+                                | PageId::Removal
+                                | PageId::EquipmentOffer
+                                | PageId::EquipmentRecipient
+                                | PageId::Dice
+                        )
+                    {
+                        self.removal = Some(EventRemoval {
+                            required: selected.required,
+                            entered: page == PageId::Removal,
+                        });
+                    }
+                } else if page == PageId::Removal
+                    && (selected.option.removes_now
+                        || selected.required.is_some()
+                        || matches!(
+                            selected.kind,
+                            SelectionKind::OpeningGlyph | SelectionKind::Preset
+                        ))
+                {
+                    self.removal = Some(EventRemoval {
+                        required: selected.required,
+                        entered: true,
+                    });
+                }
+            }
+        }
+        if page == PageId::Removal
+            && let Some(removal) = self.removal.as_mut()
+        {
+            removal.entered = true;
+        }
+        if matches!(
+            page,
+            PageId::Formation
+                | PageId::Route
+                | PageId::Safety
+                | PageId::Shop
+                | PageId::CheckpointNotice
+                | PageId::ExplorationResult
+        ) {
+            self.chain = None;
+            self.dialogue = None;
+            self.confirmed_taboo_copy = false;
+            // A confirmed route boundary ends the event, even after visiting the removal page.
+            if self
+                .removal
+                .is_some_and(|removal| !removal.entered || !ctx.has_suspended)
+            {
+                self.removal = None;
+            }
+        }
+    }
+
+    fn best_option(&self, cfg: &EventConfig, view: &EventEvidence) -> Option<usize> {
+        let preferred = view
+            .stage
+            .as_ref()
+            .and_then(|stage| cfg.preferred.get(stage));
+        let blocked = !cfg.smart
+            || view.options.iter().enumerate().any(|(index, option)| {
+                let ordinal = index + 1;
+                !view.blocked.contains(&ordinal)
+                    && option.available == Some(true)
+                    && (!option.repeats || view.outside.contains(&ordinal))
+            });
+        let mut best = None;
+        for (index, option) in view.options.iter().enumerate() {
+            let ordinal = index + 1;
+            if self.rejected.contains(&ordinal)
+                || option.available != Some(true)
+                || (blocked && view.blocked.contains(&ordinal))
+            {
+                continue;
+            }
+            let Some(rank) = score(cfg, view, preferred.map(Vec::as_slice), option, ordinal) else {
+                continue;
+            };
+            if best.as_ref().is_none_or(|(current, _)| rank < *current) {
+                best = Some((rank, ordinal));
+            }
+        }
+        best.map(|(_, ordinal)| ordinal)
+    }
+}
+
+fn score(
+    cfg: &EventConfig,
+    view: &EventEvidence,
+    preferred: Option<&[EventOptionId]>,
+    row: &EventOption,
+    ordinal: usize,
+) -> Option<[i64; 7]> {
+    let ord = ordinal as i64;
+    if let Some(rank) = view.outside.iter().position(|index| *index == ordinal) {
+        return Some([-1, rank as i64, ord, 0, 0, 0, 0]);
+    }
+    if cfg.smart && row.repeats {
+        return None;
+    }
+    if let Some(rank) = view.seasonal.iter().position(|index| *index == ordinal) {
+        return Some([1, rank as i64, ord, 0, 0, 0, 0]);
+    }
+    if let Some((priority, later)) = row
+        .direct
+        .equipment
+        .iter()
+        .map(|name| (name, false))
+        .chain(row.downstream.equipment.iter().map(|name| (name, true)))
+        .filter_map(|(name, later)| cfg.equipment_targets.get(name).map(|value| (*value, later)))
+        .min()
+    {
+        return Some([
+            2,
+            i64::from(priority.0),
+            priority.1 as i64,
+            i64::from(later),
+            ord,
+            0,
+            0,
+        ]);
+    }
+    if let Some((rank, later)) = row.card_priority {
+        return Some([2, 3, rank as i64, i64::from(later), ord, 0, 0]);
+    }
+    if !cfg.smart
+        && cfg.prefer_engraving
+        && !row.repeats
+        && row.direct.kinds.contains(&RewardKind::Engraving)
+    {
+        return Some([3, 0, ord, 0, 0, 0, 0]);
+    }
+    if (!cfg.smart || view.route_preference_applies)
+        && let Some(rank) =
+            preferred.and_then(|options| options.iter().position(|key| row.key == *key))
+    {
+        return Some([3, 1, rank as i64, ord, 0, 0, 0]);
+    }
+    if row.repeats {
+        return None;
+    }
+    Some(if cfg.smart {
+        smart_score(cfg, row, ord)
+    } else {
+        legacy_score(cfg, row, ord)
+    })
+}
+
+fn smart_score(cfg: &EventConfig, row: &EventOption, ord: i64) -> [i64; 7] {
+    const DEFAULT: [RewardKind; 5] = [
+        RewardKind::Copy,
+        RewardKind::Remove,
+        RewardKind::Credits,
+        RewardKind::Flash,
+        RewardKind::Reflash,
+    ];
+    let order = cfg
+        .reward_order
+        .as_deref()
+        .filter(|kinds| !kinds.is_empty())
+        .unwrap_or(&DEFAULT);
+    let risk = i64::from(row.risk);
+    for (rank, kind) in order
+        .iter()
+        .filter(|kind| matches!(kind, RewardKind::Remove | RewardKind::Copy))
+        .enumerate()
+    {
+        let (needed, now, later) = match kind {
+            RewardKind::Remove => (
+                cfg.remove_remaining,
+                row.direct.remove,
+                row.downstream.remove,
+            ),
+            RewardKind::Copy => (cfg.copy_remaining, row.direct.copy, row.downstream.copy),
+            _ => unreachable!(),
+        };
+        if needed > 0 && (now > 0 || later > 0) {
+            let downstream = now == 0 || (later > now && needed > now);
+            return [
+                4,
+                rank as i64,
+                -i64::from(needed.min(now.max(later))),
+                i64::from(downstream),
+                risk,
+                ord,
+                0,
+            ];
+        }
+    }
+    let mut rank = 0i64;
+    for kind in order
+        .iter()
+        .copied()
+        .filter(|kind| {
+            matches!(
+                kind,
+                RewardKind::Credits | RewardKind::Flash | RewardKind::Reflash
+            )
+        })
+        .chain([RewardKind::Equipment, RewardKind::Leave])
+    {
+        let direct = row.direct.kinds.contains(&kind);
+        if direct || row.downstream.kinds.contains(&kind) {
+            let credits = if kind != RewardKind::Credits {
+                0
+            } else if direct {
+                row.direct.credits
+            } else {
+                row.downstream.credits
+            };
+            return [
+                5,
+                rank,
+                i64::from(!direct),
+                -i64::from(credits),
+                risk,
+                ord,
+                0,
+            ];
+        }
+        rank += 1;
+    }
+    [5, rank, 1, 0, risk, ord, 0]
+}
+
+fn legacy_score(cfg: &EventConfig, row: &EventOption, ord: i64) -> [i64; 7] {
+    let credits = i64::from(row.direct.credits);
+    if let Some((rank, kind)) = cfg.reward_order.as_ref().and_then(|order| {
+        order.iter().enumerate().find(|(_, kind)| {
+            row.direct.kinds.contains(kind) || row.downstream.kinds.contains(kind)
+        })
+    }) {
+        let amount = if *kind == RewardKind::Credits {
+            -credits
+        } else {
+            0
+        };
+        return [5, 0, rank as i64, amount, ord, 0, 0];
+    }
+    let (rank, amount, tie) = if row.direct.kinds.contains(&RewardKind::Copy) {
+        (0, 0, ord)
+    } else if row.removes_now {
+        (1, 0, ord)
+    } else if credits > 0 {
+        (2, -credits.min(999_999), ord)
+    } else if row.direct.kinds.contains(&RewardKind::Flash) {
+        (3, 0, ord)
+    } else if cfg.reward_order.is_none() && row.direct.kinds.contains(&RewardKind::Equipment) {
+        (4, 0, ord)
+    } else {
+        (5, 0, -ord)
+    };
+    [5, 1, rank, amount, tie, 0, 0]
+}
+
+fn guard(cfg: &EventConfig) -> RuleDecision {
+    if cfg.debug {
+        RuleDecision::Hold(PauseReason::ActionNeedsUser)
+    } else {
+        RuleDecision::Recover(Recovery::RecheckFrame)
+    }
+}
+
+fn escape() -> RuleDecision {
+    offer(
+        ActionTag::EscapeMenu,
+        LogicalPoint::new(1220, 41),
+        Completion::Page(PageId::Escape),
+    )
+}
+
+fn offer(tag: ActionTag, point: LogicalPoint, completion: Completion) -> RuleDecision {
+    RuleDecision::Offer(ActionSpec::input(tag, point, completion).expect("valid event action"))
+}
+
+#[cfg(test)]
+mod neutral_event_tests {
+    use super::*;
+    use crate::InputCommand;
+
+    fn frame(page: PageId, sequence: u64, time: u64) -> RuleContext {
+        RuleContext {
+            frame: FrameSnapshot {
+                subtype: Some(3),
+                ..FrameSnapshot::known(sequence, page)
+            },
+            visit: PageVisit(1),
+            now_ms: time,
+            has_suspended: false,
+        }
+    }
+
+    fn binding(ids: &[&str], rarity: NeutralRarity) -> EventEvidence {
+        EventEvidence {
+            identity: EventIdentity::Verified,
+            board: Some(BoardFingerprint(10)),
+            stage: Some("uk_sys_s02_01a".into()),
+            messenger: true,
+            neutral_opening: Some(rarity),
+            options: ids
+                .iter()
+                .map(|id| EventOption {
+                    key: EventOptionId::from(*id),
+                    available: Some(true),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn unknown_event_reports_the_actual_fallback_ordinal_without_unverified_labels() {
+        let context = frame(PageId::Event, 1, 0);
+        let mut events = RouteEvents::default();
+        let view = EventEvidence {
+            identity: EventIdentity::Unknown,
+            name: Some("未核实的名称".into()),
+            options: vec![
+                EventOption {
+                    label: Some("未核实的选项".into()),
+                    ..Default::default()
+                };
+                3
+            ],
+            ..Default::default()
+        };
+        let RuleDecision::Offer(spec) = events.select(
+            &context,
+            &view,
+            3,
+            2,
+            SelectionKind::Fallback(FallbackPanel::default()),
+            None,
+        ) else {
+            panic!("expected fallback selection");
+        };
+        let step = EngineStep::Act(crate::ActionIntent {
+            attempt: crate::AttemptId(1),
+            action: spec.tag(),
+            input: spec.input_command().clone(),
+            visit: context.visit,
+            transaction: None,
+        });
+        let report = events.decision(context.frame, &view, &step).unwrap();
+        assert!(report.name.is_none());
+        assert_eq!(
+            report.choice,
+            Some(EventDecisionChoice {
+                ordinal: 2,
+                label: None,
+                confirming: false,
+                fallback: true,
+            })
+        );
+        assert!(
+            events
+                .decision(FrameSnapshot::known(2, PageId::Shop), &view, &step,)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn an_unverified_ocr_board_can_only_use_a_proven_exit() {
+        let cfg = EventConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let mut state = RouteEvents::default();
+        let mut view = EventEvidence {
+            identity: EventIdentity::Unknown,
+            require_verified_options: true,
+            fallback_panels: vec![
+                FallbackPanel {
+                    available: true,
+                    title: Some(BoardFingerprint(7)),
+                    ..Default::default()
+                };
+                3
+            ],
+            ..Default::default()
+        };
+        for (sequence, at) in [(1, 200), (2, 800), (3, 4_000)] {
+            assert_eq!(
+                state.decide(&frame(PageId::Event, sequence, at), &cfg, &view),
+                RuleDecision::Idle
+            );
+        }
+        view.fallback_panels[1].safe_exit = true;
+        assert!(matches!(
+            state.decide(&frame(PageId::Event, 4, 4_800), &cfg, &view),
+            RuleDecision::Offer(spec)
+                if spec.input_command() == &InputCommand::Tap(LogicalPoint::new(723, 664))
+        ));
+    }
+
+    #[test]
+    fn an_ocr_selection_must_still_match_before_confirming() {
+        let cfg = EventConfig {
+            enabled: true,
+            opening_policy: OpeningPolicy::NeutralCard,
+            ..Default::default()
+        };
+        let mut state = RouteEvents::default();
+        let mut view = binding(
+            &[
+                "uk_sys_s02_01a_s6",
+                "uk_sys_s02_01a_s5",
+                "uk_sys_s02_01a_s10",
+            ],
+            NeutralRarity::Rare,
+        );
+        view.require_verified_options = true;
+        assert!(matches!(
+            state.decide(&frame(PageId::Event, 1, 200), &cfg, &view),
+            RuleDecision::Offer(_)
+        ));
+        view.selected = SelectionProof::Selected;
+        view.selected_ordinal = Some(2);
+        view.identity = EventIdentity::Unknown;
+        view.board = None;
+        assert_eq!(
+            state.decide(&frame(PageId::Event, 2, 800), &cfg, &view),
+            RuleDecision::Idle
+        );
+        assert_eq!(
+            state.decide(&frame(PageId::Event, 3, 1_800), &cfg, &view),
+            RuleDecision::Idle
+        );
+        assert!(!state.selection_active());
+    }
+
+    #[test]
+    fn pinned_messenger_prefers_matching_pool_and_only_arms_on_reward_page() {
+        let cfg = EventConfig {
+            enabled: true,
+            declare_battle: true,
+            opening_policy: OpeningPolicy::NeutralCard,
+            ..Default::default()
+        };
+        let ids = [
+            "uk_sys_s02_01a_s6",
+            "uk_sys_s02_01a_s5",
+            "uk_sys_s02_01a_s10",
+        ];
+        for (rarity, ordinal, x) in [
+            (NeutralRarity::Rare, 2, 640),
+            (NeutralRarity::Legend, 3, 975),
+        ] {
+            let mut state = RouteEvents::default();
+            let mut view = binding(&ids, rarity);
+            view.can_declare_battle = Some(true);
+            assert!(
+                matches!(state.decide(&frame(PageId::Event,10,1000), &cfg, &view), RuleDecision::Offer(spec)
+                if spec.input_command()==&InputCommand::Tap(LogicalPoint::new(x,575)))
+            );
+            assert_eq!(state.take_opening_neutral(), None);
+            view.selected = SelectionProof::Selected;
+            view.selected_ordinal = Some(ordinal);
+            assert!(
+                matches!(state.decide(&frame(PageId::Event,11,1700), &cfg, &view), RuleDecision::Offer(spec)
+                if spec.input_command()==&InputCommand::Tap(LogicalPoint::new(x,683)))
+            );
+            assert_eq!(state.take_opening_neutral(), None);
+            state.observe_transition(
+                &frame(PageId::CardOffer, 12, 2000),
+                &EventEvidence::default(),
+            );
+            assert_eq!(state.take_opening_neutral(), Some(NeutralTransition::Offer));
+        }
+        let mut state = RouteEvents::default();
+        let mut view = binding(
+            &[
+                "uk_sys_s02_01a_s6",
+                "uk_sys_s02_01a_s7",
+                "uk_sys_s02_01a_s10",
+            ],
+            NeutralRarity::Rare,
+        );
+        view.identity = EventIdentity::Pending;
+        assert_eq!(
+            state.decide(&frame(PageId::Event, 10, 1000), &cfg, &view),
+            RuleDecision::Idle
+        );
+        view.identity = EventIdentity::Verified;
+        assert!(
+            matches!(state.decide(&frame(PageId::Event,11,1400), &cfg, &view), RuleDecision::Offer(spec)
+            if spec.tag()==ActionTag::EscapeMenu)
+        );
+        assert_eq!(
+            state.take_opening_neutral(),
+            Some(NeutralTransition::Restart)
+        );
+    }
+
+    #[test]
+    fn event_card_priority_orders_named_targets_then_direct_rewards() {
+        let cfg = EventConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let view = EventEvidence::default();
+        let option = |rank, later| EventOption {
+            card_priority: Some((rank, later)),
+            ..Default::default()
+        };
+        assert!(
+            score(&cfg, &view, None, &option(0, false), 3)
+                < score(&cfg, &view, None, &option(0, true), 1)
+        );
+        assert!(
+            score(&cfg, &view, None, &option(0, true), 3)
+                < score(&cfg, &view, None, &option(1, false), 1)
+        );
+        assert!(
+            score(&cfg, &view, None, &option(1, true), 3)
+                < score(&cfg, &view, None, &EventOption::default(), 1)
+        );
+    }
+}

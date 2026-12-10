@@ -1,0 +1,881 @@
+mod diagnostics;
+mod incidents;
+mod io;
+mod model;
+mod route_diagnostics;
+mod smoke;
+mod watchdog;
+
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex as StdMutex, MutexGuard},
+    time::{Duration, Instant},
+};
+
+use serde_json::{Value, json};
+use sugar_core::{
+    GoalLedger, RunMode, TransactionId, Watchdog,
+    round::{Round, RoundConfig},
+    settings::{SettingsCatalog, SugarSettings},
+};
+use sugar_driver::{
+    AdbDriver, DeviceDriver, DriverAccess, DriverError, InstanceInfo, MuMuInstallation,
+    MuMuIpcDriver, TimedDriver,
+};
+use sugar_ocr_onnx::{LocalOcr, ModelConfig};
+use sugar_runner::{
+    Control, Diagnosis, FrameTiming, LiveObserver, Observer, RunState, RunStatus, Runner,
+    TimingClock, TimingEvent,
+};
+use sugar_vision::{Config, RgbaFrame};
+use tokio::{
+    sync::{Mutex, broadcast, mpsc, oneshot, watch},
+    task::JoinHandle,
+};
+
+use self::io::{EventSink, render_preview, save_capture};
+pub use self::io::{Preview, SavedDiagnostic};
+pub(crate) use incidents::Store as IncidentStore;
+pub use model::{
+    ConnectRequest, ConnectionMode, ControlAction, ControlRequest, DeviceSource, InstanceRow,
+    RuntimeEvent, RuntimeSnapshot, WatchdogPolicy,
+};
+pub(crate) use smoke::run as run_portable_smoke;
+use watchdog::RestartGame;
+
+const DRIVER_TIMEOUT: Duration = Duration::from_secs(5);
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(8);
+const PREVIEW_INTERVAL: Duration = Duration::from_millis(334);
+
+pub struct RuntimeManager {
+    review_mode: bool,
+    session: Mutex<Option<Session>>,
+    events: EventSink,
+}
+
+struct Session {
+    mode: ConnectionMode,
+    display: Arc<StdMutex<Display>>,
+    preview: Arc<Mutex<Option<(Instant, Preview)>>>,
+    worker: Worker,
+}
+
+struct Display {
+    snapshot: RuntimeSnapshot,
+    image: Option<RgbaFrame>,
+    history: diagnostics::History,
+}
+
+enum Worker {
+    Preview {
+        shutdown: Option<oneshot::Sender<()>>,
+        task: JoinHandle<()>,
+    },
+    Runner {
+        control: mpsc::Sender<Control>,
+        status: watch::Receiver<RunStatus>,
+        runner: JoinHandle<Round>,
+        monitor: JoinHandle<()>,
+    },
+}
+
+struct Prepared {
+    observer: LiveObserver<LocalOcr>,
+    engine: sugar_core::EngineConfig,
+    rules: RoundConfig,
+    goals: GoalLedger,
+}
+
+impl RuntimeManager {
+    pub fn new(logs: PathBuf, platform: Arc<crate::platform::PlatformStore>) -> Self {
+        let mut runtime =
+            Self::for_mode(logs, std::env::var_os("SUGAR_DESKTOP_ACCEPTANCE").is_some());
+        runtime.events = runtime.events.with_incidents(platform);
+        runtime
+    }
+
+    fn for_mode(logs: PathBuf, review_mode: bool) -> Self {
+        Self {
+            events: EventSink::new(logs),
+            review_mode,
+            session: Mutex::new(None),
+        }
+    }
+
+    pub fn report_error(&self, error: String) {
+        self.events
+            .emit(RuntimeEvent::new("error", error, Value::Null));
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<RuntimeEvent> {
+        self.events.subscribe()
+    }
+
+    pub async fn list_instances(&self) -> Result<Vec<InstanceRow>, String> {
+        let Some(installation) = discover().await? else {
+            return Ok(Vec::new());
+        };
+        installation
+            .instances(DRIVER_TIMEOUT)
+            .await
+            .map(|instances| instances.into_iter().map(Into::into).collect())
+            .map_err(display_driver_error)
+    }
+
+    pub async fn connect(
+        &self,
+        request: ConnectRequest,
+        assets: PathBuf,
+        settings: SugarSettings,
+        models: Option<ModelConfig>,
+        watchdog: WatchdogPolicy,
+        complete_rounds: u16,
+    ) -> Result<RuntimeSnapshot, String> {
+        let access = requested_access(&request, self.review_mode)?;
+        let mut active = self.session.lock().await;
+        if active.is_some() {
+            return Err("请先断开当前设备。".into());
+        }
+
+        let route_navigation = request.route_navigation.unwrap_or(true);
+        let mut prepared =
+            tokio::task::spawn_blocking(move || prepare(assets, settings, models, complete_rounds))
+                .await
+                .map_err(|error| error.to_string())??;
+        prepared.rules.disable_route_survey = !route_navigation;
+        let watchdog = if prepared.engine.mode == RunMode::Formal {
+            watchdog
+        } else {
+            WatchdogPolicy::Pause
+        };
+        let mode = request.mode;
+        let adb = request
+            .adb_path
+            .map(|path| PathBuf::from(path.trim()))
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| PathBuf::from("adb"));
+        let session = match request.source {
+            DeviceSource::Mumu => {
+                let id = request.instance_id.ok_or("请选择 MuMu 实例。")?;
+                let installation = discover().await?.ok_or("没有发现 MuMu 安装。")?;
+                let instance = select_instance(
+                    installation
+                        .instances(DRIVER_TIMEOUT)
+                        .await
+                        .map_err(display_driver_error)?,
+                    id,
+                )?;
+                let mut driver =
+                    MuMuIpcDriver::connect(&installation, &instance, access, DRIVER_TIMEOUT)
+                        .await
+                        .map_err(display_driver_error)?;
+                let serial = instance.adb_serial();
+                let adb = bundled_mumu_adb(&installation, adb);
+                if mode == ConnectionMode::InputEnabled && serial.is_some() {
+                    driver = driver.with_adb(&adb).map_err(display_driver_error)?;
+                }
+                let restart = restart_for(mode, watchdog, adb, serial)?;
+                self.attach(driver, prepared, mode, Some(request.source), restart)
+                    .await?
+            }
+            DeviceSource::Adb => {
+                let serial = request
+                    .adb_serial
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|serial| !serial.is_empty())
+                    .ok_or("请输入 ADB 设备序列号。")?
+                    .to_owned();
+                let driver = match access {
+                    DriverAccess::ReadOnly => AdbDriver::read_only(&adb, &serial),
+                    DriverAccess::InputEnabled => {
+                        AdbDriver::new(&adb, &serial).map(AdbDriver::with_loopback_reconnect)
+                    }
+                }
+                .map_err(display_driver_error)?;
+                let restart = restart_for(mode, watchdog, adb, Some(serial))?;
+                self.attach(driver, prepared, mode, Some(request.source), restart)
+                    .await?
+            }
+        };
+        let snapshot = lock(&session.display).snapshot.clone();
+        *active = Some(session);
+        self.events.emit(RuntimeEvent::new(
+            "connection",
+            match mode {
+                ConnectionMode::ReadOnly => "已连接只读预览",
+                ConnectionMode::InputEnabled => "已连接运行模式，等待手动开始",
+            },
+            json!({"mode": mode, "routeNavigation": route_navigation}),
+        ));
+        Ok(snapshot)
+    }
+
+    async fn attach<D: DeviceDriver + 'static>(
+        &self,
+        driver: D,
+        prepared: Prepared,
+        mode: ConnectionMode,
+        source: Option<DeviceSource>,
+        restart: Option<RestartGame>,
+    ) -> Result<Session, String> {
+        let mut driver = TimedDriver::new(driver, DRIVER_TIMEOUT);
+        let clock = TimingClock::new();
+        let started = Instant::now();
+        let first = driver.capture_rgba().await.map_err(display_driver_error)?;
+        let timing =
+            FrameTiming::capture(clock, started.into(), started.into(), Instant::now().into());
+        let (prepared, first, diagnosis) = observe(prepared, first, 0, clock, timing).await?;
+        let mut snapshot = RuntimeSnapshot {
+            mode: Some(mode),
+            driver_source: source,
+            ocr_backend: prepared.observer.ocr_backend_name(),
+            engine_mode: Some(format!("{:?}", prepared.engine.mode)),
+            capture_cadence: Some(format!("{:?}", prepared.engine.performance)),
+            delay_multiplier: Some(prepared.engine.delay_multiplier),
+            ..RuntimeSnapshot::default()
+        };
+        snapshot.use_diagnosis(&diagnosis, Some(elapsed_ms(started)));
+        let display = Arc::new(StdMutex::new(Display {
+            snapshot,
+            image: Some(first),
+            history: diagnostics::History::default(),
+        }));
+
+        let worker = match mode {
+            ConnectionMode::ReadOnly => {
+                let (shutdown, stop) = oneshot::channel();
+                let task = tokio::spawn(preview_only(
+                    driver,
+                    prepared,
+                    display.clone(),
+                    self.events.clone(),
+                    stop,
+                    clock,
+                ));
+                Worker::Preview {
+                    shutdown: Some(shutdown),
+                    task,
+                }
+            }
+            ConnectionMode::InputEnabled => {
+                let Prepared {
+                    observer,
+                    engine,
+                    rules,
+                    goals,
+                } = prepared;
+                let round = Round::new(engine, rules, goals, 0);
+                let (runner, channels) = Runner::new(driver, observer, round);
+                let mut runner = runner
+                    .with_timing()
+                    .with_route_diagnostics()
+                    .with_player_diagnostics();
+                if let Some(restart) = restart {
+                    let events = self.events.clone();
+                    runner = runner.with_recovery(move |intent| {
+                        restart.restart(intent.reason, events.clone())
+                    });
+                }
+                let monitor = tokio::spawn(monitor_runner(
+                    channels.status.clone(),
+                    channels.events,
+                    display.clone(),
+                    self.events.clone(),
+                ));
+                Worker::Runner {
+                    control: channels.control,
+                    status: channels.status,
+                    runner: tokio::spawn(runner.run()),
+                    monitor,
+                }
+            }
+        };
+        Ok(Session {
+            mode,
+            display,
+            preview: Arc::new(Mutex::new(None)),
+            worker,
+        })
+    }
+
+    pub async fn snapshot(&self) -> RuntimeSnapshot {
+        self.session
+            .lock()
+            .await
+            .as_ref()
+            .map(|session| lock(&session.display).snapshot.clone())
+            .unwrap_or_default()
+    }
+
+    pub async fn preview(&self) -> Result<Option<Preview>, String> {
+        let (display, cache) = {
+            let sessions = self.session.lock().await;
+            let Some(session) = sessions.as_ref() else {
+                return Ok(None);
+            };
+            (session.display.clone(), session.preview.clone())
+        };
+        let mut cache = cache.lock().await;
+        let (sequence, image) = {
+            let display = lock(&display);
+            (display.snapshot.preview_sequence, display.image.clone())
+        };
+        let (Some(sequence), Some(image)) = (sequence, image) else {
+            return Ok(None);
+        };
+        if let Some((updated, preview)) = cache.as_ref()
+            && (preview.sequence == sequence || updated.elapsed() < PREVIEW_INTERVAL)
+        {
+            return Ok(Some(preview.clone()));
+        }
+        let preview = tokio::task::spawn_blocking(move || render_preview(sequence, image))
+            .await
+            .map_err(|error| error.to_string())??;
+        *cache = Some((Instant::now(), preview.clone()));
+        Ok(Some(preview))
+    }
+
+    pub async fn save_diagnostics(&self, directory: PathBuf) -> Result<SavedDiagnostic, String> {
+        let (snapshot, frame, history) = {
+            let sessions = self.session.lock().await;
+            let session = sessions.as_ref().ok_or("尚未连接设备。")?;
+            let observed = if let Worker::Runner {
+                control, status, ..
+            } = &session.worker
+            {
+                let mut fresh = status.clone();
+                let current = fresh.borrow().clone();
+                if current.state == RunState::Running {
+                    Some(current)
+                } else {
+                    let sequence = current.diagnosis.as_ref().map(|d| d.frame.sequence);
+                    control
+                        .send(Control::RefreshFrame)
+                        .await
+                        .map_err(|_| "运行会话已关闭。")?;
+                    let observed = tokio::time::timeout(
+                        CONTROL_TIMEOUT,
+                        fresh.wait_for(|state| {
+                            state
+                                .diagnosis
+                                .as_ref()
+                                .is_some_and(|d| Some(d.frame.sequence) != sequence)
+                        }),
+                    )
+                    .await
+                    .map_err(|_| "获取最新诊断画面超时。")?
+                    .map_err(|_| "运行会话已关闭。")?;
+                    Some(observed.clone())
+                }
+            } else {
+                None
+            };
+            let display = lock(&session.display);
+            let mut snapshot = display.snapshot.clone();
+            let frame = if let Some(observed) = observed {
+                snapshot.use_runner(&observed);
+                observed.latest_image.or_else(|| display.image.clone())
+            } else {
+                display.image.clone()
+            }
+            .ok_or("当前没有画面。")?;
+            let history = display.history.snapshot(
+                snapshot
+                    .frame_diagnostic
+                    .as_ref()
+                    .and_then(|d| d.timing.as_deref()),
+            );
+            (snapshot, frame, history)
+        };
+        let saved =
+            tokio::task::spawn_blocking(move || save_capture(&directory, snapshot, frame, history))
+                .await
+                .map_err(|error| error.to_string())??;
+        self.events.emit(RuntimeEvent::new(
+            "diagnostic",
+            "已保存原图和诊断",
+            json!(&saved),
+        ));
+        Ok(saved)
+    }
+
+    pub async fn control(&self, request: ControlRequest) -> Result<(), String> {
+        let mut active = self.session.lock().await;
+        let session = active.as_mut().ok_or("尚未连接设备。")?;
+        if session.mode != ConnectionMode::InputEnabled || self.review_mode {
+            return Err("只读连接不允许启动或控制游戏。".into());
+        }
+        let Worker::Runner {
+            control, status, ..
+        } = &mut session.worker
+        else {
+            return Err("当前连接没有运行控制。".into());
+        };
+        let command = plan_control(&status.borrow(), &request)?;
+        if command == Control::StopRun {
+            stop_runner(control, status, true).await?;
+            let stopped = status.borrow().clone();
+            lock(&session.display).snapshot.use_runner(&stopped);
+        } else {
+            control
+                .send(command)
+                .await
+                .map_err(|_| "运行会话已结束。")?;
+            if let Control::VerifiedCancel(id) = command {
+                await_status(status, |view| {
+                    !view.pending.iter().any(|pending| pending.transaction == id)
+                })
+                .await?;
+            }
+        }
+        let event = RuntimeEvent::new(
+            "control",
+            request.action.label(),
+            json!({
+                "command": format!("{:?}", request.action),
+                "transactionId": request.transaction_id,
+            }),
+        );
+        lock(&session.display).history.event(&event);
+        self.events.emit(event);
+        Ok(())
+    }
+
+    pub async fn route_navigation(&self, enabled: bool) -> Result<RuntimeSnapshot, String> {
+        let mut active = self.session.lock().await;
+        let session = active.as_mut().ok_or("尚未连接设备。")?;
+        if session.mode != ConnectionMode::InputEnabled || self.review_mode {
+            return Err("只读连接不支持切换运行策略。".into());
+        }
+        let Worker::Runner {
+            control, status, ..
+        } = &mut session.worker
+        else {
+            return Err("当前连接没有运行控制。".into());
+        };
+        control
+            .send(Control::RouteNavigation(enabled))
+            .await
+            .map_err(|_| "运行会话已结束。")?;
+        await_status(status, |view| view.route_navigation == enabled).await?;
+        let event = RuntimeEvent::new(
+            "control",
+            if enabled {
+                "天使导航已开启"
+            } else {
+                "天使导航已关闭，按每次分路选路"
+            },
+            json!({"routeNavigation": enabled}),
+        );
+        let mut display = lock(&session.display);
+        display.snapshot.use_runner(&status.borrow());
+        display.history.event(&event);
+        self.events.emit(event);
+        Ok(display.snapshot.clone())
+    }
+
+    pub async fn disconnect(&self) -> Result<(), String> {
+        let mut active = self.session.lock().await;
+        let Some(session) = active.as_mut() else {
+            return Ok(());
+        };
+        match &mut session.worker {
+            Worker::Preview { shutdown, task } => {
+                if let Some(signal) = shutdown.take() {
+                    let _ = signal.send(());
+                }
+                finish_task(task).await?;
+            }
+            Worker::Runner {
+                control,
+                status,
+                runner,
+                monitor,
+            } => {
+                stop_runner(control, status, false).await?;
+                finish_task(runner).await?;
+                finish_task(monitor).await?;
+            }
+        }
+        *active = None;
+        self.events
+            .emit(RuntimeEvent::new("connection", "连接已断开", Value::Null));
+        Ok(())
+    }
+}
+
+fn lock<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn display_driver_error(error: DriverError) -> String {
+    match error {
+        DriverError::DeadlineExceeded => "设备响应超时。".into(),
+        DriverError::InvalidFrame(reason) => format!("画面无效 {reason}"),
+        DriverError::BackendUnavailable(reason) => format!("设备不可用 {reason}"),
+        other => format!("设备连接失败 {other:?}"),
+    }
+}
+
+fn requested_access(request: &ConnectRequest, review_mode: bool) -> Result<DriverAccess, String> {
+    match request.mode {
+        ConnectionMode::ReadOnly => Ok(DriverAccess::ReadOnly),
+        ConnectionMode::InputEnabled if review_mode => Err("验收模式仅开放只读连接。".into()),
+        ConnectionMode::InputEnabled if !request.approved => {
+            Err("请确认允许向选定设备发送游戏输入。".into())
+        }
+        ConnectionMode::InputEnabled => Ok(DriverAccess::InputEnabled),
+    }
+}
+
+fn select_instance(instances: Vec<InstanceInfo>, id: u32) -> Result<InstanceInfo, String> {
+    let instance = instances
+        .into_iter()
+        .find(|instance| instance.id == id)
+        .ok_or("实例已不存在。")?;
+    if instance.running {
+        Ok(instance)
+    } else {
+        Err("选定实例尚未运行。".into())
+    }
+}
+
+fn bundled_mumu_adb(installation: &MuMuInstallation, configured: PathBuf) -> PathBuf {
+    if configured != std::path::Path::new("adb") {
+        return configured;
+    }
+    ["nx_main/adb.exe", "shell/adb.exe"]
+        .into_iter()
+        .map(|path| installation.root().join(path))
+        .find(|path| path.is_file())
+        .unwrap_or(configured)
+}
+
+fn restart_for(
+    mode: ConnectionMode,
+    policy: WatchdogPolicy,
+    adb: PathBuf,
+    serial: Option<String>,
+) -> Result<Option<RestartGame>, String> {
+    if mode != ConnectionMode::InputEnabled || policy != WatchdogPolicy::AdbRestart {
+        return Ok(None);
+    }
+    let serial = serial.ok_or("所选实例没有 ADB 序列号，无法配置自动重启。")?;
+    Ok(Some(RestartGame::new(adb, serial)))
+}
+
+async fn discover() -> Result<Option<MuMuInstallation>, String> {
+    match tokio::task::spawn_blocking(MuMuInstallation::discover)
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        Ok(installation) => Ok(Some(installation)),
+        Err(DriverError::BackendUnavailable(_)) => Ok(None),
+        Err(error) => Err(display_driver_error(error)),
+    }
+}
+
+fn prepare(
+    assets: PathBuf,
+    settings: SugarSettings,
+    models: Option<ModelConfig>,
+    complete_rounds: u16,
+) -> Result<Prepared, String> {
+    let mut observer = LiveObserver::load_local(&assets, Config::default(), models.as_ref())
+        .map_err(|error| format!("无法加载运行资源 {} {error}", assets.display()))?
+        .with_route_survey();
+    let catalog = SettingsCatalog::new(observer.assets()).map_err(|error| error.to_string())?;
+    let mut compiled = settings
+        .compile(&catalog, false)
+        .map_err(|error| error.to_string())?;
+    compiled.round.entry.complete_rounds = complete_rounds;
+    observer.set_vision_config(Config {
+        locale: Some(compiled.locale.code().into()),
+        season: compiled.effective_season.map(i64::from),
+        farming_mode: true,
+        region: 0,
+    });
+    // The desktop recovery setting governs formal mode; the legacy toggle still applies to debug.
+    if compiled.engine.mode == RunMode::Formal || compiled.engine.watchdog != Watchdog::Disabled {
+        compiled.engine.watchdog = Watchdog::Recover;
+    }
+    observer.prepare(&mut compiled.round);
+    Ok(Prepared {
+        observer,
+        engine: compiled.engine,
+        rules: compiled.round,
+        goals: GoalLedger::new(compiled.goals),
+    })
+}
+
+async fn observe(
+    mut prepared: Prepared,
+    frame: RgbaFrame,
+    sequence: u64,
+    clock: TimingClock,
+    mut timing: FrameTiming,
+) -> Result<(Prepared, RgbaFrame, Diagnosis), String> {
+    let (prepared, frame, mut diagnosis, started, finished) =
+        tokio::task::spawn_blocking(move || {
+            let started = Instant::now();
+            let diagnosis = prepared
+                .observer
+                .observe(&frame, sequence, &prepared.rules, &prepared.goals)
+                .map_err(|error| error.to_string())?
+                .diagnosis;
+            Ok::<_, String>((prepared, frame, diagnosis, started, Instant::now()))
+        })
+        .await
+        .map_err(|error| error.to_string())??;
+    timing.sequence = Some(sequence);
+    timing.observer_start_us = Some(clock.at(started.into()));
+    timing.observer_end_us = Some(clock.at(finished.into()));
+    timing.observation_received_us = Some(clock.at(Instant::now().into()));
+    timing.identify(diagnosis.frame);
+    timing.outcome = "previewOnly";
+    diagnosis.timing = Some(Arc::new(timing));
+    Ok((prepared, frame, diagnosis))
+}
+
+fn elapsed_ms(started: Instant) -> f64 {
+    started.elapsed().as_secs_f64() * 1000.0
+}
+
+async fn preview_only<D: DeviceDriver>(
+    mut driver: TimedDriver<D>,
+    mut prepared: Prepared,
+    display: Arc<StdMutex<Display>>,
+    events: EventSink,
+    mut shutdown: oneshot::Receiver<()>,
+    clock: TimingClock,
+) {
+    let mut interval = tokio::time::interval(PREVIEW_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut sequence = 1;
+    loop {
+        let captured = tokio::select! {
+            biased;
+            _ = &mut shutdown => break,
+            result = async {
+                let due = interval.tick().await;
+                let started = Instant::now();
+                let result = driver.capture_rgba().await;
+                (due, started, result)
+            } => result,
+        };
+        let (capture_due, capture_started, capture) = captured;
+        let timing = FrameTiming::capture(
+            clock,
+            capture_due,
+            capture_started.into(),
+            Instant::now().into(),
+        );
+        let frame = match capture {
+            Ok(frame) => frame,
+            Err(error) => {
+                set_error(&display, &events, display_driver_error(error));
+                continue;
+            }
+        };
+        let observed = tokio::select! {
+            biased;
+            _ = &mut shutdown => break,
+            result = observe(prepared, frame, sequence, clock, timing) => result,
+        };
+        match observed {
+            Ok((state, frame, diagnosis)) => {
+                prepared = state;
+                sequence += 1;
+                let mut display = lock(&display);
+                if let Some(timing) = &diagnosis.timing {
+                    display
+                        .history
+                        .timing(&TimingEvent::Frame((**timing).clone()));
+                }
+                display
+                    .snapshot
+                    .use_diagnosis(&diagnosis, Some(elapsed_ms(capture_started)));
+                display.image = Some(frame);
+            }
+            Err(error) => {
+                set_error(&display, &events, error);
+                break;
+            }
+        }
+    }
+}
+
+fn set_error(display: &StdMutex<Display>, events: &EventSink, error: String) {
+    let mut display = lock(display);
+    if display.snapshot.error.as_ref() != Some(&error) {
+        display.snapshot.error = Some(error.clone());
+        let event = RuntimeEvent::new("error", error, Value::Null);
+        display.history.event(&event);
+        drop(display);
+        events.emit(event);
+    }
+}
+
+async fn monitor_runner(
+    mut statuses: watch::Receiver<RunStatus>,
+    mut messages: broadcast::Receiver<sugar_runner::RunEvent>,
+    display: Arc<StdMutex<Display>>,
+    events: EventSink,
+) {
+    let mut events_open = true;
+    let mut status_open = true;
+    while events_open || status_open {
+        tokio::select! {
+            result = statuses.changed(), if status_open => {
+                match result {
+                    Ok(()) => {
+                        let state = statuses.borrow_and_update();
+                        let mut display = lock(&display);
+                        display.snapshot.use_runner(&state);
+                        if let Some(image) = state.latest_image.as_ref() {
+                            display.image = Some(image.clone());
+                        }
+                    }
+                    Err(_) => status_open = false,
+                }
+            }
+            result = messages.recv(), if events_open => match result {
+                Ok(sugar_runner::RunEvent::Timing(timing)) => {
+                    lock(&display).history.timing(&timing);
+                    events.archive_timing(timing);
+                }
+                Ok(sugar_runner::RunEvent::RouteSurveyFailed(frames)) => {
+                    let evidence = incidents::Evidence::Survey(frames);
+                    let timeline = lock(&display).history.for_incident(evidence.timing());
+                    events.archive_incident(evidence, timeline);
+                }
+                Ok(sugar_runner::RunEvent::DiagnosticIncident(incident)) => {
+                    let evidence = incidents::Evidence::Scene(incident);
+                    let timeline = lock(&display).history.for_incident(evidence.timing());
+                    events.archive_incident(evidence, timeline);
+                }
+                Ok(message) => {
+                    if let sugar_runner::RunEvent::Decision(step, event, route) = &message {
+                        lock(&display).snapshot.decision = Some(model::RuntimeDecision::from_step(
+                            step,
+                            event.as_ref(),
+                            route.as_deref(),
+                        ));
+                    }
+                    if let Some(event) = RuntimeEvent::from_runner(message) {
+                        {
+                            let mut display = lock(&display);
+                            if event.kind == "error" {
+                                display.snapshot.error = Some(event.detail.clone());
+                            }
+                            display.history.event(&event);
+                        }
+                        events.emit(event);
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(count)) => {
+                    lock(&display).history.dropped(count);
+                    events.emit(RuntimeEvent::new("error", "运行日志接收延迟", json!({"skipped": count})));
+                }
+                Err(broadcast::error::RecvError::Closed) => events_open = false,
+            }
+        }
+    }
+}
+
+fn plan_control(view: &RunStatus, request: &ControlRequest) -> Result<Control, String> {
+    match request.action {
+        ControlAction::Start if view.state == RunState::Idle => Ok(Control::Start),
+        ControlAction::Pause if view.state == RunState::Running => Ok(Control::Pause),
+        ControlAction::Resume
+            if view.state == RunState::Paused
+                && (view.mode == RunMode::Formal || view.pending.is_empty()) =>
+        {
+            Ok(Control::Resume)
+        }
+        ControlAction::ConfirmResume
+            if view.state == RunState::Paused && !view.pending.is_empty() =>
+        {
+            reviewed_receipt(view, request)?;
+            Ok(Control::Resume)
+        }
+        ControlAction::VerifiedCancel if view.state == RunState::Paused => {
+            reviewed_receipt(view, request).map(Control::VerifiedCancel)
+        }
+        ControlAction::Stop if matches!(view.state, RunState::Running | RunState::Paused) => {
+            Ok(Control::StopRun)
+        }
+        _ => Err("当前状态不允许此操作。待核实交易须先人工确认。".into()),
+    }
+}
+
+fn reviewed_receipt(view: &RunStatus, request: &ControlRequest) -> Result<TransactionId, String> {
+    let id = request
+        .transaction_id
+        .as_deref()
+        .and_then(|id| id.parse::<u64>().ok())
+        .map(TransactionId)
+        .ok_or("缺少有效的交易编号。")?;
+    if view.pending.iter().any(|receipt| receipt.transaction == id) {
+        Ok(id)
+    } else {
+        Err("该交易已变化或已经处理。".into())
+    }
+}
+
+async fn await_status(
+    status: &mut watch::Receiver<RunStatus>,
+    condition: impl Fn(&RunStatus) -> bool,
+) -> Result<(), String> {
+    tokio::time::timeout(CONTROL_TIMEOUT, status.wait_for(condition))
+        .await
+        .map_err(|_| "等待运行状态变更超时。".to_owned())?
+        .map(|_| ())
+        .map_err(|_| "运行会话已关闭。".into())
+}
+
+async fn stop_runner(
+    control: &mpsc::Sender<Control>,
+    status: &mut watch::Receiver<RunStatus>,
+    keep_connected: bool,
+) -> Result<(), String> {
+    let preserve = status.borrow().mode == RunMode::Debug;
+    if preserve && status.borrow().state == RunState::Running {
+        control
+            .send(Control::Pause)
+            .await
+            .map_err(|_| "运行会话已关闭。")?;
+        await_status(status, |view| view.state != RunState::Running).await?;
+    }
+    let view = status.borrow().clone();
+    if preserve && !view.pending.is_empty() {
+        return Err("已暂停并保留待核交易。请先确认画面，再停止或断开。".into());
+    }
+    let (command, target) = if keep_connected {
+        (Control::StopRun, RunState::Idle)
+    } else {
+        (Control::Stop, RunState::Stopped)
+    };
+    if view.state != target {
+        control
+            .send(command)
+            .await
+            .map_err(|_| "运行会话已关闭。")?;
+        await_status(status, |view| view.state == target).await?;
+    }
+    Ok(())
+}
+
+async fn finish_task<T>(task: &mut JoinHandle<T>) -> Result<(), String> {
+    tokio::time::timeout(CONTROL_TIMEOUT, task)
+        .await
+        .map_err(|_| "等待运行线程结束超时。".to_owned())?
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests;

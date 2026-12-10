@@ -1,0 +1,6 @@
+{
+  "identifier": "main",
+  "description": "Sugar desktop same-origin event subscription",
+  "windows": ["main"],
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
+}

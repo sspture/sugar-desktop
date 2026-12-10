@@ -1,0 +1,1361 @@
+use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
+
+use sugar_core::{
+    ActionIntent, ActionTag, AttemptId, DeliveryReport, EngineEvent, EngineStep, EventQuotas,
+    FrameQuality, FrameSnapshot, GoalStatus, InputCommand, PageId, PauseReason, ReceiptEvidence,
+    Recovery, RecoveryIntent, Rotation, RunMode, TransactionId,
+    round::{Round, RoundObservation, RoundStep},
+};
+use sugar_driver::{
+    Delivery, DeviceDriver, DriverError, DriverResult, Point, Swipe, TimedDriver, to_physical,
+};
+use sugar_vision::RgbaFrame;
+use tokio::{
+    sync::{broadcast, mpsc, oneshot, watch},
+    time::{Instant, sleep_until, timeout_at},
+};
+
+use crate::{
+    Diagnosis, DiagnosticIncident, FrameDecision, FrameTiming, IncidentFrame, InputTiming,
+    ObservedFrame, Observer, RouteSurveyFrame, TimingEvent,
+    player_diagnostics::{IncidentObservation, IncidentTrace},
+    route_diagnostics::RouteSurveyTrace,
+    timing::TimingClock,
+};
+
+pub const CN_GAME_PACKAGE: &str = "com.tencent.czn";
+const MIN_FRAME_INTERVAL: Duration = Duration::from_millis(75);
+const MAX_INPUT_FRAME_AGE: Duration = Duration::from_millis(1_500);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Control {
+    Start,
+    Pause,
+    Resume,
+    StopRun,
+    /// End the device session and terminate the actor.
+    Stop,
+    VerifiedCancel(TransactionId),
+    RouteNavigation(bool),
+    /// Capture and diagnose a single idle or paused frame without running rules.
+    RefreshFrame,
+}
+
+impl Control {
+    fn interrupts_work(self) -> bool {
+        matches!(self, Self::Pause | Self::StopRun | Self::Stop)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RunState {
+    Idle,
+    Running,
+    Paused,
+    Stopped,
+}
+
+#[derive(Clone, Debug)]
+pub struct RunStatus {
+    pub route_navigation: bool,
+    pub state: RunState,
+    pub mode: RunMode,
+    pub page: Option<FrameSnapshot>,
+    pub status: GoalStatus,
+    pub checkpoint: f64,
+    pub quotas: EventQuotas,
+    pub ledger: Arc<sugar_core::GoalLedger>,
+    pub pause: Option<PauseReason>,
+    pub pending: Vec<ReceiptEvidence>,
+    pub diagnosis: Option<Arc<Diagnosis>>,
+    pub latest_image: Option<RgbaFrame>,
+    pub frame_ms: Option<f64>,
+    pub route_chart: Option<sugar_core::route_survey_runtime::RouteChart>,
+}
+
+#[derive(Clone, Debug)]
+pub enum RunEvent {
+    Decision(
+        EngineStep,
+        Option<sugar_core::route_events::EventDecision>,
+        Option<Arc<sugar_core::route_survey_runtime::RouteDecision>>,
+    ),
+    RouteSurveyFailed(Arc<[RouteSurveyFrame]>),
+    DiagnosticIncident(Arc<DiagnosticIncident>),
+    PageObserved {
+        diagnosis: Arc<Diagnosis>,
+        frame_ms: f64,
+    },
+    StaleFrame {
+        sequence: u64,
+        age_ms: u64,
+    },
+    InputRejected {
+        attempt: AttemptId,
+        reason: InputRejection,
+    },
+    Delivery {
+        attempt: AttemptId,
+        report: DeliveryReport,
+    },
+    Timing(Box<TimingEvent>),
+    Cancelled(TransactionId),
+    Release(DriverResult<()>),
+    CaptureFailed(DriverError),
+    ObservationFailed(String),
+    RecoveryFinished {
+        ticket: AttemptId,
+        succeeded: bool,
+        retry_scheduled: bool,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum InputRejection {
+    Unmapped,
+    ForegroundUnavailable,
+    ForeignForeground,
+    ForegroundProbe(DriverError),
+    StaleFrame,
+}
+
+pub struct RunnerChannels {
+    pub control: mpsc::Sender<Control>,
+    pub status: watch::Receiver<RunStatus>,
+    pub events: broadcast::Receiver<RunEvent>,
+}
+
+pub type RecoveryFuture = Pin<Box<dyn Future<Output = bool> + Send>>;
+type RecoveryHandler = Arc<dyn Fn(RecoveryIntent) -> RecoveryFuture + Send + Sync>;
+
+pub struct Runner<D, O> {
+    actor: Actor<D>,
+    observer: O,
+    requests: mpsc::Receiver<ObserveRequest>,
+}
+
+impl<D: DeviceDriver, O: Observer> Runner<D, O> {
+    pub fn new(driver: TimedDriver<D>, observer: O, mut round: Round) -> (Self, RunnerChannels) {
+        observer.prepare(&mut round.config);
+        let (control_tx, control) = mpsc::channel(32);
+        let (events, event_rx) = broadcast::channel(256);
+        let (status, status_rx) =
+            watch::channel(status_from(&round, RunState::Idle, None, None, None, None));
+        let (reader, requests) = mpsc::channel(1);
+        let now_base = round.engine.now_ms();
+        let actor = Actor {
+            driver,
+            initial_goals: round.goals.clone(),
+            round,
+            control,
+            status,
+            events,
+            started: Instant::now(),
+            now_base,
+            state: RunState::Idle,
+            restart_on_start: false,
+            diagnosis: None,
+            image: None,
+            frame_ms: None,
+            captured_at: None,
+            recover: None,
+            pause: None,
+            sequence: 0,
+            reader,
+            timing: None,
+            route_trace: None,
+            player_trace: None,
+        };
+        (
+            Self {
+                actor,
+                observer,
+                requests,
+            },
+            RunnerChannels {
+                control: control_tx,
+                status: status_rx,
+                events: event_rx,
+            },
+        )
+    }
+
+    /// Enable detailed offline performance records for this connection.
+    pub fn with_timing(mut self) -> Self {
+        self.actor.timing = Some(TimingClock::new());
+        self
+    }
+
+    /// Retain a bounded sequence of source images until the next map survey succeeds or fails.
+    pub fn with_route_diagnostics(mut self) -> Self {
+        self.actor.route_trace = Some(RouteSurveyTrace::default());
+        self
+    }
+
+    pub fn with_player_diagnostics(mut self) -> Self {
+        self.actor.player_trace = Some(IncidentTrace::default());
+        self
+    }
+
+    /// Configure host recovery. The host future is cancelled on operator pause or stop.
+    pub fn with_recovery(
+        mut self,
+        recover: impl Fn(RecoveryIntent) -> RecoveryFuture + Send + Sync + 'static,
+    ) -> Self {
+        self.actor.recover = Some(Arc::new(recover));
+        self
+    }
+
+    pub async fn run(self) -> Round {
+        let Self {
+            mut actor,
+            observer,
+            requests,
+        } = self;
+        let reader_thread =
+            tokio::task::spawn_blocking(move || serve_observations(observer, requests));
+        actor.run().await;
+        drop(actor.reader);
+        let _ = reader_thread.await;
+        actor.round
+    }
+}
+
+enum ObserveRequest {
+    Clear,
+    Read {
+        image: RgbaFrame,
+        sequence: u64,
+        config: Arc<sugar_core::round::RoundConfig>,
+        goals: Arc<sugar_core::GoalLedger>,
+        gold_focus: Option<sugar_core::LogicalPoint>,
+        done: oneshot::Sender<ObservationReply>,
+    },
+}
+
+struct ObservationReply {
+    started: Instant,
+    finished: Instant,
+    result: anyhow::Result<ObservedFrame>,
+}
+
+fn serve_observations<O: Observer>(mut observer: O, mut requests: mpsc::Receiver<ObserveRequest>) {
+    while let Some(request) = requests.blocking_recv() {
+        match request {
+            ObserveRequest::Clear => observer.clear(),
+            ObserveRequest::Read {
+                image,
+                sequence,
+                config,
+                goals,
+                gold_focus,
+                done,
+            } => {
+                if !done.is_closed() {
+                    let started = Instant::now();
+                    observer.safety_gold_focus(gold_focus);
+                    let result = observer.observe(&image, sequence, &config, &goals);
+                    let _ = done.send(ObservationReply {
+                        started,
+                        finished: Instant::now(),
+                        result,
+                    });
+                }
+            }
+        }
+    }
+}
+
+struct Actor<D> {
+    driver: TimedDriver<D>,
+    initial_goals: sugar_core::GoalLedger,
+    round: Round,
+    control: mpsc::Receiver<Control>,
+    status: watch::Sender<RunStatus>,
+    events: broadcast::Sender<RunEvent>,
+    started: Instant,
+    now_base: u64,
+    state: RunState,
+    restart_on_start: bool,
+    diagnosis: Option<Arc<Diagnosis>>,
+    image: Option<RgbaFrame>,
+    frame_ms: Option<f64>,
+    captured_at: Option<Instant>,
+    recover: Option<RecoveryHandler>,
+    pause: Option<PauseReason>,
+    sequence: u64,
+    reader: mpsc::Sender<ObserveRequest>,
+    timing: Option<TimingClock>,
+    route_trace: Option<RouteSurveyTrace>,
+    player_trace: Option<IncidentTrace>,
+}
+
+impl<D: DeviceDriver> Actor<D> {
+    fn now(&self) -> u64 {
+        self.now_base
+            .saturating_add(u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX))
+    }
+
+    fn emit(&self, event: RunEvent) {
+        // UI telemetry must not block delivery reports or operator controls.
+        let _ = self.events.send(event);
+    }
+
+    fn emit_frame_timing(&self, timing: Option<FrameTiming>, outcome: &'static str) {
+        if let Some(mut timing) = timing {
+            timing.outcome = outcome;
+            self.emit(RunEvent::Timing(Box::new(TimingEvent::Frame(timing))));
+        }
+    }
+
+    fn emit_input_timing(&self, timing: Option<InputTiming>, report: DeliveryReport) {
+        if let (Some(clock), Some(mut timing)) = (self.timing, timing) {
+            timing.report_us = clock.at(Instant::now());
+            timing.report = format!("{report:?}");
+            self.emit(RunEvent::Timing(Box::new(TimingEvent::Input(timing))));
+        }
+    }
+
+    fn publish(&self) {
+        self.status.send_replace(status_from(
+            &self.round,
+            self.state,
+            self.pause,
+            self.diagnosis.clone(),
+            self.image.clone(),
+            self.frame_ms,
+        ));
+    }
+
+    async fn release(&mut self) {
+        let result = self.driver.touch_up().await;
+        self.emit(RunEvent::Release(result));
+    }
+
+    async fn pause_for(&mut self, reason: PauseReason) {
+        self.pause = Some(reason);
+        self.state = RunState::Paused;
+        self.release().await;
+        self.publish();
+    }
+
+    async fn command(&mut self, control: Control) {
+        match control {
+            Control::Start if self.state == RunState::Idle => {
+                if self.restart_on_start {
+                    self.round.restart(self.now(), &self.initial_goals);
+                    let _ = self.reader.try_send(ObserveRequest::Clear);
+                    self.restart_on_start = false;
+                } else {
+                    self.started = Instant::now();
+                }
+                self.state = RunState::Running;
+            }
+            Control::Pause if self.state == RunState::Running => {
+                self.state = RunState::Paused;
+                if let Some(trace) = &mut self.player_trace {
+                    trace.clear();
+                }
+                if let EngineStep::HoldForUser(reason) =
+                    self.round.control(self.now(), EngineEvent::Pause)
+                {
+                    self.pause = Some(reason);
+                }
+                self.release().await;
+            }
+            Control::Resume if self.state == RunState::Paused => {
+                self.state = RunState::Running;
+                self.pause = None;
+                let step = self.round.control(self.now(), EngineEvent::Resume);
+                self.emit(RunEvent::Decision(step, None, None));
+            }
+            Control::StopRun | Control::Stop => {
+                if let Some(trace) = &mut self.route_trace {
+                    trace.clear();
+                }
+                if let Some(trace) = &mut self.player_trace {
+                    trace.clear();
+                }
+                self.round.control(self.now(), EngineEvent::Pause);
+                self.restart_on_start = control == Control::StopRun;
+                self.state = if self.restart_on_start {
+                    RunState::Idle
+                } else {
+                    RunState::Stopped
+                };
+                self.pause = None;
+                self.release().await;
+            }
+            Control::VerifiedCancel(id)
+                if self
+                    .round
+                    .engine
+                    .active_receipts()
+                    .any(|token| token.transaction == id) =>
+            {
+                self.round
+                    .control(self.now(), EngineEvent::VerifiedCancel(id));
+                self.emit(RunEvent::Cancelled(id));
+            }
+            Control::RouteNavigation(enabled) => {
+                self.set_route_navigation(enabled);
+            }
+            _ => {}
+        }
+        self.publish();
+    }
+
+    async fn run(&mut self) {
+        let mut config = Arc::new(self.round.config.clone());
+        let mut due = Instant::now();
+        while self.state != RunState::Stopped {
+            let refresh_only = self.state != RunState::Running;
+            if refresh_only {
+                let command = self.control.recv().await.unwrap_or(Control::Stop);
+                due = Instant::now();
+                if command != Control::RefreshFrame {
+                    self.command(command).await;
+                    continue;
+                }
+            }
+            let captured = tokio::select! {
+                biased;
+                command = self.control.recv() => {
+                    self.command(command.unwrap_or(Control::Stop)).await;
+                    continue;
+                }
+                result = async {
+                    sleep_until(due).await;
+                    let started = Instant::now();
+                    (started, self.driver.capture_rgba().await)
+                } => result,
+            };
+            let (frame_started, result) = captured;
+            let captured_at = Instant::now();
+            let clock = self.timing;
+            let mut timing =
+                clock.map(|clock| FrameTiming::capture(clock, due, frame_started, captured_at));
+            let image = match result {
+                Ok(image) => image,
+                Err(DriverError::EndOfReplay) if !refresh_only => {
+                    self.command(Control::Stop).await;
+                    continue;
+                }
+                Err(error) => {
+                    self.emit_frame_timing(timing, "captureFailed");
+                    self.emit(RunEvent::CaptureFailed(error));
+                    if !refresh_only && self.round.engine.mode() == RunMode::Formal {
+                        let Some(sequence) = self.next_sequence().await else {
+                            break;
+                        };
+                        self.missing_frame(sequence).await;
+                    }
+                    due = Instant::now() + Duration::from_millis(250);
+                    continue;
+                }
+            };
+            let Some(sequence) = self.next_sequence().await else {
+                break;
+            };
+            if let Some(timing) = &mut timing {
+                timing.sequence = Some(sequence);
+            }
+            let (done, observed) = oneshot::channel();
+            if config.disable_route_survey != self.round.config.disable_route_survey {
+                config = Arc::new(self.round.config.clone());
+            }
+            let request = ObserveRequest::Read {
+                image: image.clone(),
+                sequence,
+                config: Arc::clone(&config),
+                goals: Arc::clone(&self.status.borrow().ledger),
+                gold_focus: self.round.routes.safety.gold_focus(),
+                done,
+            };
+            let result = tokio::select! {
+                biased;
+                command = self.control.recv() => {
+                    self.emit_frame_timing(timing, "observationInterrupted");
+                    self.command(command.unwrap_or(Control::Stop)).await;
+                    continue;
+                }
+                result = async {
+                    self.reader.send(request).await.map_err(|_| anyhow::anyhow!("observer stopped"))?;
+                    observed.await.map_err(|_| anyhow::anyhow!("observer stopped"))
+                } => result,
+            };
+            let received_at = Instant::now();
+            let result = result.and_then(|reply| {
+                if let (Some(clock), Some(timing)) = (clock, &mut timing) {
+                    timing.observer_start_us = Some(clock.at(reply.started));
+                    timing.observer_end_us = Some(clock.at(reply.finished));
+                    timing.observation_received_us = Some(clock.at(received_at));
+                }
+                reply.result
+            });
+            let observed = match result {
+                Ok(frame) => frame,
+                Err(error) => {
+                    self.emit_frame_timing(timing, "observationFailed");
+                    self.emit(RunEvent::ObservationFailed(error.to_string()));
+                    if refresh_only {
+                        continue;
+                    }
+                    if self.round.engine.mode() == RunMode::Formal {
+                        self.missing_frame(sequence).await;
+                        due = Instant::now() + Duration::from_millis(250);
+                    } else {
+                        self.command(Control::Pause).await;
+                    }
+                    continue;
+                }
+            };
+            if let Some(timing) = &mut timing {
+                timing.identify(observed.diagnosis.frame);
+            }
+            if !refresh_only && captured_at.elapsed() >= MAX_INPUT_FRAME_AGE {
+                self.emit_frame_timing(timing, "staleFrame");
+                self.emit(RunEvent::StaleFrame {
+                    sequence,
+                    age_ms: captured_at
+                        .elapsed()
+                        .as_millis()
+                        .try_into()
+                        .unwrap_or(u64::MAX),
+                });
+                self.missing_frame(sequence).await;
+                due = Instant::now() + MIN_FRAME_INTERVAL;
+                continue;
+            }
+            let mut diagnosis = observed.diagnosis;
+            let frame_ms = frame_started.elapsed().as_secs_f64() * 1_000.0;
+            let decision = (!refresh_only).then(|| {
+                if let (Some(clock), Some(timing)) = (clock, &mut timing) {
+                    timing.decision_start_us = Some(clock.at(Instant::now()));
+                }
+                let step = self
+                    .round
+                    .on_frame(self.now(), diagnosis.frame, &observed.rules);
+                if let (Some(clock), Some(timing)) = (clock, &mut timing) {
+                    timing.decision_end_us = Some(clock.at(Instant::now()));
+                    timing.decided(
+                        &step.engine,
+                        self.round.engine.current_page(),
+                        self.round.engine.visit().0,
+                    );
+                }
+                step
+            });
+            diagnosis.last_decision = if let Some(step) = &decision {
+                Some(Arc::new(FrameDecision {
+                    sequence: diagnosis.frame.sequence,
+                    step: step.engine.clone(),
+                }))
+            } else {
+                self.diagnosis
+                    .as_ref()
+                    .and_then(|previous| previous.last_decision.clone())
+            };
+            let interval = decision
+                .as_ref()
+                .map(|step| self.round.engine.interval_ms(&step.engine));
+            if let Some(timing) = &mut timing {
+                timing.outcome = if refresh_only {
+                    "refreshOnly"
+                } else {
+                    "observed"
+                };
+                timing.poll_interval_ms =
+                    interval.map(|ms| ms.max(MIN_FRAME_INTERVAL.as_millis() as u64));
+                diagnosis.timing = Some(Arc::new(timing.clone()));
+            }
+            let diagnosis = Arc::new(diagnosis);
+            if self
+                .diagnosis
+                .as_ref()
+                .is_none_or(|previous| page_signature(previous) != page_signature(&diagnosis))
+            {
+                self.emit(RunEvent::PageObserved {
+                    diagnosis: Arc::clone(&diagnosis),
+                    frame_ms,
+                });
+            }
+            self.diagnosis = Some(diagnosis);
+            self.image = Some(image);
+            self.frame_ms = Some(frame_ms);
+            self.captured_at = Some(captured_at);
+            let (
+                Some(RoundStep {
+                    engine,
+                    event_decision,
+                    route_decision,
+                    ..
+                }),
+                Some(interval),
+            ) = (decision, interval)
+            else {
+                self.emit_frame_timing(timing, "refreshOnly");
+                self.publish();
+                continue;
+            };
+            self.observe_incident(&engine, &observed.rules);
+            if let (EngineStep::Act(intent), Some(route), Some(trace), Some(image), Some(diagnosis)) = (
+                &engine,
+                route_decision.as_ref(),
+                self.route_trace.as_mut(),
+                self.image.as_ref(),
+                self.diagnosis.as_ref(),
+            ) && let Some(frames) = trace.record(
+                intent,
+                route,
+                observed.rules.season.s1.expanded_controls_verified,
+                || RouteSurveyFrame {
+                    image: image.clone(),
+                    diagnosis: Arc::clone(diagnosis),
+                    decision: route.clone(),
+                    view: observed.rules.route.survey_view,
+                    verified: self.round.route_chart().map(|chart| chart.board),
+                },
+            ) {
+                self.emit(RunEvent::RouteSurveyFailed(frames));
+            }
+            self.emit(RunEvent::Decision(
+                engine.clone(),
+                event_decision,
+                route_decision.map(Arc::new),
+            ));
+            self.publish();
+            self.emit_frame_timing(timing, "observed");
+            self.apply_step(engine, true).await;
+            due = Instant::now() + Duration::from_millis(interval).max(MIN_FRAME_INTERVAL);
+        }
+    }
+
+    async fn next_sequence(&mut self) -> Option<u64> {
+        let Some(sequence) = self.sequence.checked_add(1) else {
+            self.command(Control::Stop).await;
+            return None;
+        };
+        self.sequence = sequence;
+        Some(sequence)
+    }
+
+    fn observe_incident(&mut self, step: &EngineStep, rules: &RoundObservation) {
+        let now_ms = self.now();
+        if let (Some(trace), Some(image), Some(diagnosis)) =
+            (&mut self.player_trace, &self.image, &self.diagnosis)
+            && let Some(incident) = trace.observe(IncidentObservation {
+                now_ms,
+                season: self.round.config.season.season,
+                confirmed: self.round.engine.current_page() == Some(diagnosis.frame.page),
+                postcondition: matches!(step, EngineStep::Act(intent)
+                    if self.round.engine.pending_attempt() == Some(intent.attempt)),
+                step,
+                image,
+                diagnosis,
+                rules,
+            })
+        {
+            self.emit(RunEvent::DiagnosticIncident(Arc::new(incident)));
+        }
+    }
+
+    fn incident_delivery(
+        &mut self,
+        attempt: AttemptId,
+        report: DeliveryReport,
+        rejection: Option<&InputRejection>,
+    ) {
+        if let Some(trace) = &mut self.player_trace
+            && let Some(incident) = trace.delivery(attempt, report, rejection)
+        {
+            self.emit(RunEvent::DiagnosticIncident(Arc::new(incident)));
+        }
+    }
+
+    async fn missing_frame(&mut self, sequence: u64) {
+        let step = self.round.on_frame(
+            self.now(),
+            FrameSnapshot::unknown(sequence, None),
+            &RoundObservation::default(),
+        );
+        self.emit(RunEvent::Decision(
+            step.engine.clone(),
+            step.event_decision,
+            step.route_decision.map(Arc::new),
+        ));
+        self.publish();
+        self.apply_step(step.engine, false).await;
+    }
+
+    async fn apply_step(&mut self, step: EngineStep, has_live_frame: bool) {
+        match step {
+            EngineStep::Act(intent) if has_live_frame => self.dispatch(intent).await,
+            EngineStep::Act(intent) => self.delivery(intent.attempt, DeliveryReport::NotSent),
+            EngineStep::HoldForUser(reason) => self.pause_for(reason).await,
+            EngineStep::Recover(recovery) => {
+                if let Some(ticket) = recovery.ticket {
+                    self.recover(recovery, ticket).await;
+                } else if recovery.reason == Recovery::ClearRecognition {
+                    let _ = self.reader.try_send(ObserveRequest::Clear);
+                }
+            }
+            EngineStep::Wait(_) | EngineStep::Collected(_) => {}
+        }
+    }
+
+    async fn recover(&mut self, intent: RecoveryIntent, ticket: AttemptId) {
+        let formal = self.round.engine.mode() == RunMode::Formal;
+        let handler = self
+            .recover
+            .clone()
+            .filter(|_| formal || self.round.engine.active_receipt_count() == 0);
+        let has_handler = handler.is_some();
+        let mut interrupted = None;
+        let success = if let Some(handler) = handler {
+            self.release().await;
+            let mut recovery = std::pin::pin!(tokio::time::timeout(
+                Duration::from_secs(15),
+                handler(intent)
+            ));
+            loop {
+                tokio::select! {
+                    biased;
+                    command = self.control.recv() => {
+                        let command = command.unwrap_or(Control::Stop);
+                        if command.interrupts_work() {
+                            interrupted = Some(command);
+                            break false;
+                        }
+                        if let Control::RouteNavigation(enabled) = command {
+                            self.command(Control::RouteNavigation(enabled)).await;
+                        }
+                    }
+                    result = &mut recovery => break result.unwrap_or(false),
+                }
+            }
+        } else {
+            false
+        };
+        let step = self
+            .round
+            .control(self.now(), EngineEvent::RecoveryFinished(ticket, success));
+        let retry_scheduled = interrupted.is_none()
+            && has_handler
+            && formal
+            && matches!(
+                step,
+                EngineStep::Wait(sugar_core::WaitReason::BackoffUntil(_))
+            );
+        self.emit(RunEvent::RecoveryFinished {
+            ticket,
+            succeeded: success,
+            retry_scheduled,
+        });
+        if let Some(trace) = &mut self.player_trace {
+            trace.clear();
+            if interrupted.is_none() && has_handler && !success {
+                let frame = self
+                    .image
+                    .as_ref()
+                    .zip(self.diagnosis.as_ref())
+                    .filter(|(_, diagnosis)| diagnosis.frame.is_complete())
+                    .map(|(image, diagnosis)| IncidentFrame {
+                        image: image.clone(),
+                        diagnosis: Arc::clone(diagnosis),
+                    });
+                let event = IncidentTrace::recovery_failed(
+                    self.round.config.season.season,
+                    intent.reason,
+                    retry_scheduled,
+                    frame,
+                );
+                self.emit(RunEvent::DiagnosticIncident(Arc::new(event)));
+            }
+        }
+        if let Some(command) = interrupted {
+            self.command(command).await;
+        } else if let EngineStep::HoldForUser(reason) = step {
+            self.pause_for(reason).await;
+        } else if success {
+            let _ = self.reader.try_send(ObserveRequest::Clear);
+            self.publish();
+        } else if retry_scheduled {
+            self.publish();
+        } else {
+            self.round.control(self.now(), EngineEvent::Pause);
+            self.pause_for(PauseReason::ActionNeedsUser).await;
+        }
+    }
+
+    async fn dispatch(&mut self, intent: ActionIntent) {
+        let clock = self.timing;
+        let mut timing = clock.map(|clock| InputTiming {
+            session_start_unix_us: clock.session_start_unix_us,
+            sequence: self.diagnosis.as_ref().map(|view| view.frame.sequence),
+            attempt_id: intent.attempt.0,
+            transaction_id: intent.transaction.map(|id| id.0),
+            page_visit: intent.visit.0,
+            action: format!("{:?}", intent.action),
+            dispatch_start_us: clock.at(Instant::now()),
+            foreground_start_us: None,
+            foreground_end_us: None,
+            driver_start_us: None,
+            report_us: 0,
+            report: String::new(),
+            crossed_delivery_boundary: false,
+        });
+        let Some(input) = self
+            .diagnosis
+            .as_ref()
+            .and_then(|view| PhysicalInput::resolve(&intent, view))
+        else {
+            self.emit(RunEvent::InputRejected {
+                attempt: intent.attempt,
+                reason: InputRejection::Unmapped,
+            });
+            self.emit_input_timing(timing, DeliveryReport::NotSent);
+            self.delivery(intent.attempt, DeliveryReport::NotSent);
+            self.incident_delivery(
+                intent.attempt,
+                DeliveryReport::NotSent,
+                Some(&InputRejection::Unmapped),
+            );
+            return;
+        };
+        let delivery = Delivery::default();
+        let mut deferred = Vec::new();
+        let requires_cn_game = matches!(input, PhysicalInput::Back)
+            || matches!(
+                intent.action,
+                ActionTag::UnknownSafeTap | ActionTag::CrystalCancel
+            );
+        let captured_at = self.captured_at;
+        let (report, interruption, rejection) = {
+            let mut operation = std::pin::pin!(async {
+                let deadline = captured_at.unwrap_or_else(Instant::now) + MAX_INPUT_FRAME_AGE;
+                if Instant::now() >= deadline {
+                    return Err(InputRejection::StaleFrame);
+                }
+                if requires_cn_game {
+                    if let (Some(clock), Some(timing)) = (clock, &mut timing) {
+                        timing.foreground_start_us = Some(clock.at(Instant::now()));
+                    }
+                    let foreground = timeout_at(deadline, self.driver.foreground_package()).await;
+                    if let (Some(clock), Some(timing)) = (clock, &mut timing) {
+                        timing.foreground_end_us = Some(clock.at(Instant::now()));
+                    }
+                    match foreground {
+                        Ok(Ok(Some(package))) if package == CN_GAME_PACKAGE => {}
+                        Ok(Ok(Some(_))) => return Err(InputRejection::ForeignForeground),
+                        Ok(Ok(None)) => return Err(InputRejection::ForegroundUnavailable),
+                        Ok(Err(error)) => return Err(InputRejection::ForegroundProbe(error)),
+                        Err(_) => {
+                            return Err(InputRejection::ForegroundProbe(
+                                DriverError::DeadlineExceeded,
+                            ));
+                        }
+                    }
+                }
+                if Instant::now() >= deadline {
+                    return Err(InputRejection::StaleFrame);
+                }
+                if let (Some(clock), Some(timing)) = (clock, &mut timing) {
+                    timing.driver_start_us = Some(clock.at(Instant::now()));
+                }
+                Ok(input.execute(&mut self.driver, &delivery).await)
+            });
+            loop {
+                tokio::select! {
+                    biased;
+                    command = self.control.recv() => {
+                        let command = command.unwrap_or(Control::Stop);
+                        let interrupt = command.interrupts_work()
+                            || matches!(command, Control::VerifiedCancel(id) if intent.transaction == Some(id));
+                        if interrupt {
+                            let report = delivery_report(Err(delivery.cancel()), &delivery);
+                            break (report, Some(command), None);
+                        }
+                        if matches!(command, Control::VerifiedCancel(_) | Control::RouteNavigation(_)) && deferred.len() < 32 {
+                            deferred.push(command);
+                        }
+                    }
+                    result = &mut operation => break match result {
+                        Ok(result) => (delivery_report(result, &delivery), None, None),
+                        Err(reason) => (DeliveryReport::NotSent, None, Some(reason)),
+                    },
+                }
+            }
+        };
+        if let Some(timing) = &mut timing {
+            timing.crossed_delivery_boundary = delivery.is_sent();
+        }
+        self.emit_input_timing(timing, report);
+        if let Some(reason) = &rejection {
+            self.emit(RunEvent::InputRejected {
+                attempt: intent.attempt,
+                reason: reason.clone(),
+            });
+        }
+        self.delivery(intent.attempt, report);
+        if interruption.is_none() {
+            self.incident_delivery(intent.attempt, report, rejection.as_ref());
+        } else if let Some(trace) = &mut self.player_trace {
+            trace.clear();
+        }
+        if let Some(command) = interruption {
+            if matches!(input, PhysicalInput::Swipe { .. }) && !command.interrupts_work() {
+                self.release().await;
+            }
+            self.command(command).await;
+        } else if matches!(input, PhysicalInput::Swipe { .. }) && report != DeliveryReport::Sent {
+            self.release().await;
+        }
+        for command in deferred {
+            if self.state != RunState::Stopped {
+                self.command(command).await;
+            }
+        }
+    }
+
+    fn delivery(&mut self, attempt: AttemptId, report: DeliveryReport) {
+        self.round
+            .control(self.now(), EngineEvent::Delivery(attempt, report));
+        self.emit(RunEvent::Delivery { attempt, report });
+        self.publish();
+    }
+
+    fn set_route_navigation(&mut self, enabled: bool) {
+        self.round.set_route_navigation(enabled);
+        if let Some(trace) = &mut self.route_trace {
+            trace.clear();
+        }
+    }
+}
+
+fn page_signature(
+    view: &Diagnosis,
+) -> (
+    PageId,
+    Option<u16>,
+    FrameQuality,
+    Option<Rotation>,
+    Option<&str>,
+) {
+    (
+        view.frame.page,
+        view.frame.subtype,
+        view.frame.quality,
+        view.input_rotation,
+        view.proof.as_deref(),
+    )
+}
+
+fn status_from(
+    round: &Round,
+    state: RunState,
+    pause: Option<PauseReason>,
+    diagnosis: Option<Arc<Diagnosis>>,
+    latest_image: Option<RgbaFrame>,
+    frame_ms: Option<f64>,
+) -> RunStatus {
+    RunStatus {
+        route_navigation: !round.config.disable_route_survey,
+        state,
+        mode: round.engine.mode(),
+        page: diagnosis.as_ref().map(|view| view.frame),
+        status: round.goals.status(),
+        checkpoint: round.goals.checkpoint(),
+        quotas: round.goals.quota_remaining(),
+        ledger: Arc::new(round.goals.clone()),
+        pause,
+        pending: round.engine.active_receipts().collect(),
+        diagnosis,
+        latest_image,
+        frame_ms,
+        route_chart: if matches!(state, RunState::Running | RunState::Paused) {
+            round.route_chart()
+        } else {
+            None
+        },
+    }
+}
+
+fn delivery_report(result: DriverResult<()>, delivery: &Delivery) -> DeliveryReport {
+    match result {
+        Ok(()) => DeliveryReport::Sent,
+        Err(DriverError::NotSent(_)) if !delivery.is_sent() => DeliveryReport::NotSent,
+        Err(DriverError::DeliveryUnknown) if delivery.is_timed_out() && delivery.is_sent() => {
+            DeliveryReport::TimedOut
+        }
+        Err(DriverError::DeliveryUnknown) => DeliveryReport::DeliveryUnknown,
+        Err(DriverError::DeadlineExceeded) if delivery.is_sent() => DeliveryReport::TimedOut,
+        Err(_) if delivery.is_sent() => DeliveryReport::DeliveryUnknown,
+        Err(_) => DeliveryReport::NotSent,
+    }
+}
+
+enum PhysicalInput {
+    Tap(Point),
+    Swipe {
+        from: Point,
+        to: Point,
+        path: Vec<Point>,
+        duration: Duration,
+        end_hold: Duration,
+    },
+    TouchUp,
+    Back,
+}
+
+impl PhysicalInput {
+    fn resolve(intent: &ActionIntent, view: &Diagnosis) -> Option<Self> {
+        let rotation = view.input_rotation.or_else(|| {
+            // A cold start can lack a recognized orientation. The startup tap
+            // uses the upright landscape capture and still requires CN foreground.
+            (intent.action == ActionTag::UnknownSafeTap && view.source_size == [1280, 720])
+                .then_some(Rotation::Normal)
+        });
+        let map = |point| to_physical(point, rotation?, view.source_size);
+        Some(match &intent.input {
+            InputCommand::Tap(point) => Self::Tap(map(*point)?),
+            InputCommand::Swipe {
+                from,
+                to,
+                path,
+                duration_ms,
+                end_hold_ms,
+            } => Self::Swipe {
+                from: map(*from)?,
+                to: map(*to)?,
+                path: path.iter().copied().map(map).collect::<Option<Vec<_>>>()?,
+                duration: Duration::from_millis(u64::from(*duration_ms)),
+                end_hold: Duration::from_millis(u64::from(*end_hold_ms)),
+            },
+            InputCommand::TouchUp => Self::TouchUp,
+            InputCommand::Back => Self::Back,
+        })
+    }
+
+    async fn execute<D: DeviceDriver>(
+        &self,
+        driver: &mut TimedDriver<D>,
+        delivery: &Delivery,
+    ) -> DriverResult<()> {
+        match self {
+            Self::Tap(point) => driver.tap_with_delivery(*point, delivery).await,
+            Self::Swipe {
+                from,
+                to,
+                path,
+                duration,
+                end_hold,
+            } => {
+                driver
+                    .swipe_with_delivery(
+                        Swipe {
+                            from: *from,
+                            to: *to,
+                            path,
+                            duration: *duration,
+                            end_hold: *end_hold,
+                        },
+                        delivery,
+                    )
+                    .await
+            }
+            Self::TouchUp => driver.touch_up_with_delivery(delivery).await,
+            Self::Back => driver.back_with_delivery(delivery).await,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sugar_core::{EngineConfig, GoalActor, GoalConfig, GoalSection, RuleDecision};
+    use sugar_driver::{ReplayDelivery, ReplayDriver};
+
+    struct NoFrames;
+
+    impl Observer for NoFrames {
+        fn clear(&mut self) {}
+
+        fn observe(
+            &mut self,
+            _: &RgbaFrame,
+            _: u64,
+            _: &sugar_core::round::RoundConfig,
+            _: &sugar_core::GoalLedger,
+        ) -> anyhow::Result<ObservedFrame> {
+            unreachable!("fixture does not capture frames")
+        }
+    }
+
+    fn round() -> Round {
+        Round::new(
+            EngineConfig::default(),
+            Default::default(),
+            sugar_core::GoalLedger::new(GoalConfig {
+                actor: GoalActor::Top,
+                section: GoalSection::FullFlow,
+                opening_chapter: false,
+                linked_s3: false,
+                quotas: EventQuotas::default(),
+                targets: Vec::new(),
+            }),
+            0,
+        )
+    }
+
+    #[tokio::test]
+    async fn route_navigation_switch_preserves_run_state() {
+        let driver = ReplayDriver::new(Vec::new(), None).with_simulated_delivery([]);
+        let (runner, channels) = Runner::new(
+            TimedDriver::new(driver, Duration::from_secs(1)),
+            NoFrames,
+            round(),
+        );
+        let mut actor = runner.actor;
+        actor.command(Control::Start).await;
+        for enabled in [false, true] {
+            actor.command(Control::RouteNavigation(enabled)).await;
+            assert_eq!(channels.status.borrow().route_navigation, enabled);
+            assert_eq!(channels.status.borrow().state, RunState::Running);
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_formal_host_recovery_preserves_running_and_manual_pause() {
+        let mut round = round();
+        let EngineStep::Recover(intent) =
+            round
+                .engine
+                .on_frame(180_001, FrameSnapshot::unknown(1, None), |_| {
+                    RuleDecision::Idle
+                })
+        else {
+            panic!("watchdog did not request recovery");
+        };
+        let driver = ReplayDriver::new(Vec::new(), None).with_simulated_delivery([]);
+        let (runner, mut channels) = Runner::new(
+            TimedDriver::new(driver, Duration::from_secs(1)),
+            NoFrames,
+            round,
+        );
+        let mut actor = runner.with_recovery(|_| Box::pin(async { false })).actor;
+        actor.command(Control::Start).await;
+        actor.recover(intent, intent.ticket.unwrap()).await;
+        assert_eq!(channels.status.borrow().state, RunState::Running);
+        assert!(matches!(
+            channels.events.recv().await.unwrap(),
+            RunEvent::Release(Ok(()))
+        ));
+        assert!(matches!(
+            channels.events.recv().await.unwrap(),
+            RunEvent::RecoveryFinished {
+                succeeded: false,
+                retry_scheduled: true,
+                ..
+            }
+        ));
+        actor.command(Control::Pause).await;
+        assert_eq!(channels.status.borrow().pause, Some(PauseReason::User));
+    }
+
+    #[tokio::test]
+    async fn back_requires_the_cn_game_in_foreground() {
+        let driver = ReplayDriver::new(Vec::new(), Some("com.example.other".into()))
+            .with_simulated_delivery([ReplayDelivery::Sent]);
+        let (runner, mut channels) = Runner::new(
+            TimedDriver::new(driver, Duration::from_secs(1)),
+            NoFrames,
+            round(),
+        );
+        let mut actor = runner.actor;
+        actor.diagnosis = Some(Arc::new(Diagnosis {
+            frame: FrameSnapshot::known(1, PageId::Confirmation),
+            source_size: [1280, 720],
+            proof: None,
+            missing: Vec::new(),
+            input_rotation: Some(sugar_core::Rotation::Normal),
+            ocr_available: false,
+            evidence: None,
+            last_decision: None,
+            timing: None,
+        }));
+        actor
+            .dispatch(ActionIntent {
+                attempt: AttemptId(1),
+                action: ActionTag::RecoveryBack,
+                input: InputCommand::Back,
+                visit: actor.round.engine.visit(),
+                transaction: None,
+            })
+            .await;
+        assert!(matches!(
+            channels.events.recv().await.unwrap(),
+            RunEvent::InputRejected {
+                reason: InputRejection::ForeignForeground,
+                ..
+            }
+        ));
+        assert!(matches!(
+            channels.events.recv().await.unwrap(),
+            RunEvent::Delivery {
+                report: DeliveryReport::NotSent,
+                ..
+            }
+        ));
+        assert_eq!(
+            actor.driver.back_with_delivery(&Delivery::default()).await,
+            Ok(())
+        );
+    }
+
+    #[tokio::test]
+    async fn cold_start_can_tap_upright_landscape_but_an_old_frame_cannot() {
+        for (age_ms, stale) in [(0, false), (1_100, false), (1_500, true)] {
+            let driver = ReplayDriver::new(Vec::new(), Some(CN_GAME_PACKAGE.into()))
+                .with_simulated_delivery([ReplayDelivery::Sent]);
+            let (runner, mut channels) = Runner::new(
+                TimedDriver::new(driver, Duration::from_secs(1)),
+                NoFrames,
+                round(),
+            );
+            let mut actor = runner.actor;
+            actor.captured_at = Some(Instant::now() - Duration::from_millis(age_ms));
+            actor.diagnosis = Some(Arc::new(Diagnosis {
+                frame: FrameSnapshot::unknown(1, None),
+                source_size: [1280, 720],
+                proof: None,
+                missing: Vec::new(),
+                input_rotation: None,
+                ocr_available: false,
+                evidence: None,
+                last_decision: None,
+                timing: None,
+            }));
+            actor
+                .dispatch(ActionIntent {
+                    attempt: AttemptId(1),
+                    action: ActionTag::UnknownSafeTap,
+                    input: InputCommand::Tap(sugar_core::LogicalPoint::new(640, 30)),
+                    visit: actor.round.engine.visit(),
+                    transaction: None,
+                })
+                .await;
+            let wanted = if stale {
+                assert!(matches!(
+                    channels.events.recv().await.unwrap(),
+                    RunEvent::InputRejected {
+                        reason: InputRejection::StaleFrame,
+                        ..
+                    }
+                ));
+                DeliveryReport::NotSent
+            } else {
+                DeliveryReport::Sent
+            };
+            assert!(matches!(
+                channels.events.recv().await.unwrap(),
+                RunEvent::Delivery { report, .. } if report == wanted
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn delayed_adb_foreground_is_cancelled_before_touch_then_fresh_probe_can_send() {
+        use sugar_driver::Operation;
+
+        struct FlakyForeground {
+            probes: u8,
+            taps: u8,
+        }
+
+        impl DeviceDriver for FlakyForeground {
+            fn capture_rgba(&mut self) -> Operation<'_, RgbaFrame> {
+                unreachable!()
+            }
+            fn tap<'a>(&'a mut self, _: Point, delivery: &'a Delivery) -> Operation<'a, ()> {
+                Box::pin(async {
+                    assert!(delivery.try_mark_sent());
+                    assert_eq!(self.taps, 0);
+                    self.taps += 1;
+                    Ok(())
+                })
+            }
+            fn swipe_with_hold<'a>(
+                &'a mut self,
+                _: Swipe<'a>,
+                _: &'a Delivery,
+            ) -> Operation<'a, ()> {
+                unreachable!()
+            }
+            fn touch_up<'a>(&'a mut self, _: &'a Delivery) -> Operation<'a, ()> {
+                Box::pin(async { Ok(()) })
+            }
+            fn foreground_package(&mut self) -> Operation<'_, Option<String>> {
+                Box::pin(async {
+                    self.probes += 1;
+                    if self.probes == 1 {
+                        std::future::pending::<()>().await;
+                    }
+                    Ok(Some(CN_GAME_PACKAGE.into()))
+                })
+            }
+        }
+
+        let driver = FlakyForeground { probes: 0, taps: 0 };
+        let (runner, mut channels) = Runner::new(
+            TimedDriver::new(driver, Duration::from_secs(5)),
+            NoFrames,
+            round(),
+        );
+        let mut actor = runner.actor;
+        actor.diagnosis = Some(Arc::new(Diagnosis {
+            frame: FrameSnapshot::unknown(1, None),
+            source_size: [1280, 720],
+            proof: None,
+            missing: Vec::new(),
+            input_rotation: None,
+            ocr_available: false,
+            evidence: None,
+            last_decision: None,
+            timing: None,
+        }));
+        let tap = |id| ActionIntent {
+            attempt: AttemptId(id),
+            action: ActionTag::UnknownSafeTap,
+            input: InputCommand::Tap(sugar_core::LogicalPoint::new(640, 30)),
+            visit: sugar_core::PageVisit(0),
+            transaction: None,
+        };
+        actor.captured_at =
+            Some(Instant::now() - (MAX_INPUT_FRAME_AGE - Duration::from_millis(100)));
+        actor.dispatch(tap(1)).await;
+        assert!(matches!(
+            channels.events.recv().await.unwrap(),
+            RunEvent::InputRejected {
+                reason: InputRejection::ForegroundProbe(DriverError::DeadlineExceeded),
+                ..
+            }
+        ));
+        assert!(matches!(
+            channels.events.recv().await.unwrap(),
+            RunEvent::Delivery {
+                report: DeliveryReport::NotSent,
+                ..
+            }
+        ));
+        actor.captured_at = Some(Instant::now());
+        actor.dispatch(tap(2)).await;
+        assert!(matches!(
+            channels.events.recv().await.unwrap(),
+            RunEvent::Delivery {
+                report: DeliveryReport::Sent,
+                ..
+            }
+        ));
+    }
+}

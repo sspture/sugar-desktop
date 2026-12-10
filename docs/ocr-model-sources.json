@@ -1,0 +1,34 @@
+{
+  "detector": {
+    "url": "https://huggingface.co/PaddlePaddle/PP-OCRv5_mobile_det_onnx/resolve/df0bd9dee2bc627e80a2a1798ccab35a332e22d6/inference.onnx",
+    "filename": "det.onnx",
+    "sha256": "a431985659dc921974177a95adcfbb90fd9e51989a5e04d70d0b75f597b6e61d",
+    "bytes": 4826518
+  },
+  "recognizer": {
+    "url": "https://huggingface.co/PaddlePaddle/PP-OCRv5_mobile_rec_onnx/resolve/ec1bd72732b2b5f52df0a66321403eebb520ba74/inference.onnx",
+    "filename": "rec.onnx",
+    "sha256": "da72dc72ca4dc220df0dfde68c1dedc31c58d3e76a25871122e5056227d50092",
+    "bytes": 16534782
+  },
+  "dictionary": {
+    "url": "https://huggingface.co/PaddlePaddle/PP-OCRv5_mobile_rec_onnx/resolve/ec1bd72732b2b5f52df0a66321403eebb520ba74/inference.yml",
+    "field": "PostProcess.character_dict",
+    "upstream_yaml_sha256": "5dfeb2777f6d0db8177d8128a8acfcf6e6276dc4ac73ea3bf0dc06d6a5e85d8e",
+    "symbols": 18383,
+    "filename": "ppocr_keys_v1.txt",
+    "sha256": "d1979e9f794c464c0d2e0b70a7fe14dd978e9dc644c0e71f14158cdf8342af1b",
+    "bytes": 74012
+  },
+  "runtime": {
+    "upstream": {
+      "url": "https://files.pythonhosted.org/packages/dd/80/76979e0b744307d488c79e41051117634b956612cc731f1028eb17ee7294/onnxruntime-1.20.1-cp312-cp312-win_amd64.whl",
+      "filename": "onnxruntime-1.20.1-cp312-cp312-win_amd64.whl",
+      "sha256": "19c2d843eb074f385e8bbb753a40df780511061a63f9def1b216bf53860223fb"
+    },
+    "member": "onnxruntime/capi/onnxruntime.dll",
+    "filename": "onnxruntime.dll",
+    "sha256": "c0926f3b9a7f166e13630f600d78c155562d808936ca3c3a9e0449c755ec7e39",
+    "bytes": 13557792
+  }
+}

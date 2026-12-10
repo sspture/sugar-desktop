@@ -1,0 +1,278 @@
+<!doctype html>
+<html lang="zh-CN" data-type="software">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="page-type" content="software">
+  <meta name="site-kind" content="software">
+  <title>友纪战力巡查终端</title>
+  <link rel="icon" type="image/png" href="app-icon.png">
+  <link rel="stylesheet" href="theme.css">
+  <link rel="stylesheet" href="app.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <a class="skip" href="#main">跳至主内容</a>
+  <div class="workspace">
+    <header class="top">
+      <div class="top-identity">
+        <h1 class="brand">
+          <img class="brand-mark" src="app-icon.png" alt="">
+          <span class="brand-name">友纪战力巡查终端</span>
+        </h1>
+        <nav class="navigation" aria-label="工作区">
+          <button type="button" data-page="console" aria-current="page" title="主控台"><svg class="icon" aria-hidden="true" viewBox="0 0 16 16"><rect x="1.75" y="3" width="12.5" height="10" rx="1.75"/><path d="m4.5 6 2 2-2 2m4.25 0h2.75"/></svg><span>主控台</span></button>
+          <button type="button" data-page="settings" title="运行参数"><svg class="icon" aria-hidden="true" viewBox="0 0 16 16"><path d="M2.5 4.5h4.25m2.5 0h4.25m-11 7h7.25m2.5 0h1.25"/><circle cx="8" cy="4.5" r="1.25"/><circle cx="11" cy="11.5" r="1.25"/></svg><span>运行参数</span></button>
+          <button type="button" data-page="resources" title="设置"><svg class="icon" aria-hidden="true" viewBox="0 0 16 16"><path d="M2 5.5V4.25A1.25 1.25 0 0 1 3.25 3H6l1.5 1.5h5.25A1.25 1.25 0 0 1 14 5.75v6A1.25 1.25 0 0 1 12.75 13h-9.5A1.25 1.25 0 0 1 2 11.75V5.5Z"/><path d="M5.25 9h5.5"/></svg><span>设置</span></button>
+        </nav>
+      </div>
+      <div class="top-controls">
+        <div class="connection-capsule" id="connection-capsule" hidden>
+          <i class="connection-light" aria-hidden="true"></i>
+          <span id="connection-label"></span>
+          <span id="mode-pill" hidden>只读验收</span>
+          <span id="disconnect-slot"></span>
+        </div>
+        <div class="run-controls" role="group" aria-label="运行控制">
+          <button type="button" class="action primary" id="run-start" disabled hidden>开始运行</button>
+          <button type="button" class="action" id="run-pause" disabled hidden>暂停</button>
+          <button type="button" class="action primary" id="run-resume" disabled hidden>继续</button>
+          <button type="button" class="action quiet" id="run-stop" disabled hidden>停止</button>
+        </div>
+      </div>
+    </header>
+    <div id="notice" class="notice" role="status" hidden></div>
+    <main id="main" tabindex="-1">
+      <section id="page-console" class="page console-page">
+        <section class="surface connection" id="connection-panel" aria-label="模拟器连接">
+          <div class="connection-controls">
+            <select id="connection-source" aria-label="连接方式"><option value="mumu">MuMu 模拟器</option><option value="adb">手动 ADB</option></select>
+            <div class="instance-control" id="mumu-picker">
+              <select id="mumu-instance" aria-label="MuMu 实例"><option value="">等待查找实例</option></select>
+              <button class="action icon-button" type="button" id="refresh-devices" aria-label="刷新实例" title="刷新实例"><svg class="icon" aria-hidden="true" viewBox="0 0 16 16"><path d="M13 6.5A5.25 5.25 0 1 0 13 9.5M13 3.5v3h-3"/></svg></button>
+            </div>
+            <div id="adb-picker" hidden>
+              <input type="text" id="adb-serial" aria-label="ADB 序列号" placeholder="例如 127.0.0.1:5555" spellcheck="false" autocomplete="off">
+            </div>
+            <div id="connect-slot"><button class="action primary" type="button" id="connect" disabled>连接</button></div>
+          </div>
+        </section>
+
+        <div class="surface monitor-grid" id="monitor-grid">
+          <section class="status-panel" aria-labelledby="status-title">
+            <div class="section-heading">
+              <h2 id="status-title">当前场景</h2>
+            </div>
+            <div class="page-observation">
+              <strong id="page-name">等待识别</strong>
+              <span id="run-state" class="pill neutral"><i></i>空闲</span>
+            </div>
+            <dl class="metrics">
+              <div><dt>当前楼层</dt><dd id="checkpoint">—</dd></div>
+              <div><dt>删卡剩额</dt><dd id="remove-quota">—</dd></div>
+              <div><dt>复制剩额</dt><dd id="copy-quota">—</dd></div>
+              <div><dt>单帧耗时</dt><dd id="frame-time">—</dd></div>
+            </dl>
+          </section>
+
+          <section class="logs-panel" aria-labelledby="logs-title">
+            <div class="section-heading"><h2 id="logs-title">运行日志</h2><div class="log-tools"><span id="log-location" class="quiet-metadata">logs/</span><button type="button" class="action quiet" id="open-diagnostic-records" aria-haspopup="dialog">诊断记录</button></div></div>
+            <div class="log-scroll" id="log-scroll" tabindex="0" aria-label="运行日志记录">
+              <table>
+                <thead><tr><th scope="col">时间</th><th scope="col">事件</th><th scope="col">详情</th></tr></thead>
+                <tbody id="log-entries"><tr id="log-empty"><td colspan="3"><div class="log-empty-copy"><svg class="icon" aria-hidden="true" viewBox="0 0 16 16"><rect x="1.75" y="3" width="12.5" height="10" rx="1.75"/><path d="m4.5 6 2 2-2 2m4.25 0h2.75"/></svg><span>暂无运行事件</span></div></td></tr></tbody>
+              </table>
+            </div>
+          </section>
+          <div class="runtime-alerts" id="runtime-alerts" hidden>
+            <p id="pause-reason" class="pause-status" hidden></p>
+            <section id="receipt-warning" class="receipt-warning" role="alert" aria-labelledby="receipt-title" hidden>
+              <h3 id="receipt-title">交易待核实</h3>
+              <p id="receipt-detail"></p>
+              <div class="receipt-actions">
+                <button class="action" type="button" id="confirm-receipt">我已核实当前画面，继续</button>
+                <button class="action danger" type="button" id="cancel-receipt">我已人工取消，清除该待核交易</button>
+              </div>
+            </section>
+          </div>
+        </div>
+
+        <div class="console-activity">
+          <section class="surface decision-panel" aria-labelledby="decision-title">
+            <h2 id="decision-title">当前决策</h2>
+            <p class="decision-value" id="decision-value">友纪思考中</p>
+            <dl class="decision-action" id="decision-scene" hidden></dl>
+            <dl class="decision-action" id="decision-event" hidden>
+              <div><dt>识别事件</dt><dd id="decision-event-name"></dd></div>
+              <div id="decision-event-option" hidden><dt>事件选项</dt><dd id="decision-event-choice"></dd></div>
+            </dl>
+            <details class="decision-review" id="decision-review" hidden>
+              <summary>识别诊断</summary>
+              <dl>
+                <div><dt>读到标题</dt><dd id="review-title"></dd></div>
+                <div><dt>画面顺序</dt><dd><ol id="review-options"></ol></dd></div>
+                <div><dt>核实结果</dt><dd id="review-result"></dd></div>
+                <div id="review-fallback-row" hidden><dt>退出兜底</dt><dd id="review-fallback"></dd></div>
+              </dl>
+            </details>
+            <dl class="decision-action" id="decision-action" hidden>
+              <div><dt>最近动作</dt><dd id="decision-action-name"></dd></div>
+              <div><dt>送达状态</dt><dd id="decision-delivery"></dd></div>
+            </dl>
+          </section>
+          <div class="route-and-goals">
+            <section class="surface route-panel" aria-labelledby="route-chart-title">
+              <div class="section-heading">
+                <div class="route-heading">
+                  <h2 id="route-chart-title">天使导航</h2>
+                  <button type="button" id="route-navigation" class="action route-toggle" role="switch" aria-label="天使导航" aria-checked="true">已开启</button>
+                </div>
+                <span class="route-caption" id="route-caption"></span>
+              </div>
+              <p class="route-empty plain" id="route-empty">赛雷妮尔待命中</p>
+              <div class="route-chart" id="route-chart" tabindex="0" aria-label="已核实的地图连线" hidden></div>
+              <ul class="route-legend" id="route-legend" aria-label="天使导航图例" hidden>
+                <li class="legend-path">推荐路线</li>
+                <li class="legend-current">当前位置</li>
+                <li class="legend-battle">战斗</li>
+                <li class="legend-event">未知区</li>
+                <li class="legend-safety">安全区</li>
+                <li class="legend-shop">商店</li>
+                <li class="legend-season-reward" hidden>赛季奖励</li>
+              </ul>
+            </section>
+            <section class="surface goals-panel" aria-labelledby="goals-title">
+              <div class="section-heading"><h2 id="goals-title">目标进度</h2></div>
+              <ul id="goals" class="goals"><li class="plain">暂无目标进度</li></ul>
+            </section>
+          </div>
+        </div>
+      </section>
+
+      <section id="page-settings" class="page" aria-label="运行参数" hidden>
+        <div class="surface settings-page">
+          <iframe id="settings-frame" title="运行参数"></iframe>
+        </div>
+      </section>
+
+      <section id="page-resources" class="page resources-page" hidden>
+        <section aria-labelledby="environment-title">
+          <h2 class="resource-group-title" id="environment-title">运行环境</h2>
+          <div class="surface resource-list">
+            <div class="resource-row">
+              <div class="resource-copy"><h3>运行资源包</h3><p id="asset-resolved" class="resource-path">等待定位 runtime-data.zip</p></div>
+              <span id="asset-status" class="pill neutral"><i></i>等待检查</span>
+            </div>
+            <div class="resource-row">
+              <div class="resource-copy"><h3>本地 OCR</h3><p id="ocr-note" class="field-hint">等待检查本地模型</p></div>
+              <span id="ocr-status" class="pill neutral"><i></i>纯视觉模式</span>
+            </div>
+          </div>
+        </section>
+
+        <section aria-labelledby="strategy-title">
+          <h2 class="resource-group-title" id="strategy-title">运行策略</h2>
+          <div class="surface resource-list">
+            <div class="resource-row">
+              <div class="resource-copy"><h3 id="watchdog-title">卡住时</h3><p class="field-hint" id="watchdog-hint">仅对已手动开始的正式模式和选定实例生效。</p></div>
+              <div class="segmented watchdog-picker" role="group" aria-labelledby="watchdog-title" aria-describedby="watchdog-hint">
+                <label><input type="radio" name="watchdog" value="adb_restart" checked><span>ADB 自动重启</span></label>
+                <label><input type="radio" name="watchdog" value="pause"><span>暂停提醒</span></label>
+              </div>
+            </div>
+            <div class="resource-row">
+              <div class="resource-copy"><h3><label for="complete-rounds">刷满轮数后停止</label></h3><p class="field-hint" id="rounds-hint">0 表示不限制轮数。</p></div>
+              <input id="complete-rounds" type="number" min="0" max="65535" step="1" value="0" aria-describedby="rounds-hint">
+            </div>
+          </div>
+        </section>
+        <details class="surface advanced-paths" id="advanced-run-settings">
+          <summary><svg class="icon" aria-hidden="true" viewBox="0 0 16 16"><path d="m6 4 4 4-4 4"/></svg>高级运行</summary>
+          <fieldset class="advanced-content run-settings-fields" id="advanced-run-fields" aria-label="高级运行" disabled>
+            <label class="field" for="run-cadence">采帧节奏<select id="run-cadence"><option value="0">快速</option><option value="1">标准</option><option value="2">省资源</option></select></label>
+            <label class="field" for="run-delay">操作延迟倍率<select id="run-delay"></select></label>
+            <label class="run-checkbox"><input id="run-debug" type="checkbox">调试模式</label>
+            <label class="run-checkbox" id="run-debug-recovery-row" hidden><input id="run-debug-recovery" type="checkbox">长时间无进展时恢复</label>
+          </fieldset>
+        </details>
+        <details class="surface advanced-paths" id="advanced-paths">
+          <summary><svg class="icon" aria-hidden="true" viewBox="0 0 16 16"><path d="m6 4 4 4-4 4"/></svg>高级路径与哈希配置</summary>
+          <div class="advanced-content">
+            <div class="path-fields">
+              <label class="field" for="asset-path">runtime-data.zip 路径<input id="asset-path" type="text" placeholder="留空时自动定位" autocomplete="off" spellcheck="false"></label>
+              <label class="field" for="adb-path">ADB 可执行文件<input id="adb-path" type="text" placeholder="adb" autocomplete="off" spellcheck="false"></label>
+              <label class="field ocr-path" for="diagnostics-directory">截图诊断目录<input id="diagnostics-directory" type="text" placeholder="D:\友纪战力巡查终端\diagnostics" autocomplete="off" spellcheck="false"></label>
+              <label class="field ocr-path" for="ocr-directory">PP-OCR 模型目录<input id="ocr-directory" type="text" placeholder="留空时查找程序同级 models/ppocr" autocomplete="off" spellcheck="false"></label>
+            </div>
+            <div id="ocr-files" class="ocr-files">
+              <div class="ocr-row"><div><label for="ocr-detector">det.onnx</label><span id="ocr-detector-status">未配置</span></div><input id="ocr-detector" type="text" placeholder="预期 SHA-256" maxlength="64" spellcheck="false" autocomplete="off"></div>
+              <div class="ocr-row"><div><label for="ocr-recognizer">rec.onnx</label><span id="ocr-recognizer-status">未配置</span></div><input id="ocr-recognizer" type="text" placeholder="预期 SHA-256" maxlength="64" spellcheck="false" autocomplete="off"></div>
+              <div class="ocr-row"><div><label for="ocr-dictionary">ppocr_keys_v1.txt</label><span id="ocr-dictionary-status">未配置</span></div><input id="ocr-dictionary" type="text" placeholder="预期 SHA-256" maxlength="64" spellcheck="false" autocomplete="off"></div>
+              <div class="ocr-row"><div><label for="ocr-runtime">onnxruntime.dll</label><span id="ocr-runtime-status">未配置</span></div><input id="ocr-runtime" type="text" placeholder="预期 SHA-256" maxlength="64" spellcheck="false" autocomplete="off"></div>
+            </div>
+          </div>
+        </details>
+        <div class="resource-actions">
+          <button class="action" type="button" id="reload-resources">重新读取</button>
+          <button class="action primary" type="button" id="save-resources">保存并校验</button>
+        </div>
+      </section>
+    </main>
+    <footer class="utility-bar" aria-label="诊断工具和交流群">
+        <button type="button" class="action quiet" id="refresh-preview" title="查看单帧" aria-label="查看单帧" disabled hidden><svg class="icon" aria-hidden="true" viewBox="0 0 16 16"><rect x="1.75" y="3" width="12.5" height="10" rx="2"/><path d="m2.5 11 3.5-3 2.25 1.75 2.5-2.75L13.5 10"/><circle cx="5.5" cy="6" r=".5"/></svg>查看单帧</button>
+        <button type="button" class="action quiet" id="save-diagnostics" aria-label="截图诊断" title="截图诊断" disabled hidden><svg class="icon" aria-hidden="true" viewBox="0 0 16 16"><path d="M5 4.5 6 3h4l1 1.5h1.5A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5V6a1.5 1.5 0 0 1 1.5-1.5Z"/><circle cx="8" cy="8.5" r="2.25"/></svg><span>截图诊断</span></button>
+
+    </footer>
+  </div>
+
+  <dialog id="confirm-dialog" aria-labelledby="confirm-title">
+    <form method="dialog">
+      <h2 id="confirm-title"></h2>
+      <p id="confirm-text"></p>
+      <div class="dialog-actions">
+        <button class="action" value="cancel" autofocus>取消</button>
+        <button class="action primary" value="accept" id="confirm-accept">确认</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog class="frame-dialog" id="preview-dialog" aria-labelledby="preview-title">
+    <div class="section-heading">
+      <h2 id="preview-title">当前单帧</h2>
+      <span class="quiet-metadata" id="preview-meta"></span>
+      <form method="dialog"><button class="action" autofocus>关闭</button></form>
+    </div>
+    <img id="preview-image" alt="当前模拟器截图" hidden>
+    <p class="plain" id="preview-empty" role="status">正在获取画面…</p>
+  </dialog>
+
+  <dialog class="diagnostic-dialog" id="diagnostic-records" aria-labelledby="diagnostic-title">
+    <div class="section-heading">
+      <h2 id="diagnostic-title">诊断记录</h2>
+      <button class="action quiet" type="button" id="diagnostic-refresh">刷新</button>
+      <form method="dialog"><button class="action" autofocus>关闭</button></form>
+    </div>
+    <p id="diagnostic-list-status" role="status"></p>
+    <div class="diagnostic-layout" id="diagnostic-layout" hidden>
+      <ul class="diagnostic-list" id="diagnostic-list" aria-label="自动留证记录"></ul>
+      <div class="diagnostic-evidence">
+        <div class="section-heading">
+          <h3 id="diagnostic-case-title"></h3>
+          <button class="action primary" type="button" id="diagnostic-export">导出 ZIP</button>
+        </div>
+        <p id="diagnostic-case-meta" class="plain"></p>
+        <p id="diagnostic-export-status" class="plain" role="status" hidden></p>
+        <div class="diagnostic-frame">
+          <p id="diagnostic-image-status" role="status"></p>
+          <img id="diagnostic-image" alt="故障诊断原图" hidden>
+        </div>
+        <div class="diagnostic-frame-controls" id="diagnostic-frame-controls" hidden>
+          <button class="action quiet" type="button" id="diagnostic-previous">上一张</button>
+          <span class="quiet-metadata" id="diagnostic-image-number"></span>
+          <button class="action quiet" type="button" id="diagnostic-next">下一张</button>
+        </div>
+      </div>
+    </div>
+  </dialog>
+</body>
+</html>
