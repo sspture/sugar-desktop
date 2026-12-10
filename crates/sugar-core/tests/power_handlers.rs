@@ -490,3 +490,101 @@ fn a_one_pixel_counter_shift_is_not_observed_as_a_spent_refresh() {
         assert_eq!(read(plan.decision()).is_some(), sent);
     }
 }
+
+#[test]
+fn mask_body_continues_with_verified_remaining_refreshes_when_ocr_is_unread() {
+    let mut state = PowerState::default();
+    let goals = ledger(GoalTarget::collection(
+        GoalKind::Mask,
+        "丢牌增伤",
+        vec!["丢牌增伤".into()],
+        1,
+        false,
+    ));
+    let config = PowerConfig {
+        mask_enabled: true,
+        actor: Some(GoalActor::Middle),
+        ..PowerConfig::default()
+    };
+    let mut view = PowerEvidence::default();
+    for (index, (now, count, name, expected)) in [
+        (0, 3, Some("伤害标记"), Some(ActionTag::Navigate)),
+        (1500, 2, None, None),
+        (1850, 2, None, None),
+        (2100, 2, None, None),
+        (4599, 2, None, None),
+        (4600, 2, None, Some(ActionTag::Navigate)),
+        (6100, 1, Some("死亡烙印"), None),
+        (6450, 1, Some("死亡烙印"), Some(ActionTag::Navigate)),
+        (7950, 0, Some("死亡烙印"), None),
+        (8300, 0, Some("死亡烙印"), Some(ActionTag::SkipReward)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        view.mask.body_name = name.map(Into::into);
+        view.mask.refresh_counter = Some(MaskCounter::Count(count));
+        view.mask.refresh_available = Some(count != 0);
+        let plan = state
+            .decide(
+                &context(PageId::MaskOffer, index as u64 + 1, now),
+                &config,
+                &view,
+                &goals,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            read(plan.decision()).map(|(tag, _)| tag),
+            expected,
+            "{now}ms with {count} remaining"
+        );
+    }
+}
+
+#[test]
+fn mask_body_retries_one_swallowed_refresh_when_the_verified_count_is_unchanged() {
+    let mut state = PowerState::default();
+    let goals = ledger(GoalTarget::collection(
+        GoalKind::Mask,
+        "丢牌增伤",
+        vec!["丢牌增伤".into()],
+        1,
+        false,
+    ));
+    let config = PowerConfig {
+        mask_enabled: true,
+        actor: Some(GoalActor::Middle),
+        ..PowerConfig::default()
+    };
+    let mut view = PowerEvidence::default();
+    view.mask.body_name = Some("伤害标记".into());
+    view.mask.refresh_available = Some(true);
+    view.mask.refresh_counter = Some(MaskCounter::Count(3));
+    for (index, (now, expected)) in [
+        (0, Some(ActionTag::Navigate)),
+        (1500, None),
+        (2999, None),
+        (3000, Some(ActionTag::Navigate)),
+        (5999, None),
+        (6000, Some(ActionTag::SkipReward)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let plan = state
+            .decide(
+                &context(PageId::MaskOffer, index as u64 + 1, now),
+                &config,
+                &view,
+                &goals,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            read(plan.decision()).map(|(tag, _)| tag),
+            expected,
+            "{now}ms"
+        );
+    }
+}

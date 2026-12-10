@@ -33,6 +33,7 @@ pub enum OcrSite {
     Difficulty,
     DestinyTitle,
     ItemTitle,
+    ShopCardTitle,
     ShopGearTitle,
     ItemEffect,
     GearMarkEffect,

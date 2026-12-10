@@ -348,6 +348,7 @@ fn diagnostic_evidence(
                 "ocrTitle": review.and_then(|text| text.title.as_deref()),
                 "catalogName": event.name,
                 "stage": event.stage.as_ref().map(|stage| stage.as_str()),
+                "verifiedFixedChoice": event.verified_fixed_choice,
                 "issue": review.and_then(|text| text.issue.map(|issue| format!("{issue:?}"))),
                 "panelCount": options.len(),
                 "selectedPosition": event.selected_ordinal,

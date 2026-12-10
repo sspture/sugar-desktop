@@ -747,10 +747,16 @@ impl<D: DeviceDriver> Actor<D> {
                 diagnosis.timing = Some(Arc::new(timing.clone()));
             }
             let diagnosis = Arc::new(diagnosis);
-            if self
-                .diagnosis
-                .as_ref()
-                .is_none_or(|previous| page_signature(previous) != page_signature(&diagnosis))
+            let mask_decision = matches!(
+                diagnosis.frame.page,
+                PageId::MaskOffer | PageId::MaskEngraving
+            ) && matches!(decision.as_ref().map(|step| &step.engine), Some(EngineStep::Act(intent))
+                    if matches!(intent.action, ActionTag::Navigate | ActionTag::SkipReward | ActionTag::MaskConfirm | ActionTag::MaskEngravingConfirm));
+            if mask_decision
+                || self
+                    .diagnosis
+                    .as_ref()
+                    .is_none_or(|previous| page_signature(previous) != page_signature(&diagnosis))
             {
                 self.emit(RunEvent::PageObserved {
                     diagnosis: Arc::clone(&diagnosis),

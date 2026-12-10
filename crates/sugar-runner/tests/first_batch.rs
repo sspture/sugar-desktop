@@ -560,6 +560,117 @@ fn visually_unread_equipment_leaves_through_the_verified_refine_button() {
     );
 }
 
+#[test]
+#[ignore = "requires the original CN mask frames and local PP-OCR files"]
+fn s3_mask_body_consumes_verified_refreshes_when_the_name_is_unreadable() {
+    use sugar_core::{InputCommand, LogicalPoint, PageId, power_handlers::MaskCounter};
+
+    let mut observer = observer();
+    let compiled = compile(&mut observer, |v| {
+        v["values"]["c22"] = 1.into();
+        v["values"]["c23"] = 0.into();
+        v["values"]["c40"] = 8.into();
+        v["seasonOptions"]["targetEnabled"] =
+            serde_json::json!({"engraving": false, "mask": true, "memory": false});
+        v["seasonOptions"]["s3"]["mask"] = "丢牌增伤".into();
+    });
+    let mut round = Round::new(
+        compiled.engine,
+        compiled.round,
+        GoalLedger::new(compiled.goals),
+        0,
+    );
+    assert!(round.goals.wants(GoalKind::Mask, None));
+    let cn = "国服/简体/赛季/回荡在银河中的歌声/面具本体";
+    let mut sequence = 0;
+    for (count, filename) in [
+        (3, format!("{cn}/面具候选_22bf1649c08877c1.png")),
+        (2, format!("{cn}/面具候选_2deb577380ba2bdc.png")),
+        (1, "面具/S3/面具本体/面具本体_13_0b3fca55924e.png".into()),
+        (0, format!("{cn}/面具候选_de9a9294f4acc759.png")),
+    ] {
+        let mut pixels = fixture(&filename);
+        for center in [292, 477, 662, 847, 1032] {
+            for y in 409..549 {
+                for x in center - 115..center + 125 {
+                    pixels.put_pixel(x, y, image::Rgba([34, 29, 35, 255]));
+                }
+            }
+        }
+        let frame = RgbaFrame::new(pixels.clone().into_raw()).unwrap();
+        let seen = observer
+            .observe(&frame, sequence, &round.config, &round.goals)
+            .unwrap();
+        assert_eq!(seen.diagnosis.frame.page, PageId::MaskOffer);
+        assert_eq!(
+            seen.rules.power.mask.refresh_counter,
+            Some(MaskCounter::Count(count))
+        );
+        assert!(seen.rules.power.mask.body_name.is_none());
+        let intent = play(
+            &mut observer,
+            &mut round,
+            pixels,
+            &mut sequence,
+            (3 - u64::from(count)) * 5_000,
+            if count > 0 {
+                ActionTag::Navigate
+            } else {
+                ActionTag::SkipReward
+            },
+        );
+        assert_eq!(
+            intent.input,
+            InputCommand::Tap(if count > 0 {
+                LogicalPoint::new(300, 669)
+            } else {
+                LogicalPoint::new(975, 669)
+            })
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires the saved CN event frame and official OCR"]
+fn gallery_appraisal_replays_the_verified_fixed_choice_without_binding_a_reward_branch() {
+    use sugar_core::{InputCommand, LogicalPoint, PageId, route_events::EventIdentity};
+
+    let pixels = image(&required_path("SUGAR_AUDIT_EVENT_PNG"));
+    let frame = RgbaFrame::new(pixels.clone().into_raw()).unwrap();
+    let mut observer = observer();
+    let compiled = compile(&mut observer, |v| {
+        v["values"]["c22"] = 1.into();
+        v["values"]["c23"] = 0.into();
+        v["values"]["c40"] = 8.into();
+    });
+    let mut config = compiled.round;
+    config.routes.event.enabled = true;
+    let mut round = Round::new(compiled.engine, config, GoalLedger::new(compiled.goals), 0);
+    let seen = observer
+        .observe(&frame, 1, &round.config, &round.goals)
+        .unwrap();
+    assert_eq!(seen.diagnosis.frame.page, PageId::Event);
+    let event = &seen.rules.route.event;
+    assert_eq!(event.identity, EventIdentity::Ambiguous);
+    assert_eq!(event.name.as_deref(), Some("渴望的品鉴"));
+    assert_eq!(
+        event.verified_fixed_choice,
+        Some(3),
+        "{:?}",
+        event.text_review
+    );
+    assert!(event.stage.is_none());
+    let choice = play(
+        &mut observer,
+        &mut round,
+        pixels,
+        &mut 1,
+        0,
+        ActionTag::EventChoice,
+    );
+    assert_eq!(choice.input, InputCommand::Tap(LogicalPoint::new(975, 575)));
+}
+
 struct BlockedAdb(RgbaFrame);
 
 impl DeviceDriver for BlockedAdb {

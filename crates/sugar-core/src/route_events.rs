@@ -175,6 +175,7 @@ pub struct EventEvidence {
     pub options: Vec<EventOption>,
     // Ordinals are one-based, in physical order on the verified layout.
     pub fixed: Option<usize>,
+    pub verified_fixed_choice: Option<usize>,
     pub title_preset: Option<usize>,
     pub title: EventTitle,
     pub selected: SelectionProof,
@@ -226,6 +227,7 @@ pub struct EventChain {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SelectionKind {
     Fixed,
+    VerifiedFixed,
     Catalog,
     OpeningGlyph,
     OpeningNeutral,
@@ -321,7 +323,8 @@ impl RouteEvents {
         if frame.page != PageId::Event || !frame.is_complete() {
             return None;
         }
-        let verified = view.identity == EventIdentity::Verified;
+        let verified =
+            view.identity == EventIdentity::Verified || view.verified_fixed_choice.is_some();
         let choice = self.selected.as_ref().and_then(|selection| {
             let selecting = matches!(step, EngineStep::Act(intent)
                 if matches!(intent.action, ActionTag::EventChoice | ActionTag::EventFallbackConfirm));
@@ -538,6 +541,29 @@ impl RouteEvents {
         }
         if self.selected.is_some() {
             return self.continue_selection(ctx, cfg, view, layout);
+        }
+        if let Some(ordinal) = view.verified_fixed_choice {
+            return if view.other_transaction_pending || ctx.has_suspended {
+                RuleDecision::Idle
+            } else if !view.partial
+                && ordinal
+                    .checked_sub(1)
+                    .and_then(|index| view.options.get(index))
+                    .is_some_and(|option| option.available == Some(true))
+                && !self.rejected.contains(&ordinal)
+            {
+                self.review_retry = None;
+                self.select(
+                    ctx,
+                    view,
+                    layout,
+                    ordinal,
+                    SelectionKind::VerifiedFixed,
+                    None,
+                )
+            } else {
+                self.guard(ctx, cfg, view, "固定事件选项未核实推进")
+            };
         }
         if !cfg.enabled {
             let ordinal = view.fixed.unwrap_or(if layout == 3 { 2 } else { 1 });
@@ -1053,9 +1079,9 @@ impl RouteEvents {
                 LogicalPoint::new(FIXED_POINTS[layout - 1][index], 664)
             }
             SelectionKind::OpeningGlyph | SelectionKind::Preset => LogicalPoint::new(x, 575),
-            SelectionKind::Catalog | SelectionKind::OpeningNeutral => {
-                option.target.unwrap_or(LogicalPoint::new(x, 575))
-            }
+            SelectionKind::Catalog
+            | SelectionKind::OpeningNeutral
+            | SelectionKind::VerifiedFixed => option.target.unwrap_or(LogicalPoint::new(x, 575)),
         };
         if !target.in_bounds() || self.rejected.contains(&ordinal) {
             return RuleDecision::Idle;
@@ -1100,6 +1126,10 @@ impl RouteEvents {
             && selected.board == view.board
             && view.identity == EventIdentity::Verified
             && !view.partial;
+        let same_verified_fixed = selected.kind == SelectionKind::VerifiedFixed
+            && view.verified_fixed_choice == Some(selected.ordinal)
+            && view.selected_ordinal == Some(selected.ordinal)
+            && !view.partial;
         if selected.layout != layout
             || view.selected == SelectionProof::ChangedBoard && !same_catalog
         {
@@ -1141,7 +1171,7 @@ impl RouteEvents {
                 return RuleDecision::Idle;
             }
         }
-        if view.require_verified_options && !is_fixed && !same_catalog {
+        if view.require_verified_options && !is_fixed && !same_catalog && !same_verified_fixed {
             if elapsed >= 1_500 {
                 self.reject_selection();
             }
@@ -1608,6 +1638,50 @@ mod neutral_event_tests {
                 })
                 .collect(),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn verified_fixed_event_requires_the_same_board_and_selected_ordinal_to_confirm() {
+        let config = EventConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let initial = EventEvidence {
+            require_verified_options: true,
+            identity: EventIdentity::Ambiguous,
+            verified_fixed_choice: Some(3),
+            options: vec![
+                EventOption {
+                    available: Some(true),
+                    ..Default::default()
+                };
+                3
+            ],
+            ..Default::default()
+        };
+        for (proof, ordinal, should_confirm) in [
+            (Some(3), Some(3), true),
+            (None, Some(3), false),
+            (Some(3), Some(2), false),
+            (Some(3), None, false),
+        ] {
+            let mut events = RouteEvents::default();
+            let start = events.decide(&frame(PageId::Event, 1, 0), &config, &initial);
+            assert!(
+                matches!(start, RuleDecision::Offer(spec) if *spec.input_command() == InputCommand::Tap(LogicalPoint::new(975, 575)))
+            );
+            let selected = EventEvidence {
+                verified_fixed_choice: proof,
+                selected: SelectionProof::Selected,
+                selected_ordinal: ordinal,
+                ..initial.clone()
+            };
+            let next = events.decide(&frame(PageId::Event, 2, 600), &config, &selected);
+            assert_eq!(
+                matches!(next, RuleDecision::Offer(spec) if *spec.input_command() == InputCommand::Tap(LogicalPoint::new(975, 683))),
+                should_confirm
+            );
         }
     }
 

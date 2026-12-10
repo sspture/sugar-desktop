@@ -201,7 +201,6 @@ impl ItemCatalog {
         for (name, text) in &TEXT.mask_bodies {
             let text = TAGS
                 .replace_all(text, "")
-                .replace("若本回合自身主动生成过卡牌", "若本回合生成过卡牌")
                 .replace("{cal}10*#cs_ev_0_0#{/}", "#result_visible_cap#");
             let mut pattern = String::from("^");
             let mut end = 0;
@@ -221,6 +220,9 @@ impl ItemCatalog {
                 name.as_str().into(),
             ));
             let variant = match name.as_str() {
+                "生成后增伤" => {
+                    Some(pattern.replace("若本回合自身主动生成过卡牌", "若本回合生成过卡牌"))
+                }
                 "堆墓增伤" => Some(pattern.replace("己方攻击卡牌", "攻击卡牌")),
                 "弹药持续增伤" => Some(pattern.replace("己方弹药卡牌", "弹药卡牌")),
                 _ => None,
@@ -288,9 +290,21 @@ impl<'a> ItemReader<'a> {
     }
 
     pub(crate) fn shop_card(self, pixels: Pixels<'_>, area: Rect) -> Option<GoalName> {
-        let read = title_at(pixels, self.provider, area, true, false)?;
-        let ordinary = one(&self.catalog.card, &read);
-        let desire = one(&self.catalog.desire, &read);
+        if let Some(name) = title_at(pixels, self.provider, area, true, false)
+            .and_then(|read| self.lookup_shop_card(&read))
+        {
+            return Some(name);
+        }
+        let lines = self.shelf_title_lines(pixels, area, OcrSite::ShopCardTitle)?;
+        let [(_, name)] = lines.as_slice() else {
+            return None;
+        };
+        self.lookup_shop_card(name)
+    }
+
+    fn lookup_shop_card(self, read: &str) -> Option<GoalName> {
+        let ordinary = one(&self.catalog.card, read);
+        let desire = one(&self.catalog.desire, read);
         match (ordinary, desire) {
             (Some(card), None) | (None, Some(card)) => Some(card.clone()),
             (Some(a), Some(b)) if a == b => Some(a.clone()),
@@ -302,21 +316,67 @@ impl<'a> ItemReader<'a> {
         if let Some(gear) = self.read_gear(pixels, area, true) {
             return Some(gear.name);
         }
-        // Long equipment names wrap upwards on the shelf. Keep the retry inside
-        // the text band, away from the edges of the card, item icon and price.
         let band = Rect {
             x: area.x + 18,
             y: area.y - 13,
             w: area.w - 36,
             h: 43,
         };
+        if let Some(gear) = self.compact_shop_gear(pixels, band) {
+            return Some(gear.name.clone());
+        }
+        let lines = self.shelf_title_lines(pixels, area, OcrSite::ShopGearTitle)?;
+        let name = match lines.as_slice() {
+            [(_, name)] => name.clone(),
+            [(first_y, first), (last_y, last)] if last_y - first_y >= 12.0 => {
+                format!("{first}{last}")
+            }
+            _ => return None,
+        };
+        one(&self.catalog.gear, &name).map(|gear| gear.name.clone())
+    }
+
+    fn compact_shop_gear(self, pixels: Pixels<'_>, band: Rect) -> Option<&'a GearName> {
         let mut lines = entry_ocr::lines(pixels, self.provider, OcrSite::ShopGearTitle, band)?;
         if !(1..=2).contains(&lines.len()) || lines.iter().any(|line| line.rect.is_none()) {
             return None;
         }
         lines.sort_by(|a, b| a.rect.unwrap()[1].total_cmp(&b.rect.unwrap()[1]));
         let name = normalize(&lines.into_iter().map(|line| line.text).collect::<String>());
-        one(&self.catalog.gear, &name).map(|gear| gear.name.clone())
+        one(&self.catalog.gear, &name)
+    }
+
+    fn shelf_title_lines(
+        self,
+        pixels: Pixels<'_>,
+        area: Rect,
+        site: OcrSite,
+    ) -> Option<Vec<(f64, String)>> {
+        // Center on one shelf slot. The extra height preserves wrapped titles and
+        // gives the text detector room to separate letters from the artwork.
+        let band = Rect {
+            x: area.x - 17,
+            y: area.y - 24,
+            w: area.w + 34,
+            h: 61,
+        };
+        let rows = if site == OcrSite::ShopCardTitle {
+            7.0..=21.0
+        } else {
+            -8.0..=26.0
+        };
+        let mut lines = entry_ocr::lines(pixels, self.provider, site, band)?
+            .into_iter()
+            .filter_map(|line| {
+                let [left, top, right, bottom] = line.rect?;
+                let x = (left + right - f64::from(band.w)) / 2.0;
+                let y = (top + bottom) / 2.0 - 24.0;
+                (x.abs() <= 18.0 && rows.contains(&y) && (13.0..=31.0).contains(&(bottom - top)))
+                    .then(|| (y, normalize(&line.text)))
+            })
+            .collect::<Vec<_>>();
+        lines.sort_by(|a, b| a.0.total_cmp(&b.0));
+        Some(lines)
     }
 
     pub(crate) fn matches_gear_name(self, visible: &str, expected: &GearName) -> bool {
@@ -385,7 +445,7 @@ impl<'a> ItemReader<'a> {
         }
         // A wrap can leave just the final glyph and closing bracket on their own line.
         if !text.ends_with("发动后恢") {
-            return None;
+            return self.reread_mask_condition(pixels, area, &text);
         }
         let top = bottom.ceil() as i32 + 2;
         let tail = entry_ocr::line(
@@ -400,6 +460,45 @@ impl<'a> ItemReader<'a> {
             },
         )?;
         self.lookup_mask_body(&format!("{text}{}", prose(&tail)))
+    }
+
+    fn reread_mask_condition(self, pixels: Pixels<'_>, area: Rect, text: &str) -> Option<GoalName> {
+        if !text.contains("赋予的痛苦每有") {
+            return None;
+        }
+        // The first OCR pass already boxed this line. Keep the row isolated and
+        // give it the card's horizontal padding before running recognition again.
+        let mut lines = entry_ocr::lines(pixels, self.provider, OcrSite::ItemEffect, area)?
+            .into_iter()
+            .filter_map(|line| {
+                let bounds = line.rect?;
+                let word = prose(&line.text);
+                (word.contains("持有的") && word.ends_with("赋予的")).then_some((word, bounds))
+            });
+        let (word, [left, top, right, bottom]) = lines.next()?;
+        let y = top.floor() as i32;
+        let height = bottom.ceil() as i32 - y + 1;
+        if lines.next().is_some()
+            || text.matches(&word).count() != 1
+            || left < 6.0
+            || right > f64::from(area.w - 7)
+            || y < 0
+            || !(10..=28).contains(&height)
+            || y + height > area.h
+        {
+            return None;
+        }
+        let row = Rect {
+            x: area.x + 6,
+            y: area.y + y,
+            w: area.w - 13,
+            h: height,
+        };
+        let corrected = entry_ocr::line(pixels, self.provider, OcrSite::ItemTitle, row)?;
+        if prose(&corrected) != "目标持有的自身赋予的" {
+            return None;
+        }
+        self.lookup_mask_body(&text.replacen(&word, "目标持有的自身赋予的", 1))
     }
 
     fn lookup_mask_body(self, text: &str) -> Option<GoalName> {
@@ -701,7 +800,203 @@ fn effect_badge(word: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{FRAME_BYTES, OcrResult, RgbaFrame, Rotation, StubOcr};
+    use crate::{Crop, FRAME_BYTES, OcrResult, RgbaFrame, Rotation, StubOcr};
+
+    struct ReadsByCrop(Vec<(Rect, Vec<OcrLine>)>);
+
+    impl OcrProvider for ReadsByCrop {
+        fn recognize(&self, _: OcrSite, crop: Crop<'_>) -> Option<OcrResult> {
+            self.0
+                .iter()
+                .find(|(area, _)| *area == crop.rect())
+                .map(|(_, lines)| OcrResult::Text(lines.clone()))
+        }
+    }
+
+    fn boxed(text: &str, rect: [f64; 4]) -> OcrLine {
+        OcrLine {
+            text: text.into(),
+            rect: Some(rect),
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the installed national OCR catalog and local runtime ZIP"]
+    fn mask_body_matches_both_generation_phrasings() {
+        let assets = Assets::load_runtime(std::env::var_os("SUGAR_AUDIT_ASSETS").unwrap()).unwrap();
+        let catalog = ItemCatalog::new(&assets);
+        let stub = StubOcr::default();
+        let reader = ItemReader {
+            catalog: &catalog,
+            provider: &stub,
+        };
+        for condition in ["若本回合自身主动生成过卡牌", "若本回合生成过卡牌"]
+        {
+            let text = format!("伤害250%{condition}则伤害总量提升50%");
+            assert_eq!(
+                reader
+                    .lookup_mask_body(&text)
+                    .as_ref()
+                    .map(GoalName::as_str),
+                Some("生成后增伤")
+            );
+        }
+        assert!(
+            reader
+                .lookup_mask_body("伤害250%若上回合生成过卡牌则伤害总量提升50%")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn mask_body_rereads_the_damaged_line_but_requires_the_complete_effect() {
+        let frame = RgbaFrame::new(vec![0; FRAME_BYTES]).unwrap();
+        let pixels = frame.view(Rotation::Normal, None);
+        let area = Rect {
+            x: 917,
+            y: 409,
+            w: 240,
+            h: 140,
+        };
+        let row = Rect {
+            x: 923,
+            y: 462,
+            w: 227,
+            h: 24,
+        };
+        let catalog = ItemCatalog {
+            mask_body: vec![(
+                Regex::new(r"^伤害150%目标持有的自身赋予的痛苦每有1层即可使伤害量\+30%$").unwrap(),
+                "痛苦增伤".into(),
+            )],
+            ..Default::default()
+        };
+        for (last, expected) in [
+            ("即可使伤害量+30%", Some("痛苦增伤")),
+            ("即可使伤害量+3%", None),
+        ] {
+            let provider = ReadsByCrop(vec![
+                (
+                    area,
+                    vec![
+                        boxed("伤害150%", [73., 27.5, 171., 50.5]),
+                        boxed("标持有的身赋予的", [22.5, 53., 223.5, 76.]),
+                        boxed("痛苦每有1层，", [55., 78., 175.5, 100.5]),
+                        boxed(last, [33.5, 102.5, 211.5, 125.5]),
+                    ],
+                ),
+                (
+                    row,
+                    vec![OcrLine {
+                        text: "目标持有的自身赋予的".into(),
+                        rect: None,
+                    }],
+                ),
+            ]);
+            let reader = ItemReader {
+                catalog: &catalog,
+                provider: &provider,
+            };
+            assert_eq!(
+                reader
+                    .mask_body(pixels, area)
+                    .as_ref()
+                    .map(GoalName::as_str),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn shelf_card_reads_only_the_centered_text_line_and_rejects_conflicts() {
+        let frame = RgbaFrame::new(vec![0; FRAME_BYTES]).unwrap();
+        let pixels = frame.view(Rotation::Normal, None);
+        let title = Rect {
+            x: 54,
+            y: 464,
+            w: 182,
+            h: 31,
+        };
+        let wide = Rect {
+            x: 37,
+            y: 440,
+            w: 216,
+            h: 61,
+        };
+        let mut catalog = ItemCatalog::default();
+        register(&mut catalog.card, "本能共鸣", "本能共鸣".into());
+        register(&mut catalog.card, "压制", "压制".into());
+        let center = boxed("本能共鸣", [69., 26., 147., 49.]);
+        let off_center = boxed("压制", [22., 25., 79., 48.]);
+        let off_row = boxed("压制", [80., 0., 136., 17.]);
+        let ambiguous = boxed("压制", [90., 27., 126., 49.]);
+        for (lines, expected) in [
+            (
+                vec![center.clone(), off_center.clone(), off_row.clone()],
+                Some("本能共鸣"),
+            ),
+            (vec![off_center, off_row], None),
+            (vec![center, ambiguous], None),
+        ] {
+            let provider = ReadsByCrop(vec![(wide, lines)]);
+            let reader = ItemReader {
+                catalog: &catalog,
+                provider: &provider,
+            };
+            assert_eq!(
+                reader
+                    .shop_card(pixels, title)
+                    .as_ref()
+                    .map(GoalName::as_str),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn expanded_equipment_shelf_crop_reassembles_a_wrapped_title() {
+        let frame = RgbaFrame::new(vec![0; FRAME_BYTES]).unwrap();
+        let pixels = frame.view(Rotation::Normal, None);
+        let title = Rect {
+            x: 1054,
+            y: 464,
+            w: 182,
+            h: 31,
+        };
+        let wide = Rect {
+            x: 1037,
+            y: 440,
+            w: 216,
+            h: 61,
+        };
+        let mut catalog = ItemCatalog::default();
+        register(
+            &mut catalog.gear,
+            "未爆炸的等离子炸弹",
+            GearName {
+                name: "未爆炸的等离子炸弹".into(),
+                slot: GearSlot::Weapon,
+            },
+        );
+        let provider = ReadsByCrop(vec![(
+            wide,
+            vec![
+                boxed("炸弹", [83., 32., 124., 53.5]),
+                boxed("未爆炸的等离子", [39.5, 11., 168., 32.]),
+            ],
+        )]);
+        let reader = ItemReader {
+            catalog: &catalog,
+            provider: &provider,
+        };
+        assert_eq!(
+            reader
+                .shop_gear(pixels, title)
+                .as_ref()
+                .map(GoalName::as_str),
+            Some("未爆炸的等离子炸弹")
+        );
+    }
 
     #[test]
     fn names_require_the_whole_label_and_ambiguous_aliases_are_unread() {

@@ -11,9 +11,10 @@ use anyhow::{Context, Result, anyhow, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sugar_core::{
-    GoalKind, GoalName, GoalTarget, PageId,
+    EngineStep, GoalKind, GoalName, GoalTarget, InputCommand, PageId,
     codex_affixes::{AffixExclusions, AffixFamily},
     reward_cards::CardIdentity,
+    round::Round,
     settings::SettingsCatalog,
 };
 
@@ -224,8 +225,40 @@ pub(crate) fn run(input: &Path, output: &Path) -> Result<()> {
                 "affixes": rules.codex.season_affixes.as_ref().map(|block| block.visible.iter().map(|tag| (tag.family.name(),tag.tier)).collect::<Vec<_>>())})
             }
             PageId::Event => {
+                let fixed_choice = rules.route.event.verified_fixed_choice;
+                let fixed_action = if fixed_choice.is_some() {
+                    let mut round = Round::new(
+                        prepared.engine,
+                        prepared.rules.clone(),
+                        prepared.goals.clone(),
+                        0,
+                    );
+                    let mut snapshot = observed.diagnosis.frame;
+                    let mut last = None;
+                    let action = (0..6_000).step_by(250).find_map(|now| {
+                        let result = round.on_frame(now, snapshot, &rules).engine;
+                        snapshot.sequence += 1;
+                        if let EngineStep::Act(intent) = &result
+                            && intent.action == sugar_core::ActionTag::EventChoice
+                            && let InputCommand::Tap(point) = &intent.input
+                        {
+                            return Some(point.0);
+                        }
+                        last = Some(result);
+                        None
+                    });
+                    ensure!(
+                        action.is_some(),
+                        "no fixed event choice for {}: {last:?}",
+                        case.id
+                    );
+                    action
+                } else {
+                    None
+                };
                 json!({"identity":format!("{:?}",rules.route.event.identity),"event":rules.route.event.event_id.map(|id|id.as_str().to_owned()),
-                "options":rules.route.event.options.iter().map(|option|option.key.as_str()).collect::<Vec<_>>()})
+                "options":rules.route.event.options.iter().map(|option|option.key.as_str()).collect::<Vec<_>>(),
+                "verified_fixed_choice":fixed_choice,"fixed_action":fixed_action})
             }
             PageId::EquipmentRecipient => {
                 json!({"gear":rules.equipment.recipient.name.map(|name|name.as_str().to_owned()),"mark":format!("{:?}",rules.equipment.recipient.mark)})

@@ -277,6 +277,7 @@ struct MaskRefresh {
     offer: Option<GoalName>,
     counter: Option<MaskCounter>,
     seen: Option<(RefreshProof, u64, u64)>,
+    retried: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -849,8 +850,17 @@ impl PowerState {
         let mask = &view.mask;
         let name = mask.body_name.as_ref();
         if self.mask_refresh.is_none() && name.is_none() {
-            return self.mask_wait(ctx, cfg, Wait::MaskName);
+            if !self.wait(ctx, Wait::MaskName, true, 2_500, cfg.debug) {
+                return idle();
+            }
+            if cfg.collect_masks
+                || mask.refresh_available != Some(true)
+                || !matches!(mask.refresh_counter, Some(MaskCounter::Count(1..=3)))
+            {
+                return skip(SKIP);
+            }
         }
+        self.waits.remove(&Wait::MaskName);
         let point = mask
             .body_choice
             .unwrap_or_else(|| LogicalPoint::new([298, 668, 1038][actor_index(actor)], 335));
@@ -1025,6 +1035,11 @@ impl PowerState {
         offer: Option<GoalName>,
         mark: bool,
     ) -> RewardPlan {
+        let point = if mark {
+            LogicalPoint::new(1120, 481)
+        } else {
+            LogicalPoint::new(300, 669)
+        };
         let specific = offer.filter(|name| {
             !matches!(
                 name.as_str(),
@@ -1037,6 +1052,12 @@ impl PowerState {
             }
             let proof = if view.refresh_available == Some(false) {
                 Some(RefreshProof::Exhausted)
+            } else if !mark
+                && let (Some(MaskCounter::Count(before)), Some(after @ MaskCounter::Count(_))) =
+                    (refresh.counter, view.refresh_counter)
+            {
+                mask_counter_changed(MaskCounter::Count(before), after)
+                    .then_some(RefreshProof::Counter(after))
             } else if let (Some(before), Some(after)) = (&refresh.offer, &specific)
                 && before != after
             {
@@ -1076,14 +1097,26 @@ impl PowerState {
                 let age = ctx.now_ms.saturating_sub(refresh.sent_at);
                 let timeout = if mark { 5_500 } else { 3_000 };
                 if age < timeout
-                    || mark
-                        && age < timeout + 1_000
+                    || age < timeout + 1_000
                         && refresh
                             .seen
                             .as_ref()
                             .is_some_and(|(_, _, at)| ctx.now_ms.saturating_sub(*at) < 1_000)
                 {
                     return idle();
+                }
+                if !mark
+                    && !cfg.debug
+                    && !refresh.retried
+                    && view.refresh_available == Some(true)
+                    && matches!(refresh.counter, Some(MaskCounter::Count(1..=3)))
+                    && view.refresh_counter == refresh.counter
+                {
+                    refresh.retried = true;
+                    refresh.sent_at = ctx.now_ms;
+                    refresh.sequence = ctx.frame.sequence;
+                    refresh.seen = None;
+                    return tap(ActionTag::Navigate, point, Completion::SamePage);
                 }
                 return skip(SKIP);
             }
@@ -1100,12 +1133,8 @@ impl PowerState {
                     offer: specific,
                     counter: view.refresh_counter,
                     seen: None,
+                    retried: false,
                 });
-                let point = if mark {
-                    LogicalPoint::new(1120, 481)
-                } else {
-                    LogicalPoint::new(300, 669)
-                };
                 tap(ActionTag::Navigate, point, Completion::SamePage)
             }
         }

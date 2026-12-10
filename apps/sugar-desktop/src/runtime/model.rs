@@ -289,6 +289,9 @@ impl From<&EventDecision> for RuntimeEventDecision {
     fn from(event: &EventDecision) -> Self {
         let status = match (event.identity, event.title) {
             (EventIdentity::Verified, _) => "事件选项已核实",
+            (EventIdentity::Ambiguous, EventTitle::Verified) if event.name.is_some() => {
+                "已核实固定选项"
+            }
             (EventIdentity::Ambiguous, _) => "事件身份有歧义",
             (_, EventTitle::Collapsed) => "标题处于折叠状态",
             (EventIdentity::Pending, _) => "等待识别事件",
