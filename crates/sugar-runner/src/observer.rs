@@ -43,6 +43,9 @@ pub struct ObservedFrame {
 
 pub trait Observer: Send + 'static {
     fn prepare(&self, _config: &mut RoundConfig) {}
+    fn configure_vision(&mut self, _config: Config) {
+        self.clear();
+    }
     fn observe(
         &mut self,
         image: &RgbaFrame,
@@ -104,6 +107,10 @@ impl<P: OcrProvider> LiveObserver<P> {
     pub fn assets(&self) -> &Assets {
         &self.assets
     }
+
+    pub fn shared_assets(&self) -> Arc<Assets> {
+        Arc::clone(&self.assets)
+    }
 }
 
 impl LiveObserver<LocalOcr> {
@@ -129,6 +136,10 @@ impl LiveObserver<LocalOcr> {
 impl<P: OcrProvider + Send + 'static> Observer for LiveObserver<P> {
     fn prepare(&self, config: &mut RoundConfig) {
         self.recognizer.configure_round(config);
+    }
+
+    fn configure_vision(&mut self, config: Config) {
+        self.set_vision_config(config);
     }
 
     fn observe(

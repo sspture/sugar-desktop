@@ -652,6 +652,10 @@ async function control(action) {
   const receipt = snapshot?.receipt;
   let transactionId;
   if (action === "start") {
+    const flushSettings = byId("settings-frame").contentWindow?.flushSugarSettings;
+    if (flushSettings && !await flushSettings()) {
+      throw new Error("运行参数尚未保存，请在运行参数页修正输入或重试保存后再开始。");
+    }
     latestAction = null;
     renderDecision();
   } else if (action === "confirmResume" || action === "verifiedCancel") {
@@ -872,9 +876,9 @@ window.addEventListener("message", (event) => {
   if (event.data?.type === "sugar-profile-loaded") {
     runControlsLoaded = false;
     byId("advanced-run-fields").disabled = true;
-    announce(connection ? "存档已载入。新配置将在下次连接时使用。" : "存档已载入。");
+    announce(connection ? "存档已载入，下次开始运行时生效。" : "存档已载入。");
   } else if (event.data?.type === "sugar-settings-changed") {
-    if (connection) announce("运行参数已保存。新配置将在下次连接时使用。");
+    if (connection) announce("运行参数已保存，下次开始运行时生效。");
   }
 });
 

@@ -222,11 +222,31 @@ impl Round {
             self.control(now_ms, EngineEvent::Resume);
             return;
         }
-        let mut next = Self::with_engine(
-            self.engine.restart(now_ms),
-            self.config.clone(),
-            initial_goals.clone(),
-        );
+        self.reset_for_start(now_ms, None, self.config.clone(), initial_goals.clone());
+    }
+
+    pub fn restart_with_config(
+        &mut self,
+        now_ms: u64,
+        engine: EngineConfig,
+        config: RoundConfig,
+        goals: GoalLedger,
+    ) -> bool {
+        if self.engine.active_receipt_count() != 0 {
+            return false;
+        }
+        self.reset_for_start(now_ms, Some(engine), config, goals);
+        true
+    }
+
+    fn reset_for_start(
+        &mut self,
+        now_ms: u64,
+        engine: Option<EngineConfig>,
+        config: RoundConfig,
+        goals: GoalLedger,
+    ) {
+        let mut next = Self::with_engine(self.engine.restart(now_ms, engine), config, goals);
         next.next_transaction = self.next_transaction;
         *self = next;
     }

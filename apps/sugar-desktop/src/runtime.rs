@@ -13,6 +13,7 @@ use std::{
 };
 
 use serde_json::{Value, json};
+use sugar_assets::Assets;
 use sugar_core::{
     GoalLedger, RunMode, TransactionId, Watchdog,
     round::{Round, RoundConfig},
@@ -24,8 +25,8 @@ use sugar_driver::{
 };
 use sugar_ocr_onnx::{LocalOcr, ModelConfig};
 use sugar_runner::{
-    Control, Diagnosis, FrameTiming, LiveObserver, Observer, RunState, RunStatus, Runner,
-    TimingClock, TimingEvent,
+    Control, Diagnosis, FrameTiming, LiveObserver, Observer, RunConfiguration, RunState, RunStatus,
+    Runner, TimingClock, TimingEvent,
 };
 use sugar_vision::{Config, RgbaFrame};
 use tokio::{
@@ -58,6 +59,13 @@ struct Session {
     display: Arc<StdMutex<Display>>,
     preview: Arc<Mutex<Option<(Instant, Preview)>>>,
     worker: Worker,
+    start_settings: Option<StartSettings>,
+}
+
+struct StartSettings {
+    assets: Arc<Assets>,
+    active: SugarSettings,
+    complete_rounds: u16,
 }
 
 struct Display {
@@ -73,6 +81,7 @@ enum Worker {
     },
     Runner {
         control: mpsc::Sender<Control>,
+        start_config: watch::Sender<Option<Arc<RunConfiguration>>>,
         status: watch::Receiver<RunStatus>,
         runner: JoinHandle<Round>,
         monitor: JoinHandle<()>,
@@ -84,6 +93,7 @@ struct Prepared {
     engine: sugar_core::EngineConfig,
     rules: RoundConfig,
     goals: GoalLedger,
+    settings: SugarSettings,
 }
 
 impl RuntimeManager {
@@ -143,11 +153,7 @@ impl RuntimeManager {
                 .await
                 .map_err(|error| error.to_string())??;
         prepared.rules.disable_route_survey = !route_navigation;
-        let watchdog = if prepared.engine.mode == RunMode::Formal {
-            watchdog
-        } else {
-            WatchdogPolicy::Pause
-        };
+        let formal = prepared.engine.mode == RunMode::Formal;
         let mode = request.mode;
         let adb = request
             .adb_path
@@ -174,6 +180,11 @@ impl RuntimeManager {
                 if mode == ConnectionMode::InputEnabled && serial.is_some() {
                     driver = driver.with_adb(&adb).map_err(display_driver_error)?;
                 }
+                let watchdog = if formal || serial.is_some() {
+                    watchdog
+                } else {
+                    WatchdogPolicy::Pause
+                };
                 let restart = restart_for(mode, watchdog, adb, serial)?;
                 self.attach(driver, prepared, mode, Some(request.source), restart)
                     .await?
@@ -220,6 +231,11 @@ impl RuntimeManager {
         restart: Option<RestartGame>,
     ) -> Result<Session, String> {
         let mut driver = TimedDriver::new(driver, DRIVER_TIMEOUT);
+        let start_settings = (mode == ConnectionMode::InputEnabled).then(|| StartSettings {
+            assets: prepared.observer.shared_assets(),
+            active: prepared.settings.clone(),
+            complete_rounds: prepared.rules.entry.complete_rounds,
+        });
         let clock = TimingClock::new();
         let started = Instant::now();
         let first = driver.capture_rgba().await.map_err(display_driver_error)?;
@@ -264,6 +280,7 @@ impl RuntimeManager {
                     engine,
                     rules,
                     goals,
+                    ..
                 } = prepared;
                 let round = Round::new(engine, rules, goals, 0);
                 let (runner, channels) = Runner::new(driver, observer, round);
@@ -273,7 +290,7 @@ impl RuntimeManager {
                     .with_player_diagnostics();
                 if let Some(restart) = restart {
                     let events = self.events.clone();
-                    runner = runner.with_recovery(move |intent| {
+                    runner = runner.with_formal_recovery(move |intent| {
                         restart.restart(intent.reason, events.clone())
                     });
                 }
@@ -285,6 +302,7 @@ impl RuntimeManager {
                 ));
                 Worker::Runner {
                     control: channels.control,
+                    start_config: channels.start_config,
                     status: channels.status,
                     runner: tokio::spawn(runner.run()),
                     monitor,
@@ -296,6 +314,7 @@ impl RuntimeManager {
             display,
             preview: Arc::new(Mutex::new(None)),
             worker,
+            start_settings,
         })
     }
 
@@ -400,19 +419,59 @@ impl RuntimeManager {
         Ok(saved)
     }
 
-    pub async fn control(&self, request: ControlRequest) -> Result<(), String> {
+    pub async fn control(
+        &self,
+        request: ControlRequest,
+        local: Option<Arc<crate::settings::LocalSettings>>,
+    ) -> Result<(), String> {
         let mut active = self.session.lock().await;
         let session = active.as_mut().ok_or("尚未连接设备。")?;
         if session.mode != ConnectionMode::InputEnabled || self.review_mode {
             return Err("只读连接不允许启动或控制游戏。".into());
         }
         let Worker::Runner {
-            control, status, ..
+            control,
+            start_config,
+            status,
+            ..
         } = &mut session.worker
         else {
             return Err("当前连接没有运行控制。".into());
         };
         let command = plan_control(&status.borrow(), &request)?;
+        let mut applied_settings = None;
+        let mut applied_run = Value::Null;
+        if command == Control::Start
+            && let (Some(local), Some(saved)) = (local, session.start_settings.as_ref())
+        {
+            let assets = Arc::clone(&saved.assets);
+            let old = saved.active.clone();
+            let complete_rounds = saved.complete_rounds;
+            let changed = tokio::task::spawn_blocking(move || {
+                let latest = local.active(&assets)?;
+                if latest == old {
+                    return Ok(None);
+                }
+                let config = compile_run(&assets, &latest, complete_rounds)?;
+                Ok::<_, String>(Some((latest, Arc::new(config))))
+            })
+            .await
+            .map_err(|error| error.to_string())??;
+            if let Some((settings, config)) = changed {
+                if status.borrow().pending.is_empty() {
+                    start_config
+                        .send(Some(Arc::clone(&config)))
+                        .map_err(|_| "运行会话已结束。")?;
+                    applied_settings = Some((settings, config));
+                } else {
+                    self.events.emit(RuntimeEvent::new(
+                        "control",
+                        "先按原参数处理待核交易，新参数将在下一次开始时载入",
+                        Value::Null,
+                    ));
+                }
+            }
+        }
         if command == Control::StopRun {
             stop_runner(control, status, true).await?;
             let stopped = status.borrow().clone();
@@ -422,7 +481,22 @@ impl RuntimeManager {
                 .send(command)
                 .await
                 .map_err(|_| "运行会话已结束。")?;
-            if let Control::VerifiedCancel(id) = command {
+            if let Some((settings, config)) = applied_settings {
+                await_status(status, |view| view.state == RunState::Running).await?;
+                if let Some(saved) = session.start_settings.as_mut() {
+                    saved.active = settings;
+                }
+                let mut display = lock(&session.display);
+                display.snapshot.use_runner(&status.borrow());
+                display.snapshot.engine_mode = Some(format!("{:?}", config.engine.mode));
+                display.snapshot.capture_cadence = Some(format!("{:?}", config.engine.performance));
+                display.snapshot.delay_multiplier = Some(config.engine.delay_multiplier);
+                applied_run = json!({
+                    "chapter": format!("{:?}", config.rules.entry.chapter),
+                    "targetMap": format!("{:?}", config.rules.codex.target),
+                    "season": config.vision.season,
+                });
+            } else if let Control::VerifiedCancel(id) = command {
                 await_status(status, |view| {
                     !view.pending.iter().any(|pending| pending.transaction == id)
                 })
@@ -435,6 +509,7 @@ impl RuntimeManager {
             json!({
                 "command": format!("{:?}", request.action),
                 "transactionId": request.transaction_id,
+                "appliedRunSettings": applied_run,
             }),
         );
         lock(&session.display).history.event(&event);
@@ -492,6 +567,7 @@ impl RuntimeManager {
                 status,
                 runner,
                 monitor,
+                ..
             } => {
                 stop_runner(control, status, false).await?;
                 finish_task(runner).await?;
@@ -587,27 +663,43 @@ fn prepare(
     let mut observer = LiveObserver::load_local(&assets, Config::default(), models.as_ref())
         .map_err(|error| format!("无法加载运行资源 {} {error}", assets.display()))?
         .with_route_survey();
-    let catalog = SettingsCatalog::new(observer.assets()).map_err(|error| error.to_string())?;
+    let mut compiled = compile_run(observer.assets(), &settings, complete_rounds)?;
+    observer.set_vision_config(compiled.vision);
+    observer.prepare(&mut compiled.rules);
+    Ok(Prepared {
+        observer,
+        engine: compiled.engine,
+        rules: compiled.rules,
+        goals: compiled.goals,
+        settings,
+    })
+}
+
+fn compile_run(
+    assets: &Assets,
+    settings: &SugarSettings,
+    complete_rounds: u16,
+) -> Result<RunConfiguration, String> {
+    let catalog = SettingsCatalog::new(assets).map_err(|error| error.to_string())?;
     let mut compiled = settings
         .compile(&catalog, false)
         .map_err(|error| error.to_string())?;
     compiled.round.entry.complete_rounds = complete_rounds;
-    observer.set_vision_config(Config {
+    let vision = Config {
         locale: Some(compiled.locale.code().into()),
         season: compiled.effective_season.map(i64::from),
         farming_mode: true,
         region: 0,
-    });
+    };
     // The desktop recovery setting governs formal mode; the legacy toggle still applies to debug.
     if compiled.engine.mode == RunMode::Formal || compiled.engine.watchdog != Watchdog::Disabled {
         compiled.engine.watchdog = Watchdog::Recover;
     }
-    observer.prepare(&mut compiled.round);
-    Ok(Prepared {
-        observer,
+    Ok(RunConfiguration {
         engine: compiled.engine,
         rules: compiled.round,
         goals: GoalLedger::new(compiled.goals),
+        vision,
     })
 }
 

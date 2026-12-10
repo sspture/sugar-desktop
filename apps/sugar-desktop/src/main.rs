@@ -128,7 +128,10 @@ async fn runtime_control(
     state: State<'_, DesktopState>,
     request: ControlRequest,
 ) -> Result<Value, String> {
-    state.runtime.control(request).await?;
+    state
+        .runtime
+        .control(request, Some(Arc::clone(&state.settings)))
+        .await?;
     serialize(state.runtime.snapshot().await)
 }
 

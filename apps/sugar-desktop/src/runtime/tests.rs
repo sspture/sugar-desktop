@@ -366,18 +366,23 @@ async fn verified_cancel_routes_to_session_then_clears_monitor_warning() {
         mode: ConnectionMode::InputEnabled,
         display,
         preview: Arc::new(Mutex::new(None)),
+        start_settings: None,
         worker: Worker::Runner {
             control,
+            start_config: watch::channel(None).0,
             status,
             runner,
             monitor,
         },
     });
     manager
-        .control(ControlRequest {
-            action: ControlAction::VerifiedCancel,
-            transaction_id: Some("87".into()),
-        })
+        .control(
+            ControlRequest {
+                action: ControlAction::VerifiedCancel,
+                transaction_id: Some("87".into()),
+            },
+            None,
+        )
         .await
         .unwrap();
     // Wait for the monitor to publish the cancellation event from the runner.
@@ -409,14 +414,22 @@ struct CaptureOnly {
 }
 
 #[tokio::test]
-#[ignore = "requires local replay resources and catalogs"]
-async fn stop_keeps_the_same_device_session_ready_to_start_again() {
-    let assets_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.baseline/ascript/res/runtime-data.zip");
+#[ignore = "requires a local runtime ZIP and recognition catalogs"]
+async fn start_uses_saved_script_and_stop_keeps_the_same_device_session() {
+    use sugar_core::{codex_entry::CodexTarget, entry::Chapter, seasons::Season};
+
+    let assets_path = PathBuf::from(
+        std::env::var_os("SUGAR_REPLAY_RUNTIME")
+            .expect("set SUGAR_REPLAY_RUNTIME to a local runtime ZIP"),
+    );
     let assets = sugar_assets::Assets::load_runtime(&assets_path).unwrap();
     let settings = SugarSettings::defaults(&SettingsCatalog::new(&assets).unwrap()).unwrap();
-    let prepared = prepare(assets_path, settings, None, 0).unwrap();
     let temp = tempfile::tempdir().unwrap();
+    let local = Arc::new(crate::settings::LocalSettings::new(
+        temp.path().join("settings"),
+    ));
+    let mut edit: Value = serde_json::from_slice(&settings.encode_active().unwrap()).unwrap();
+    let prepared = prepare(assets_path, settings, None, 0).unwrap();
     let manager = RuntimeManager::for_mode(temp.path().join("logs"), false);
     let frame = RgbaFrame::from_capture(vec![0; 1280 * 720 * 4], 1280, 720).unwrap();
     let driver = sugar_driver::ReplayDriver::new(vec![frame; 24], None).with_simulated_delivery([]);
@@ -433,27 +446,62 @@ async fn stop_keeps_the_same_device_session_ready_to_start_again() {
         action,
         transaction_id: None,
     };
+    edit["values"]["c22"] = json!(1);
+    edit["values"]["c23"] = json!(0);
+    edit["values"]["c40"] = json!(8);
+    edit["values"]["c42"] = json!(3);
+    edit["runOptions"]["eventCopyGoal"] = json!(1);
+    local.action(&assets, "save_script", edit.clone()).unwrap();
     manager
-        .control(request(ControlAction::Start))
+        .control(request(ControlAction::Start), Some(Arc::clone(&local)))
         .await
         .unwrap();
     await_status(&mut status, |view| view.state == RunState::Running)
         .await
         .unwrap();
-    manager.control(request(ControlAction::Stop)).await.unwrap();
+    assert_eq!(status.borrow().quotas.copy, 1);
+    manager
+        .control(request(ControlAction::Stop), None)
+        .await
+        .unwrap();
     assert_eq!(status.borrow().state, RunState::Idle);
     assert_eq!(
         manager.snapshot().await.mode,
         Some(ConnectionMode::InputEnabled)
     );
+    manager.route_navigation(false).await.unwrap();
+    edit["values"]["c40"] = json!(9);
+    edit["values"]["c42"] = json!(4);
+    edit["runOptions"]["eventCopyGoal"] = json!(2);
+    local.action(&assets, "save_script", edit).unwrap();
     manager
-        .control(request(ControlAction::Start))
+        .control(request(ControlAction::Start), Some(local))
         .await
         .unwrap();
     await_status(&mut status, |view| view.state == RunState::Running)
         .await
         .unwrap();
-    manager.control(request(ControlAction::Stop)).await.unwrap();
+    assert_eq!(status.borrow().quotas.copy, 2);
+    assert!(!status.borrow().route_navigation);
+    manager
+        .control(request(ControlAction::Stop), None)
+        .await
+        .unwrap();
+    {
+        let mut active = manager.session.lock().await;
+        let Worker::Runner {
+            control, runner, ..
+        } = &mut active.as_mut().unwrap().worker
+        else {
+            panic!("expected the same runner");
+        };
+        control.send(Control::Stop).await.unwrap();
+        let round = runner.await.unwrap();
+        assert_eq!(round.config.entry.chapter, Chapter::Zero);
+        assert_eq!(round.config.codex.target, CodexTarget::Map(9));
+        assert_eq!(round.config.season.season, Season::S4);
+        *active = None;
+    }
     manager.disconnect().await.unwrap();
     assert_eq!(manager.snapshot().await.mode, None);
 }
@@ -686,10 +734,13 @@ async fn preview_connection_never_constructs_a_runner_and_saves_original_pixels(
     *manager.session.lock().await = Some(session);
     assert!(
         manager
-            .control(ControlRequest {
-                action: ControlAction::Start,
-                transaction_id: None
-            })
+            .control(
+                ControlRequest {
+                    action: ControlAction::Start,
+                    transaction_id: None,
+                },
+                None,
+            )
             .await
             .is_err()
     );

@@ -401,8 +401,8 @@ impl Engine {
         self.config.mode
     }
 
-    pub(crate) fn restart(&self, now_ms: u64) -> Self {
-        let mut engine = Self::new(self.config, now_ms);
+    pub(crate) fn restart(&self, now_ms: u64, config: Option<EngineConfig>) -> Self {
+        let mut engine = Self::new(config.unwrap_or(self.config), now_ms);
         engine.attempt_counter = self.attempt_counter;
         engine
     }

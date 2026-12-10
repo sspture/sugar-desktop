@@ -1,15 +1,15 @@
 use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
 use sugar_core::{
-    ActionIntent, ActionTag, AttemptId, DeliveryReport, EngineEvent, EngineStep, EventQuotas,
-    FrameQuality, FrameSnapshot, GoalStatus, InputCommand, PageId, PauseReason, ReceiptEvidence,
-    Recovery, RecoveryIntent, Rotation, RunMode, TransactionId,
-    round::{Round, RoundObservation, RoundStep},
+    ActionIntent, ActionTag, AttemptId, DeliveryReport, EngineConfig, EngineEvent, EngineStep,
+    EventQuotas, FrameQuality, FrameSnapshot, GoalLedger, GoalStatus, InputCommand, PageId,
+    PauseReason, ReceiptEvidence, Recovery, RecoveryIntent, Rotation, RunMode, TransactionId,
+    round::{Round, RoundConfig, RoundObservation, RoundStep},
 };
 use sugar_driver::{
     Delivery, DeviceDriver, DriverError, DriverResult, Point, Swipe, TimedDriver, to_physical,
 };
-use sugar_vision::RgbaFrame;
+use sugar_vision::{Config, RgbaFrame};
 use tokio::{
     sync::{broadcast, mpsc, oneshot, watch},
     time::{Instant, sleep_until, timeout_at},
@@ -123,6 +123,15 @@ pub struct RunnerChannels {
     pub control: mpsc::Sender<Control>,
     pub status: watch::Receiver<RunStatus>,
     pub events: broadcast::Receiver<RunEvent>,
+    /// Latest configuration to consume on Start, while keeping the same device session.
+    pub start_config: watch::Sender<Option<Arc<RunConfiguration>>>,
+}
+
+pub struct RunConfiguration {
+    pub engine: EngineConfig,
+    pub rules: RoundConfig,
+    pub goals: GoalLedger,
+    pub vision: Config,
 }
 
 pub type RecoveryFuture = Pin<Box<dyn Future<Output = bool> + Send>>;
@@ -142,12 +151,15 @@ impl<D: DeviceDriver, O: Observer> Runner<D, O> {
         let (status, status_rx) =
             watch::channel(status_from(&round, RunState::Idle, None, None, None, None));
         let (reader, requests) = mpsc::channel(1);
+        let (start_config_tx, start_config) = watch::channel(None);
         let now_base = round.engine.now_ms();
         let actor = Actor {
             driver,
             initial_goals: round.goals.clone(),
+            observation_config: Arc::new(round.config.clone()),
             round,
             control,
+            start_config,
             status,
             events,
             started: Instant::now(),
@@ -159,6 +171,7 @@ impl<D: DeviceDriver, O: Observer> Runner<D, O> {
             frame_ms: None,
             captured_at: None,
             recover: None,
+            formal_recovery_only: false,
             pause: None,
             sequence: 0,
             reader,
@@ -176,6 +189,7 @@ impl<D: DeviceDriver, O: Observer> Runner<D, O> {
                 control: control_tx,
                 status: status_rx,
                 events: event_rx,
+                start_config: start_config_tx,
             },
         )
     }
@@ -206,6 +220,14 @@ impl<D: DeviceDriver, O: Observer> Runner<D, O> {
         self
     }
 
+    pub fn with_formal_recovery(
+        mut self,
+        recover: impl Fn(RecoveryIntent) -> RecoveryFuture + Send + Sync + 'static,
+    ) -> Self {
+        self.actor.formal_recovery_only = true;
+        self.with_recovery(recover)
+    }
+
     pub async fn run(self) -> Round {
         let Self {
             mut actor,
@@ -223,6 +245,10 @@ impl<D: DeviceDriver, O: Observer> Runner<D, O> {
 
 enum ObserveRequest {
     Clear,
+    Configure {
+        config: Arc<RunConfiguration>,
+        ready: oneshot::Sender<RoundConfig>,
+    },
     Read {
         image: RgbaFrame,
         sequence: u64,
@@ -243,6 +269,12 @@ fn serve_observations<O: Observer>(mut observer: O, mut requests: mpsc::Receiver
     while let Some(request) = requests.blocking_recv() {
         match request {
             ObserveRequest::Clear => observer.clear(),
+            ObserveRequest::Configure { config, ready } => {
+                let mut rules = config.rules.clone();
+                observer.prepare(&mut rules);
+                observer.configure_vision(config.vision.clone());
+                let _ = ready.send(rules);
+            }
             ObserveRequest::Read {
                 image,
                 sequence,
@@ -269,8 +301,10 @@ fn serve_observations<O: Observer>(mut observer: O, mut requests: mpsc::Receiver
 struct Actor<D> {
     driver: TimedDriver<D>,
     initial_goals: sugar_core::GoalLedger,
+    observation_config: Arc<RoundConfig>,
     round: Round,
     control: mpsc::Receiver<Control>,
+    start_config: watch::Receiver<Option<Arc<RunConfiguration>>>,
     status: watch::Sender<RunStatus>,
     events: broadcast::Sender<RunEvent>,
     started: Instant,
@@ -282,6 +316,7 @@ struct Actor<D> {
     frame_ms: Option<f64>,
     captured_at: Option<Instant>,
     recover: Option<RecoveryHandler>,
+    formal_recovery_only: bool,
     pause: Option<PauseReason>,
     sequence: u64,
     reader: mpsc::Sender<ObserveRequest>,
@@ -342,7 +377,18 @@ impl<D: DeviceDriver> Actor<D> {
     async fn command(&mut self, control: Control) {
         match control {
             Control::Start if self.state == RunState::Idle => {
-                if self.restart_on_start {
+                let config = self
+                    .start_config
+                    .has_changed()
+                    .unwrap_or(false)
+                    .then(|| self.start_config.borrow_and_update().clone())
+                    .flatten();
+                if let Some(config) = config {
+                    if !self.configure_start(config).await {
+                        return;
+                    }
+                    self.restart_on_start = false;
+                } else if self.restart_on_start {
                     self.round.restart(self.now(), &self.initial_goals);
                     let _ = self.reader.try_send(ObserveRequest::Clear);
                     self.restart_on_start = false;
@@ -405,8 +451,38 @@ impl<D: DeviceDriver> Actor<D> {
         self.publish();
     }
 
+    async fn configure_start(&mut self, config: Arc<RunConfiguration>) -> bool {
+        if self.round.engine.active_receipt_count() != 0 {
+            return false;
+        }
+        let (ready, configured) = oneshot::channel();
+        let request = ObserveRequest::Configure {
+            config: Arc::clone(&config),
+            ready,
+        };
+        if self.reader.send(request).await.is_err() {
+            return false;
+        }
+        let Ok(mut rules) = configured.await else {
+            return false;
+        };
+        rules.disable_route_survey = self.round.config.disable_route_survey;
+        if !self
+            .round
+            .restart_with_config(self.now(), config.engine, rules, config.goals.clone())
+        {
+            return false;
+        }
+        self.initial_goals = config.goals.clone();
+        self.observation_config = Arc::new(self.round.config.clone());
+        self.diagnosis = None;
+        self.image = None;
+        self.frame_ms = None;
+        self.captured_at = None;
+        true
+    }
+
     async fn run(&mut self) {
-        let mut config = Arc::new(self.round.config.clone());
         let mut due = Instant::now();
         while self.state != RunState::Stopped {
             let refresh_only = self.state != RunState::Running;
@@ -461,13 +537,10 @@ impl<D: DeviceDriver> Actor<D> {
                 timing.sequence = Some(sequence);
             }
             let (done, observed) = oneshot::channel();
-            if config.disable_route_survey != self.round.config.disable_route_survey {
-                config = Arc::new(self.round.config.clone());
-            }
             let request = ObserveRequest::Read {
                 image: image.clone(),
                 sequence,
-                config: Arc::clone(&config),
+                config: Arc::clone(&self.observation_config),
                 goals: Arc::clone(&self.status.borrow().ledger),
                 gold_focus: self.round.routes.safety.gold_focus(),
                 done,
@@ -706,10 +779,9 @@ impl<D: DeviceDriver> Actor<D> {
 
     async fn recover(&mut self, intent: RecoveryIntent, ticket: AttemptId) {
         let formal = self.round.engine.mode() == RunMode::Formal;
-        let handler = self
-            .recover
-            .clone()
-            .filter(|_| formal || self.round.engine.active_receipt_count() == 0);
+        let handler = self.recover.clone().filter(|_| {
+            formal || !self.formal_recovery_only && self.round.engine.active_receipt_count() == 0
+        });
         let has_handler = handler.is_some();
         let mut interrupted = None;
         let success = if let Some(handler) = handler {
@@ -927,6 +999,7 @@ impl<D: DeviceDriver> Actor<D> {
 
     fn set_route_navigation(&mut self, enabled: bool) {
         self.round.set_route_navigation(enabled);
+        self.observation_config = Arc::new(self.round.config.clone());
         if let Some(trace) = &mut self.route_trace {
             trace.clear();
         }
