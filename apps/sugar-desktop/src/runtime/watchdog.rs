@@ -27,7 +27,10 @@ impl RestartGame {
     pub fn restart(&self, reason: Recovery, events: EventSink) -> RecoveryFuture {
         let target = self.clone();
         Box::pin(async move {
-            if !matches!(reason, Recovery::Watchdog | Recovery::StaticUnknown) {
+            if !matches!(
+                reason,
+                Recovery::Watchdog | Recovery::StaticUnknown | Recovery::RepeatedPageLoop
+            ) {
                 return false;
             }
             match target.restart_checked().await {

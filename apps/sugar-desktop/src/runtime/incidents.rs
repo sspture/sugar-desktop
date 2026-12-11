@@ -125,6 +125,14 @@ impl Record {
     fn event_sample(&self) -> bool {
         self.first_details.get("kind").and_then(Value::as_str) == Some("eventSample")
     }
+
+    fn is_normal_event_sample(&self) -> bool {
+        self.event_sample()
+            && matches!(
+                self.first_details.get("sample").and_then(Value::as_str),
+                Some("foldedTitle" | "confirmation")
+            )
+    }
 }
 
 impl Store {
@@ -187,7 +195,7 @@ impl Store {
     pub(crate) fn list(&self) -> Result<Value> {
         let entries: Vec<_> = if self.directory.is_dir() {
             let _guard = self.lock()?;
-            self.records()?.into_iter().map(|record| json!({
+            self.records()?.into_iter().filter(|record| !record.is_normal_event_sample()).map(|record| json!({
                 "id": record.id, "title": record.title, "count": record.count,
                 "firstAt": record.first_at, "lastAt": record.last_at, "imageCount": record.image_count,
             })).collect()
@@ -339,6 +347,102 @@ fn frame_name(index: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loop_archive_preserves_page_pixels_and_ocr_and_deduplicates_repeats() {
+        use sugar_core::{FrameSnapshot, PageId};
+        use sugar_runner::{Diagnosis, IncidentFrame};
+        use sugar_vision::{FRAME_BYTES, RgbaFrame};
+
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::new(temp.path().into());
+        let incident = Arc::new(DiagnosticIncident {
+            key: "S4:repeatedPageLoop:a:b".into(),
+            title: "页面反复往返，已触发脱困".into(),
+            details: json!({"kind": "repeatedPageLoop"}),
+            frames: [
+                (PageId::CardOffer, "卡牌奖励"),
+                (PageId::Confirmation, "确定要跳过吗？"),
+                (PageId::CardOffer, "卡牌奖励"),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(index, (page, text))| {
+                let marker = index as u8 + 1;
+                let mut pixels = vec![0; FRAME_BYTES];
+                pixels[0] = marker;
+                IncidentFrame {
+                    image: RgbaFrame::new(pixels).unwrap(),
+                    diagnosis: Arc::new(Diagnosis {
+                        frame: FrameSnapshot::known(u64::from(marker), page),
+                        source_size: [1280, 720],
+                        proof: None,
+                        missing: Vec::new(),
+                        input_rotation: None,
+                        ocr_available: true,
+                        evidence: Some(Arc::new(json!({"ocrLines": [text]}))),
+                        last_decision: None,
+                        timing: None,
+                    }),
+                }
+            })
+            .collect(),
+        });
+        let first = Evidence::Scene(Arc::clone(&incident))
+            .archive(&store, 10, json!({"test": "first"}))
+            .unwrap();
+        assert_eq!(first.image_count, 3);
+        let second = Evidence::Scene(incident)
+            .archive(&store, 11, json!({"test": "repeat"}))
+            .unwrap();
+        assert_eq!(second.id, first.id);
+        assert_eq!(second.count, 2);
+        assert_eq!(store.records().unwrap().len(), 1);
+        let path = store.directory.join(&first.id);
+        for index in 0..3 {
+            let description: Value =
+                serde_json::from_reader(File::open(path.join(frame_name(index))).unwrap()).unwrap();
+            let expected_text = if index == 1 {
+                "确定要跳过吗？"
+            } else {
+                "卡牌奖励"
+            };
+            assert_eq!(description["evidence"]["ocrLines"], json!([expected_text]));
+            let pixels = image::open(path.join(image_name(index)))
+                .unwrap()
+                .into_rgba8();
+            assert_eq!(pixels.get_pixel(0, 0).0, [index as u8 + 1, 0, 0, 0]);
+        }
+        let timeline: Value =
+            serde_json::from_reader(File::open(path.join("timeline.json")).unwrap()).unwrap();
+        assert_eq!(timeline["test"], "first");
+    }
+
+    #[test]
+    fn history_hides_old_normal_event_samples_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::new(temp.path().into());
+        for sample in ["foldedTitle", "confirmation", "missedText"] {
+            store
+                .record(
+                    sample,
+                    sample,
+                    1,
+                    json!({"kind": "eventSample", "sample": sample}),
+                    |_| Ok(0),
+                )
+                .unwrap();
+        }
+        store
+            .record("stuck", "卡点", 2, json!({}), |_| Ok(0))
+            .unwrap();
+        let list = store.list().unwrap();
+        let entries = list.as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["title"], "卡点");
+        assert_eq!(entries[1]["title"], "missedText");
+        assert_eq!(store.records().unwrap().len(), 4);
+    }
 
     #[test]
     fn event_samples_have_a_separate_retention_budget_from_failures() {

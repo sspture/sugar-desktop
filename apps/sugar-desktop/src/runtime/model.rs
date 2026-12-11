@@ -47,6 +47,7 @@ pub struct ConnectRequest {
 pub enum WatchdogPolicy {
     Pause,
     #[default]
+    RestartRound,
     AdbRestart,
 }
 
@@ -167,6 +168,7 @@ fn action_label(action: ActionTag) -> &'static str {
         TunnelNode => "选择隧道节点",
         TunnelRecord => "记录隧道路线",
         StoryContinue => "继续剧情",
+        StorySafeTap => "剧情未推进，补点继续箭头",
         TeamModeSwitch => "切换编队模式",
         TeamEnter => "确认编队",
         CodexEnter => "进入零式探索",
@@ -507,6 +509,7 @@ impl RuntimeDecision {
             EngineStep::Recover(intent) => match intent.reason {
                 Recovery::ClearRecognition | Recovery::RecheckFrame => "重新检查画面",
                 Recovery::StaticUnknown | Recovery::Watchdog => "尝试恢复流程",
+                Recovery::RepeatedPageLoop => "检测到页面反复往返，尝试脱困",
             },
         };
         Self {
@@ -941,12 +944,19 @@ impl RuntimeEvent {
                 json!(PendingReceipt::from(evidence)),
             ),
             RunEvent::Decision(EngineStep::Recover(intent), event, _)
-                if matches!(intent.reason, Recovery::Watchdog | Recovery::StaticUnknown) =>
+                if matches!(
+                    intent.reason,
+                    Recovery::Watchdog | Recovery::StaticUnknown | Recovery::RepeatedPageLoop
+                ) =>
             {
                 let event_reason = event.as_ref().and_then(|event| event.recovery_reason);
                 (
                     "watchdog",
-                    event_reason.unwrap_or("检测到流程停滞").into(),
+                    if intent.reason == Recovery::RepeatedPageLoop {
+                        "检测到页面反复往返，尝试脱困".into()
+                    } else {
+                        event_reason.unwrap_or("检测到流程停滞").into()
+                    },
                     json!({"reason": format!("{:?}", intent.reason), "eventReason": event_reason}),
                 )
             }

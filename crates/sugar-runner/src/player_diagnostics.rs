@@ -9,8 +9,8 @@ use std::{
 use serde_json::{Value, json};
 use sugar_core::{
     ActionTag, AttemptId, BoardFingerprint, DeliveryReport, EngineStep, GoalName, InputCommand,
-    LogicalPoint, PageId, PageVisit, PauseReason, Recovery, RecoveryIntent, WaitReason,
-    is_interrupt_page,
+    LogicalPoint, PageId, PageLoopEvidence, PageVisit, PauseReason, Recovery, RecoveryIntent,
+    WaitReason, is_interrupt_page,
     round::RoundObservation,
     route_events::{EventEvidence, EventIdentity, EventReviewIssue, EventTitle, SelectionProof},
     route_shop::RefreshPrice,
@@ -81,6 +81,7 @@ pub(crate) struct IncidentTrace {
     event_samples: EventSamples,
     sent: Option<FailedAction>,
     delivery_error: Option<FailedAction>,
+    loop_frames: Vec<IncidentFrame>,
 }
 
 struct StagedAction {
@@ -165,24 +166,18 @@ struct UnreadEvent {
 enum EventSample {
     MissedText,
     ConflictingRecognition,
-    FoldedTitle,
     OptionVariant,
-    Confirmation,
 }
 
 impl EventSample {
     fn read(event: &EventEvidence) -> Option<Self> {
-        if !event.partial
-            && event.selected == SelectionProof::Selected
-            && event.selected_ordinal.is_some()
+        if event.selected == SelectionProof::Selected
+            || event.title == EventTitle::Collapsed
+            || event.title_folded
         {
-            return Some(Self::Confirmation);
+            return None;
         }
-        let review = event.text_review.as_ref();
-        if event.title == EventTitle::Collapsed || event.title_folded {
-            return Some(Self::FoldedTitle);
-        }
-        let review = review?;
+        let review = event.text_review.as_ref()?;
         match review.issue {
             Some(EventReviewIssue::ContradictingOrder) => Some(Self::ConflictingRecognition),
             Some(EventReviewIssue::UnverifiedBody) => Some(Self::MissedText),
@@ -202,9 +197,7 @@ impl EventSample {
         match self {
             Self::MissedText => ("missedText", "事件文字漏读"),
             Self::ConflictingRecognition => ("conflictingRecognition", "事件疑似误认"),
-            Self::FoldedTitle => ("foldedTitle", "事件标题折叠"),
             Self::OptionVariant => ("optionVariant", "事件选项变体"),
-            Self::Confirmation => ("confirmation", "事件选项确认态"),
         }
     }
 }
@@ -260,39 +253,28 @@ impl EventSamples {
                 }
             }
         }
-        if kind == EventSample::Confirmation {
-            event.selected_ordinal.hash(&mut hash);
-        }
         let scene = hash.finish();
         let key = (kind, scene);
-        // Within this confirmed visit the selection marker is stable even when OCR is not.
-        let seen_key = if kind == EventSample::Confirmation {
-            (kind, event.selected_ordinal.unwrap_or_default() as u64)
-        } else {
-            key
-        };
-        if self.seen.contains(&seen_key) {
+        if self.seen.contains(&key) {
             self.pending = None;
             return None;
         }
-        if !matches!(kind, EventSample::Confirmation | EventSample::FoldedTitle) {
-            let sequence = view.diagnosis.frame.sequence;
-            let Some(pending) = self.pending.as_ref().filter(|pending| pending.key == key) else {
-                self.pending = Some(PendingEventSample {
-                    key,
-                    at_ms: view.now_ms,
-                    sequence,
-                });
-                return None;
-            };
-            if sequence <= pending.sequence
-                || view.now_ms.saturating_sub(pending.at_ms) < EVENT_SAMPLE_STABLE_MS
-            {
-                return None;
-            }
+        let sequence = view.diagnosis.frame.sequence;
+        let Some(pending) = self.pending.as_ref().filter(|pending| pending.key == key) else {
+            self.pending = Some(PendingEventSample {
+                key,
+                at_ms: view.now_ms,
+                sequence,
+            });
+            return None;
+        };
+        if sequence <= pending.sequence
+            || view.now_ms.saturating_sub(pending.at_ms) < EVENT_SAMPLE_STABLE_MS
+        {
+            return None;
         }
         self.pending = None;
-        self.seen.insert(seen_key);
+        self.seen.insert(key);
         let (sample, title) = kind.label();
         Some(DiagnosticIncident {
             key: format!("{:?}:eventSample:{sample}:{scene:016x}", view.season),
@@ -323,6 +305,72 @@ struct FailedAction {
 impl IncidentTrace {
     pub(crate) fn clear(&mut self) {
         *self = Self::default();
+    }
+
+    pub(crate) fn track_loop_frame(
+        &mut self,
+        recent: Option<(&RgbaFrame, &Arc<Diagnosis>)>,
+        retains: impl Fn(u64) -> bool,
+    ) {
+        self.loop_frames
+            .retain(|frame| retains(frame.diagnosis.frame.sequence));
+        if let Some((image, diagnosis)) = recent
+            && retains(diagnosis.frame.sequence)
+            && self
+                .loop_frames
+                .last()
+                .is_none_or(|last| last.diagnosis.frame.sequence != diagnosis.frame.sequence)
+        {
+            self.loop_frames.push(IncidentFrame {
+                image: image.clone(),
+                diagnosis: Arc::clone(diagnosis),
+            });
+        }
+    }
+
+    pub(crate) fn repeated_page_loop(
+        &mut self,
+        season: Season,
+        evidence: PageLoopEvidence,
+        current: IncidentFrame,
+    ) -> DiagnosticIncident {
+        let mut frames: Vec<_> = self
+            .loop_frames
+            .drain(..)
+            .filter(|frame| {
+                evidence
+                    .prior_sequences
+                    .contains(&frame.diagnosis.frame.sequence)
+            })
+            .collect();
+        if current.diagnosis.frame.sequence == evidence.current_sequence {
+            frames.push(current);
+        }
+        let mut sides = [0, 1].map(|index| {
+            let page = frames
+                .iter()
+                .find(|frame| frame.diagnosis.frame.sequence == evidence.prior_sequences[index])
+                .map(|frame| {
+                    let frame = frame.diagnosis.frame;
+                    (frame.page.raw(), frame.subtype)
+                });
+            (page, evidence.fingerprints[index])
+        });
+        sides.sort_unstable();
+        DiagnosticIncident {
+            key: format!(
+                "{season:?}:repeatedPageLoop:{:?}:{:016x}:{:?}:{:016x}",
+                sides[0].0, sides[0].1, sides[1].0, sides[1].1,
+            ),
+            title: "页面反复往返，已触发脱困".into(),
+            details: json!({
+                "kind": "repeatedPageLoop",
+                "priorSequences": evidence.prior_sequences,
+                "currentSequence": evidence.current_sequence,
+                "savedSequences": frames.iter().map(|frame| frame.diagnosis.frame.sequence).collect::<Vec<_>>(),
+            }),
+            frames,
+        }
     }
 
     pub(crate) fn observe(&mut self, view: IncidentObservation<'_>) -> Option<DiagnosticIncident> {

@@ -102,6 +102,12 @@ struct Prepared {
     resource_sha256: String,
 }
 
+enum SessionRecovery {
+    Pause,
+    RestartRound,
+    RestartGame(RestartGame),
+}
+
 impl RuntimeManager {
     pub fn new(logs: PathBuf, platform: Arc<crate::platform::PlatformStore>) -> Self {
         let mut runtime =
@@ -226,7 +232,7 @@ impl RuntimeManager {
         prepared: Prepared,
         mode: ConnectionMode,
         source: Option<DeviceSource>,
-        restart: Option<RestartGame>,
+        recovery: SessionRecovery,
     ) -> Result<Session, String> {
         let mut driver = TimedDriver::new(driver, DRIVER_TIMEOUT);
         let start_settings = (mode == ConnectionMode::InputEnabled).then(|| StartSettings {
@@ -307,13 +313,16 @@ impl RuntimeManager {
                     goals,
                     ..
                 } = prepared;
-                let round = Round::new(engine, rules, goals, 0);
+                let mut round = Round::new(engine, rules, goals, 0);
+                if matches!(recovery, SessionRecovery::RestartRound) {
+                    round.enable_round_restart_on_stall();
+                }
                 let (runner, channels) = Runner::new(driver, observer, round);
                 let mut runner = runner
                     .with_timing_clock(clock)
                     .with_route_diagnostics()
                     .with_player_diagnostics();
-                if let Some(restart) = restart {
+                if let SessionRecovery::RestartGame(restart) = recovery {
                     let events = events.clone();
                     runner = runner.with_formal_recovery(move |intent| {
                         restart.restart(intent.reason, events.clone())
@@ -667,12 +676,18 @@ fn restart_for(
     policy: WatchdogPolicy,
     adb: PathBuf,
     serial: Option<String>,
-) -> Result<Option<RestartGame>, String> {
-    if mode != ConnectionMode::InputEnabled || policy != WatchdogPolicy::AdbRestart {
-        return Ok(None);
+) -> Result<SessionRecovery, String> {
+    if mode != ConnectionMode::InputEnabled {
+        return Ok(SessionRecovery::Pause);
     }
-    let serial = serial.ok_or("所选实例没有 ADB 序列号，无法配置自动重启。")?;
-    Ok(Some(RestartGame::new(adb, serial)))
+    match policy {
+        WatchdogPolicy::Pause => Ok(SessionRecovery::Pause),
+        WatchdogPolicy::RestartRound => Ok(SessionRecovery::RestartRound),
+        WatchdogPolicy::AdbRestart => {
+            let serial = serial.ok_or("所选实例没有 ADB 序列号，无法配置自动重启。")?;
+            Ok(SessionRecovery::RestartGame(RestartGame::new(adb, serial)))
+        }
+    }
 }
 
 async fn discover() -> Result<Option<MuMuInstallation>, String> {

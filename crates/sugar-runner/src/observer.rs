@@ -281,6 +281,12 @@ fn diagnostic_evidence(
     goals: &GoalLedger,
 ) -> Option<Value> {
     match page {
+        PageId::Story => Some(json!({
+            "kind": "story",
+            "continueArrow": rules.common.story_continue,
+            "textFingerprint": rules.common.story_board.map(|board| format!("{:08x}", board.0)),
+            "branch": rules.common.story_side.map(|side| format!("{side:?}")),
+        })),
         PageId::Route => {
             use sugar_core::route_map::NodePosition;
 

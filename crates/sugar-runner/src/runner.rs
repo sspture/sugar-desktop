@@ -758,7 +758,6 @@ impl<D: DeviceDriver> Actor<D> {
                 self.publish();
                 continue;
             };
-            self.observe_incident(&engine, &observed.rules);
             if self.observation_config.entered_codex != self.round.config.entered_codex {
                 self.observation_config = Arc::new(self.round.config.clone());
             }
@@ -776,7 +775,7 @@ impl<D: DeviceDriver> Actor<D> {
                     image: image.clone(),
                     diagnosis: Arc::clone(diagnosis),
                     decision: route.clone(),
-                    view: observed.rules.route.survey_view,
+                    view: observed.rules.route.survey_view.clone(),
                     verified: self.round.route_chart().map(|chart| chart.board),
                 },
             ) {
@@ -789,6 +788,7 @@ impl<D: DeviceDriver> Actor<D> {
             ));
             self.publish();
             self.emit_frame_timing(timing, "observed");
+            self.observe_incident(&engine, &observed.rules);
             self.apply_step(engine, true).await;
             due = Instant::now() + Duration::from_millis(interval).max(MIN_FRAME_INTERVAL);
         }
@@ -805,11 +805,26 @@ impl<D: DeviceDriver> Actor<D> {
 
     fn observe_incident(&mut self, step: &EngineStep, rules: &RoundObservation) {
         let now_ms = self.now();
-        if let (Some(trace), Some(image), Some(diagnosis)) =
+        let page_loop = self.round.engine.take_repeated_page_loop();
+        let (Some(trace), Some(image), Some(diagnosis)) =
             (&mut self.player_trace, &self.image, &self.diagnosis)
-            && let Some(incident) = trace.observe(IncidentObservation {
+        else {
+            return;
+        };
+        let season = self.round.config.season.season;
+        let incident = if let Some(evidence) = page_loop {
+            Some(trace.repeated_page_loop(
+                season,
+                evidence,
+                IncidentFrame {
+                    image: image.clone(),
+                    diagnosis: Arc::clone(diagnosis),
+                },
+            ))
+        } else {
+            trace.observe(IncidentObservation {
                 now_ms,
-                season: self.round.config.season.season,
+                season,
                 visit: self.round.engine.visit(),
                 confirmed: self.round.engine.current_page() == Some(diagnosis.frame.page),
                 postcondition: matches!(step, EngineStep::Act(intent)
@@ -819,7 +834,8 @@ impl<D: DeviceDriver> Actor<D> {
                 diagnosis,
                 rules,
             })
-        {
+        };
+        if let Some(incident) = incident {
             self.emit(RunEvent::DiagnosticIncident(Arc::new(incident)));
         }
     }
@@ -830,9 +846,16 @@ impl<D: DeviceDriver> Actor<D> {
         report: DeliveryReport,
         rejection: Option<&InputRejection>,
     ) {
-        if let Some(trace) = &mut self.player_trace
-            && let Some(incident) = trace.delivery(attempt, report, rejection)
-        {
+        let Some(trace) = &mut self.player_trace else {
+            return;
+        };
+        if report == DeliveryReport::Sent {
+            trace.track_loop_frame(
+                self.image.as_ref().zip(self.diagnosis.as_ref()),
+                |sequence| self.round.engine.retains_page_loop_frame(sequence),
+            );
+        }
+        if let Some(incident) = trace.delivery(attempt, report, rejection) {
             self.emit(RunEvent::DiagnosticIncident(Arc::new(incident)));
         }
     }
@@ -853,6 +876,14 @@ impl<D: DeviceDriver> Actor<D> {
     }
 
     async fn apply_step(&mut self, step: EngineStep, has_live_frame: bool) {
+        let step = if let EngineStep::Recover(intent) = step
+            && intent.reason == Recovery::RepeatedPageLoop
+            && has_live_frame
+        {
+            self.round.begin_loop_round_restart(intent).unwrap_or(step)
+        } else {
+            step
+        };
         match step {
             EngineStep::Act(intent) if has_live_frame => self.dispatch(intent).await,
             EngineStep::Act(intent) => self.delivery(intent.attempt, DeliveryReport::NotSent),
@@ -1268,6 +1299,120 @@ mod tests {
         )
     }
 
+    #[test]
+    fn page_loop_breaker_archives_the_frames_that_would_have_caused_a_third_return() {
+        use sugar_core::{ActionSpec, Completion, LogicalPoint};
+        use sugar_vision::FRAME_BYTES;
+
+        let (runner, mut channels) = Runner::new(
+            TimedDriver::new(ReplayDriver::new(Vec::new(), None), Duration::from_secs(1)),
+            NoFrames,
+            round(),
+        );
+        let mut actor = runner.with_player_diagnostics().actor;
+        let mut now = 0;
+        let mut sequence = 0;
+        let mut delivered = Vec::new();
+        let mut breaker_frame = None;
+        for cycle_step in 0..6 {
+            let is_offer = cycle_step % 2 == 0;
+            let (page, next, action, point, text) = if is_offer {
+                (
+                    PageId::CardOffer,
+                    PageId::Confirmation,
+                    ActionTag::SkipReward,
+                    [915, 669],
+                    "卡牌奖励",
+                )
+            } else {
+                (
+                    PageId::Confirmation,
+                    PageId::CardOffer,
+                    ActionTag::DismissModal,
+                    [445, 456],
+                    "跳过后将无法获得奖励。",
+                )
+            };
+            let mut acted = false;
+            for _ in 0..10 {
+                sequence += 1;
+                now += 350;
+                let mut frame = FrameSnapshot::known(sequence, page);
+                frame.flags.loop_fingerprint = Some(u64::from(page.raw()));
+                let step = actor.round.engine.on_frame(now, frame, |_| {
+                    RuleDecision::Offer(
+                        ActionSpec::input(action, LogicalPoint(point), Completion::Page(next))
+                            .unwrap(),
+                    )
+                });
+                if matches!(step, EngineStep::Wait(_)) {
+                    continue;
+                }
+                let mut pixels = vec![0; FRAME_BYTES];
+                pixels[0] = sequence as u8;
+                actor.image = Some(RgbaFrame::new(pixels).unwrap());
+                actor.diagnosis = Some(Arc::new(Diagnosis {
+                    frame,
+                    source_size: [1280, 720],
+                    input_rotation: Some(Rotation::Normal),
+                    proof: None,
+                    missing: Vec::new(),
+                    ocr_available: true,
+                    evidence: Some(Arc::new(serde_json::json!({"ocrLines": [text]}))),
+                    last_decision: None,
+                    timing: None,
+                }));
+                actor.observe_incident(&step, &RoundObservation::default());
+                match step {
+                    EngineStep::Act(action) if cycle_step < 5 => {
+                        delivered.push(sequence);
+                        actor.round.engine.step(
+                            now + 1,
+                            EngineEvent::Delivery(action.attempt, DeliveryReport::Sent),
+                        );
+                        actor.incident_delivery(action.attempt, DeliveryReport::Sent, None);
+                    }
+                    EngineStep::Recover(intent)
+                        if cycle_step == 5 && intent.reason == Recovery::RepeatedPageLoop =>
+                    {
+                        breaker_frame = Some(sequence);
+                    }
+                    other => panic!("unexpected step {cycle_step}: {other:?}"),
+                }
+                acted = true;
+                break;
+            }
+            assert!(acted, "no action or recovery on transition {cycle_step}");
+        }
+        assert_eq!(delivered.len(), 5);
+        let RunEvent::DiagnosticIncident(record) = channels.events.try_recv().unwrap() else {
+            panic!("breaker must publish an automatic incident");
+        };
+        assert_eq!(record.details["kind"], "repeatedPageLoop");
+        let expected = [delivered[3], delivered[4], breaker_frame.unwrap()];
+        assert_eq!(
+            record
+                .frames
+                .iter()
+                .map(|shot| shot.diagnosis.frame.sequence)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(
+            record
+                .frames
+                .iter()
+                .map(|shot| u64::from(shot.image.bytes()[0]))
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(
+            record.frames[0].diagnosis.evidence.as_deref().unwrap()["ocrLines"],
+            serde_json::json!(["跳过后将无法获得奖励。"])
+        );
+        assert!(channels.events.try_recv().is_err());
+    }
+
     struct BlockFirstFrame {
         started: Option<oneshot::Sender<()>>,
         release: std::sync::mpsc::Receiver<()>,
@@ -1361,14 +1506,15 @@ mod tests {
             }),
             vision: Config::default(),
         });
-        let started = start_configured(&channels.control, config, Duration::from_secs(1)).await;
-        channels.control.send(Control::Stop).await.unwrap();
-        let final_round = actor.await.unwrap();
-
-        let started = started.unwrap();
+        let started = start_configured(&channels.control, config, Duration::from_secs(1))
+            .await
+            .unwrap();
         assert_eq!(started.state, RunState::Running);
         assert!(started.pending.is_empty());
         assert_eq!(started.quotas.copy, 2);
+
+        // This replay has no frames, so the runner stops itself at EOF.
+        let final_round = actor.await.unwrap();
         assert_eq!(final_round.goals.quota_remaining().copy, 2);
     }
 

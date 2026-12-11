@@ -69,6 +69,64 @@ fn image(path: &Path) -> image::RgbaImage {
 }
 
 #[test]
+#[ignore = "requires the local runtime assets and flash notification patterns"]
+fn flash_notice_pattern_replays_through_live_observer_and_waits_before_closing() {
+    use sugar_core::{InputCommand, LogicalPoint, PageId, rules_common::NoticeKind};
+
+    let patterns: serde_json::Value = serde_json::from_slice(
+        &fs::read(required_path("SUGAR_LOCAL_CATALOGS").join("patterns.json")).unwrap(),
+    )
+    .unwrap();
+    let mut pixels = image::RgbaImage::from_pixel(1280, 720, image::Rgba([96, 96, 96, 255]));
+    for name in ["CARD_FLASH_TITLE", "CARD_FLASH_CLOSE"] {
+        for point in patterns[name].as_array().unwrap() {
+            let [x, y, on, ..] = point.as_array().unwrap().as_slice() else {
+                panic!("invalid {name} point: {point}");
+            };
+            if on.as_u64() == Some(1) {
+                pixels.put_pixel(
+                    x.as_u64().unwrap() as u32,
+                    y.as_u64().unwrap() as u32,
+                    image::Rgba([255, 255, 255, 255]),
+                );
+            }
+        }
+    }
+    let mut observer =
+        LiveObserver::load_local(required_path("SUGAR_AUDIT_ASSETS"), Config::default(), None)
+            .unwrap();
+    let compiled = compile(&mut observer, |_| {});
+    let mut round = Round::new(
+        compiled.engine,
+        compiled.round,
+        GoalLedger::new(compiled.goals),
+        0,
+    );
+    let image = RgbaFrame::new(pixels.into_raw()).unwrap();
+    for (seq, at) in [(1, 50), (2, 200), (3, 400), (4, 549), (5, 550)] {
+        let row = observer
+            .observe(&image, seq, &round.config, &round.goals)
+            .unwrap();
+        assert_eq!(
+            row.diagnosis.frame.page,
+            PageId::Notice,
+            "{:?}",
+            row.diagnosis.proof
+        );
+        assert_eq!(row.diagnosis.proof.as_deref(), Some("card-flash-result"));
+        assert_eq!(row.rules.common.notice.kind, NoticeKind::CardFlashResult);
+        let step = round.on_frame(at, row.diagnosis.frame, &row.rules).engine;
+        if at < 550 {
+            assert!(matches!(step, EngineStep::Wait(_)), "{step:?}");
+        } else {
+            assert!(matches!(step,
+                EngineStep::Act(intent) if intent.action == ActionTag::CloseNotice
+                    && intent.input == InputCommand::Tap(LogicalPoint::new(695, 674))));
+        }
+    }
+}
+
+#[test]
 #[ignore = "requires the photographed CN nightmare confirmation and local assets"]
 fn s5_nightmare_confirmation_works_without_a_hide_checkbox() {
     use sugar_core::{InputCommand, LogicalPoint, PageId};
@@ -902,6 +960,70 @@ fn s4_shed_skin_confirms_the_already_verified_middle_option() {
             InputCommand::Tap(LogicalPoint::new(640, 683))
         );
     }
+}
+
+#[test]
+#[ignore = "requires the photographed CN neutral-card skip dialog and local OCR"]
+fn neutral_card_offer_confirms_its_free_skip_dialog() {
+    use sugar_core::{FrameSnapshot, InputCommand, LogicalPoint, PageId, round::RoundObservation};
+
+    let mut models = model_bundle(&required_path("SUGAR_AUDIT_OCR"));
+    models.recognizer.sha256 =
+        parse_hash("7795d64f7af361bf7ee6eda44b4cb3bd2b340275978079fe2eae2f78429e86ff");
+    models.dictionary.sha256 =
+        parse_hash("c5cbe34ef40c29c4df07ed012bf96569cb69a2d2a01a07027e9f13cb832bd9cd");
+    let mut observer = LiveObserver::load_local(
+        required_path("SUGAR_AUDIT_ASSETS"),
+        Config::default(),
+        Some(&models),
+    )
+    .unwrap();
+    assert!(observer.ocr_backend_name().is_some());
+    let compiled = compile(&mut observer, |_| {});
+    let mut round = Round::new(
+        compiled.engine,
+        compiled.round,
+        GoalLedger::new(compiled.goals),
+        0,
+    );
+    let offer = RoundObservation::default();
+    round.on_frame(0, FrameSnapshot::known(1, PageId::CardOffer), &offer);
+    let EngineStep::Act(skip) = round
+        .on_frame(250, FrameSnapshot::known(2, PageId::CardOffer), &offer)
+        .engine
+    else {
+        panic!("the offer with no wanted cards should be skipped");
+    };
+    assert_eq!(skip.action, ActionTag::SkipReward);
+    assert_eq!(skip.input, InputCommand::Tap(LogicalPoint::new(915, 669)));
+    round.control(
+        251,
+        EngineEvent::Delivery(skip.attempt, DeliveryReport::Sent),
+    );
+
+    let pixels = image(&required_path("SUGAR_AUDIT_NEUTRAL_SKIP_DIALOG"));
+    let frame = RgbaFrame::new(pixels.clone().into_raw()).unwrap();
+    let seen = observer
+        .observe(&frame, 3, &round.config, &round.goals)
+        .unwrap();
+    assert_eq!(seen.diagnosis.frame.page, PageId::Confirmation);
+    assert!(seen.rules.common.modal.free_card_skip_confirm.is_some());
+    assert_eq!(
+        seen.rules.cards.readback.removal_modal,
+        Some(sugar_core::reward_flow::RemovalModal::Skip),
+        "the fixture must exercise the ambiguous removal glyph"
+    );
+    let confirm = seen.rules.common.modal.free_card_skip_confirm.unwrap();
+    let mut sequence = 3;
+    let action = play(
+        &mut observer,
+        &mut round,
+        pixels,
+        &mut sequence,
+        950,
+        ActionTag::DismissModal,
+    );
+    assert_eq!(action.input, InputCommand::Tap(confirm));
 }
 
 #[test]

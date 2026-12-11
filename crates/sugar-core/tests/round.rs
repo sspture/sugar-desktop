@@ -23,6 +23,91 @@ fn round() -> Round {
 }
 
 #[test]
+fn watchdog_reopens_the_round_through_its_verified_escape_menu() {
+    use sugar_core::{InputCommand, LogicalPoint, Recovery};
+
+    let mut round = round();
+    round.enable_round_restart_on_stall();
+    // Start reloads the runner's saved configuration, including the session's recovery choice.
+    round.restart(0, &round.goals.clone());
+    let mut view = RoundObservation::default();
+    view.common.escape_menu_visible = true;
+    let story = |sequence| FrameSnapshot::known(sequence, PageId::Story);
+    round.on_frame(0, story(1), &view);
+    round.on_frame(250, story(2), &view);
+    let recovery = round.on_frame(180_500, story(3), &view).engine;
+    assert!(
+        matches!(recovery, EngineStep::Recover(intent) if intent.reason == Recovery::ClearRecognition && intent.ticket.is_none()),
+        "{recovery:?}"
+    );
+    assert!(matches!(
+        round.on_frame(180_750, story(4), &view).engine,
+        EngineStep::Wait(_)
+    ));
+    let EngineStep::Act(menu) = round.on_frame(181_000, story(5), &view).engine else {
+        panic!("verified menu should open");
+    };
+    assert_eq!(menu.action, ActionTag::EscapeMenu);
+    assert_eq!(menu.input, InputCommand::Tap(LogicalPoint::new(1220, 41)));
+    round.control(
+        181_001,
+        EngineEvent::Delivery(menu.attempt, DeliveryReport::Sent),
+    );
+
+    let escape = |sequence| FrameSnapshot::known(sequence, PageId::Escape);
+    round.on_frame(181_750, escape(6), &view);
+    let EngineStep::Act(exit) = round.on_frame(182_000, escape(7), &view).engine else {
+        panic!("recognized escape menu should be confirmed");
+    };
+    assert_eq!(exit.action, ActionTag::EscapeConfirm);
+    assert_eq!(exit.input, InputCommand::Tap(LogicalPoint::new(1140, 669)));
+    round.control(
+        182_001,
+        EngineEvent::Delivery(exit.attempt, DeliveryReport::Sent),
+    );
+    for (now, sequence) in [(182_750, 8), (183_000, 9)] {
+        round.on_frame(
+            now,
+            FrameSnapshot::known(sequence, PageId::Formation),
+            &view,
+        );
+    }
+    assert!(round.common.flow.escape_seen);
+}
+
+#[test]
+fn round_restart_does_not_tap_an_unverified_menu_or_confirm_crystals() {
+    use sugar_core::{CrystalSpend, LogicalPoint};
+
+    let mut round = round();
+    round.enable_round_restart_on_stall();
+    let view = RoundObservation::default();
+    for (now, sequence) in [(0, 1), (250, 2), (180_500, 3), (180_750, 4), (181_000, 5)] {
+        let step = round
+            .on_frame(now, FrameSnapshot::known(sequence, PageId::Story), &view)
+            .engine;
+        assert!(!matches!(step, EngineStep::Act(_)), "{step:?}");
+    }
+    let mut frame = FrameSnapshot::known(6, PageId::Confirmation);
+    frame.flags.crystal_spend = Some(CrystalSpend::Cancel(LogicalPoint::new(435, 454)));
+    for (now, sequence) in [(181_250, 6), (181_500, 7)] {
+        frame.sequence = sequence;
+        let step = round.on_frame(now, frame, &view).engine;
+        assert!(
+            matches!(
+                step,
+                EngineStep::Wait(_)
+                    | EngineStep::Act(sugar_core::ActionIntent {
+                        action: ActionTag::CrystalCancel,
+                        ..
+                    })
+            ),
+            "{step:?}"
+        );
+    }
+}
+
+#[test]
 fn opening_map_without_a_verified_close_releases_ownership_with_a_guarded_back() {
     use sugar_core::{
         InputCommand,
@@ -410,4 +495,204 @@ fn verified_cancel_releases_only_matching_clinic_and_extra_reward_state() {
         assert_eq!(round.engine.active_receipt_count(), 0);
         assert_eq!(business_receipt(&round), None);
     }
+}
+
+#[test]
+fn ordinary_and_flash_notices_wait_for_the_opening_animation_before_closing() {
+    use sugar_core::{InputCommand, LogicalPoint, rules_common::NoticeKind};
+
+    for (kind, subtype) in [
+        (NoticeKind::Other, Some(0)),
+        (NoticeKind::CardFlashResult, None),
+    ] {
+        let mut run = round();
+        let mut view = RoundObservation::default();
+        let notice = |sequence| FrameSnapshot {
+            subtype,
+            ..FrameSnapshot::known(sequence, PageId::Notice)
+        };
+        run.on_frame(100, FrameSnapshot::known(1, PageId::Event), &view);
+        run.on_frame(200, FrameSnapshot::known(2, PageId::Event), &view);
+        view.common.notice.kind = kind;
+        run.on_frame(500, notice(3), &view);
+        for (at, sequence) in [(650, 4), (800, 5), (950, 6)] {
+            let step = run.on_frame(at, notice(sequence), &view).engine;
+            assert!(
+                matches!(step, EngineStep::Wait(_)),
+                "{kind:?} at {at}: {step:?}"
+            );
+        }
+        let step = run.on_frame(1000, notice(7), &view).engine;
+        assert!(
+            matches!(step, EngineStep::Act(intent) if intent.action == ActionTag::CloseNotice
+                && intent.input == InputCommand::Tap(LogicalPoint::new(695, 674))),
+            "{kind:?}",
+        );
+    }
+}
+
+#[test]
+fn ordinary_story_rearms_on_the_next_text_without_rearming_the_same_board() {
+    use sugar_core::{BoardFingerprint, InputCommand, LogicalPoint};
+
+    let mut run = round();
+    let mut view = RoundObservation::default();
+    view.common.story_continue = true;
+    view.common.story_board = Some(BoardFingerprint(10));
+    let story = |sequence| FrameSnapshot::known(sequence, PageId::Story);
+    run.on_frame(0, story(1), &view);
+    let EngineStep::Act(first) = run.on_frame(250, story(2), &view).engine else {
+        panic!("the first story page should advance");
+    };
+    assert_eq!(first.action, ActionTag::StoryContinue);
+    assert_eq!(first.input, InputCommand::Tap(LogicalPoint::new(1196, 623)));
+    run.control(
+        251,
+        EngineEvent::Delivery(first.attempt, DeliveryReport::Sent),
+    );
+
+    // The arrow disappears and the same text can return after an unanswered tap.
+    run.on_frame(600, FrameSnapshot::unknown(3, None), &view);
+    assert!(matches!(
+        run.on_frame(850, story(4), &view).engine,
+        EngineStep::Wait(_)
+    ));
+    let EngineStep::Act(retry) = run.on_frame(3500, story(5), &view).engine else {
+        panic!("one retry of the same story should remain available");
+    };
+    assert_eq!(retry.visit, first.visit);
+    run.control(
+        3501,
+        EngineEvent::Delivery(retry.attempt, DeliveryReport::Sent),
+    );
+    assert!(matches!(
+        run.on_frame(7000, story(6), &view).engine,
+        EngineStep::Wait(_)
+    ));
+    assert!(matches!(
+        run.on_frame(7100, FrameSnapshot::unknown(7, None), &view)
+            .engine,
+        EngineStep::Wait(_)
+    ));
+
+    // A single changed sample is insufficient, even after the old visit exhausted its retries.
+    view.common.story_board = Some(BoardFingerprint(11));
+    assert!(matches!(
+        run.on_frame(7250, story(8), &view).engine,
+        EngineStep::Wait(_)
+    ));
+    view.common.story_board = Some(BoardFingerprint(10));
+    let EngineStep::Act(safe_retry) = run.on_frame(7500, story(9), &view).engine else {
+        panic!("unchanged story with a visible arrow should receive one safety tap");
+    };
+    assert_eq!(safe_retry.action, ActionTag::StorySafeTap);
+    assert_eq!(
+        safe_retry.input,
+        InputCommand::Tap(LogicalPoint::new(1196, 630))
+    );
+    assert_eq!(safe_retry.visit, first.visit);
+    run.control(
+        7501,
+        EngineEvent::Delivery(safe_retry.attempt, DeliveryReport::Sent),
+    );
+    assert!(matches!(
+        run.on_frame(11000, story(10), &view).engine,
+        EngineStep::Wait(_)
+    ));
+    assert!(matches!(
+        run.on_frame(11250, story(11), &view).engine,
+        EngineStep::Wait(_)
+    ));
+    view.common.story_board = Some(BoardFingerprint(11));
+    assert!(matches!(
+        run.on_frame(11500, story(12), &view).engine,
+        EngineStep::Wait(_)
+    ));
+    let EngineStep::Act(next) = run.on_frame(11750, story(13), &view).engine else {
+        panic!("confirmed fresh story text must get its own click budget");
+    };
+    assert_eq!(next.action, ActionTag::StoryContinue);
+    assert_ne!(next.visit, first.visit);
+}
+
+#[test]
+fn stalled_story_gets_one_foreground_checked_safe_tap_after_unknown_has_settled() {
+    use sugar_core::{BoardFingerprint, InputCommand, LogicalPoint, MotionFingerprint};
+
+    let mut run = round();
+    let mut view = RoundObservation::default();
+    view.common.story_continue = true;
+    view.common.story_board = Some(BoardFingerprint(10));
+    run.on_frame(0, FrameSnapshot::known(1, PageId::Story), &view);
+    let EngineStep::Act(story) = run
+        .on_frame(250, FrameSnapshot::known(2, PageId::Story), &view)
+        .engine
+    else {
+        panic!("the story should first use its own continue arrow");
+    };
+    run.control(
+        251,
+        EngineEvent::Delivery(story.attempt, DeliveryReport::Sent),
+    );
+    let frame =
+        |sequence, motion| FrameSnapshot::unknown(sequence, Some(MotionFingerprint(motion)));
+    for (now, seq, motion) in [(500, 3, 1), (2000, 4, 2), (3500, 5, 2), (4999, 6, 2)] {
+        assert!(matches!(
+            run.on_frame(now, frame(seq, motion), &view).engine,
+            EngineStep::Wait(_)
+        ));
+    }
+    let EngineStep::Act(tap) = run.on_frame(5000, frame(7, 2), &view).engine else {
+        panic!("the expired story action should release the safe tap");
+    };
+    assert_eq!(tap.action, ActionTag::UnknownSafeTap);
+    assert_eq!(tap.input, InputCommand::Tap(LogicalPoint::new(640, 30)));
+    run.control(
+        5001,
+        EngineEvent::Delivery(tap.attempt, DeliveryReport::Sent),
+    );
+    for (index, now) in (6000..33_000).step_by(1000).enumerate() {
+        assert!(!matches!(
+            run.on_frame(now, frame(index as u64 + 8, 3), &view).engine,
+            EngineStep::Act(_)
+        ));
+    }
+}
+
+#[test]
+fn treated_clinic_exits_after_a_story_and_loading_without_waiting_for_a_patient() {
+    use sugar_core::rules_common::ClinicMode;
+
+    let mut run = round();
+    run.config.common.clinic = ClinicMode::Gold;
+    let mut view = RoundObservation::default();
+    let clinic = |sequence| FrameSnapshot::known(sequence, PageId::Clinic);
+    run.on_frame(100, clinic(1), &view);
+    let EngineStep::Act(pay) = run.on_frame(250, clinic(2), &view).engine else {
+        panic!("expected clinic payment");
+    };
+    assert_eq!(pay.action, ActionTag::ClinicConfirm);
+    run.control(
+        305,
+        EngineEvent::Delivery(pay.attempt, DeliveryReport::Sent),
+    );
+    view.common.clinic.patient_present = Some(true);
+    let room = |sequence| FrameSnapshot::known(sequence, PageId::Waypoint50);
+    run.on_frame(600, room(3), &view);
+    assert!(matches!(
+        run.on_frame(850, room(4), &view).engine,
+        EngineStep::Collected(_)
+    ));
+    run.on_frame(950, room(5), &view);
+    run.on_frame(1050, FrameSnapshot::known(6, PageId::Story), &view);
+    run.on_frame(1200, FrameSnapshot::known(7, PageId::Story), &view);
+    run.on_frame(1400, FrameSnapshot::known(8, PageId::Loading), &view);
+    run.on_frame(1600, FrameSnapshot::known(9, PageId::Loading), &view);
+    view.common.clinic.patient_present = Some(false);
+    run.on_frame(1900, room(10), &view);
+    let step = run.on_frame(2150, room(11), &view).engine;
+    assert!(
+        matches!(step, EngineStep::Act(ref intent) if intent.action == ActionTag::ClinicExitAfterPayment),
+        "{step:?}",
+    );
 }

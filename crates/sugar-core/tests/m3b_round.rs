@@ -422,8 +422,7 @@ fn scoped_shop_refresh_returns_its_original_receipt() {
 
     let mut modal = RoundObservation::default();
     let confirmation = |seq| frame(seq, PageId::Confirmation, Some(0));
-    modal.route.shop.refresh_confirmation = Some(sugar_core::TransactionId(888));
-    modal.common.modal.ocr_non_crystal_verified = true;
+    modal.common.modal.ocr_meaning = Some(sugar_core::rules_common::ModalMeaning::PaidShopRefresh);
     modal.common.modal.ocr_confirm = Some(LogicalPoint::new(852, 455));
     round.on_frame(1770, confirmation(4), &modal);
     let confirmed = tap(
@@ -913,6 +912,7 @@ fn a_recognized_removal_modal_still_requires_an_owner() {
     let mut view = RoundObservation::default();
     view.common.modal.hide_checked = Some(true);
     view.common.modal.safe_cancel = Some(LogicalPoint::new(435, 454));
+    view.common.modal.ocr_meaning = Some(sugar_core::rules_common::ModalMeaning::Removal);
     view.cards.readback.removal_modal = Some(RemovalModal::Partial);
     round.on_frame(100, frame(1, PageId::Confirmation, Some(0)), &view);
     let cancel = tap(

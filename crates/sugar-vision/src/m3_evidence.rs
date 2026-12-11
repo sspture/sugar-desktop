@@ -308,6 +308,10 @@ impl Recognizer<'_> {
             None
         };
         let text = crate::crystal_evidence::classify(dialog_lines.as_deref().unwrap_or_default());
+        let god_no_storage = text.crystal.is_none()
+            && dialog_lines
+                .as_deref()
+                .is_some_and(crate::codex_evidence::god_modal_from_dialog);
         out.dialog_ocr_lines = dialog_lines
             .iter()
             .flatten()
@@ -328,8 +332,14 @@ impl Recognizer<'_> {
             });
         out.common.modal.safe_cancel = text.cancel;
         out.common.modal.ocr_confirm = text.confirm;
-        out.common.modal.ocr_non_crystal_verified = text.ocr_non_crystal_verified;
-        out.common.modal.requires_business_owner = text.credit_refresh;
+        out.common.modal.ocr_non_crystal_verified =
+            text.ocr_non_crystal_verified && !god_no_storage;
+        out.common.modal.ocr_meaning = if god_no_storage {
+            Some(sugar_core::rules_common::ModalMeaning::CodexGod)
+        } else {
+            text.meaning
+        };
+        out.common.modal.ocr_body_fingerprint = text.body_fingerprint;
         out.common.modal.free_card_skip_confirm = text.free_card_skip_confirm;
         out.common.modal.free_equipment_refine_confirm = text.free_equipment_refine_confirm;
         out.common.modal.memory_skip_confirm = text.memory_skip_confirm;
@@ -358,12 +368,7 @@ impl Recognizer<'_> {
             result,
             &context.config.codex,
             context.ocr,
-            |_| {
-                text.crystal.is_none()
-                    && dialog_lines
-                        .as_deref()
-                        .is_some_and(crate::codex_evidence::god_modal_from_dialog)
-            },
+            |_| god_no_storage,
         );
         if result.frame.known && !result.frame.incomplete {
             out.route.safety.meditation_allowed = context.config.routes.safety.prefer_meditation
@@ -622,18 +627,25 @@ impl Recognizer<'_> {
         let markers = &observation.markers;
         let flag = |key: &str| markers.get(key).and_then(Value::as_bool).unwrap_or(false);
         let common = &mut out.common;
-        common.story_continue = markers.contains_key("storyContinue");
+        common.escape_menu_visible =
+            observation.known && !observation.incomplete && escape_menu_visible(pixels);
+        common.story_board = markers
+            .get("storyContinue")
+            .and_then(Value::as_str)
+            .map(|text| BoardFingerprint(u64::from(crate::crc32(text.bytes()))));
+        common.story_continue = common.story_board.is_some();
         common.result = match markers.get("resultOutcome").and_then(Value::as_str) {
             Some("normal") => ResultOutcome::Normal,
             Some("failure") => ResultOutcome::Failure,
             _ => ResultOutcome::Unread,
         };
-        common.notice.kind = match markers
+        let notice_type = markers
             .get("noticeType")
-            .and_then(|parts| parts[1].as_str())
-        {
-            Some("exploration-unlock-notice") => NoticeKind::ExplorationRecordUnlocked,
-            Some("difficulty-unlock-notice") => NoticeKind::DifficultyUnlocked,
+            .and_then(|parts| parts[1].as_str());
+        common.notice.kind = match (result.proof.as_deref(), notice_type) {
+            (Some("card-flash-result"), _) => NoticeKind::CardFlashResult,
+            (_, Some("exploration-unlock-notice")) => NoticeKind::ExplorationRecordUnlocked,
+            (_, Some("difficulty-unlock-notice")) => NoticeKind::DifficultyUnlocked,
             _ => NoticeKind::Other,
         };
         common.extra_reward.dialog = flag("extraReward");
@@ -1150,6 +1162,24 @@ fn shop_credit_rect(pixels: Pixels<'_>) -> Rect {
         w: 75,
         h: 36,
     }
+}
+
+fn escape_menu_visible(pixels: Pixels<'_>) -> bool {
+    // Verify all three strokes of the upper-right in-game menu against their gaps.
+    [25, 37, 49].into_iter().all(|center| {
+        (center - 1..=center + 1).any(|y| {
+            [1217, 1222, 1228, 1234, 1239].into_iter().all(|x| {
+                pixels
+                    .pixel(x, y)
+                    .zip(pixels.pixel(x, center + 5))
+                    .is_some_and(|(stroke, gap)| {
+                        let light = stroke.into_iter().min().unwrap_or_default();
+                        light >= 75
+                            && light >= gap.into_iter().max().unwrap_or_default().saturating_add(35)
+                    })
+            })
+        })
+    })
 }
 
 fn desire_shop_evidence(

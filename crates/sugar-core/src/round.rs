@@ -1,8 +1,8 @@
 //! Confirmed-frame dispatcher for headless Sugar rounds. A host supplies typed visual evidence and delivers intents.
 use crate::{
-    ActionIntent, AttemptId, BoardFingerprint, CrystalSpend, DeliveryReport, Engine, EngineConfig,
-    EngineEvent, EngineStep, FrameSnapshot, GoalError, GoalLedger, GoalReceipt, GoalStatus, PageId,
-    ReceiptEvidence, RuleDecision, TransactionId,
+    ActionIntent, ActionSpec, ActionTag, AttemptId, BoardFingerprint, Completion, CrystalSpend,
+    DeliveryReport, Engine, EngineConfig, EngineEvent, EngineStep, FrameSnapshot, GoalError,
+    GoalLedger, GoalReceipt, GoalStatus, PageId, ReceiptEvidence, RuleDecision, TransactionId,
     codex_entry::{CodexConfig, CodexEvidence, CodexModal, CodexState},
     desire_shop::{DesireShopEvidence, DesireShopState},
     dice::DiceEvidence,
@@ -21,12 +21,18 @@ use crate::{
     route_safety::RouteSafety,
     route_shop::{RouteShop, ShopItemKind},
     rules_common::{
-        CommonConfig, CommonObservation, CommonState, decide_common_after_priority,
-        decide_common_priority,
+        CommonConfig, CommonObservation, CommonState, ESCAPE_CONFIRM, ESCAPE_MENU, ModalMeaning,
+        decide_common_after_priority, decide_common_priority, escape_destination,
     },
     seasons::{Season, SeasonConfig, SeasonEvidence, SeasonState},
 };
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    hash::{DefaultHasher, Hash, Hasher},
+};
+
+const ROUND_RESTART_WINDOW_MS: u64 = 12_000;
+const MODAL_CAUSE_WINDOW_MS: u64 = 3_000;
 
 #[derive(Clone, Debug, Default)]
 pub struct RoundConfig {
@@ -222,6 +228,86 @@ pub struct Round {
     codex_entry_pending: Option<(AttemptId, u64, crate::codex_entry::CodexDetails)>,
     confirmed_entry: Option<EntrySignature>,
     next_transaction: Option<u64>,
+    restart_round_on_stall: bool,
+    round_restart_until: Option<u64>,
+    modal_trigger: Option<ModalTrigger>,
+}
+
+#[derive(Clone, Copy)]
+struct ModalTrigger {
+    source: PageId,
+    subtype: Option<u16>,
+    action: ActionTag,
+    attempt: AttemptId,
+    at_ms: u64,
+    sent: bool,
+    shop_refresh: bool,
+}
+
+impl ModalTrigger {
+    fn may_confirm_free(self) -> bool {
+        use ActionTag::*;
+        use PageId::*;
+        matches!(
+            (self.source, self.subtype, self.action),
+            (
+                CardOffer
+                    | TrainingCard
+                    | Conversion
+                    | OpeningDestiny
+                    | EquipmentOffer
+                    | MemoryOffer
+                    | MemoryReplacement
+                    | MaskOffer
+                    | MaskEngraving
+                    | FlashList
+                    | CopyList
+                    | DesireReward,
+                _,
+                SkipReward,
+            ) | (CardRecipient, None | Some(0 | 1), SkipReward)
+                | (
+                    EquipmentRecipient,
+                    None | Some(0),
+                    SkipReward | RefineFreeEquipment
+                )
+                | (EquipmentOffer, _, RefineFreeEquipment)
+                | (GearEngraving, _, GearEngravingSkip)
+                | (FlashEffect | FlashEffectNext, _, FlashEffectSkip)
+                | (DesireReward, _, DesireLeave | DesireInheritSkip)
+                | (Safety, _, SafetySkip)
+                | (Shop, _, LeaveShop)
+                | (Escape, _, EscapeConfirm)
+                | (Settlement, _, SettlementContinue)
+                | (ExplorationResult, _, ExplorationResultContinue)
+                | (Workshop, _, WorkshopLeave)
+        )
+    }
+
+    fn removal(self) -> bool {
+        self.source == PageId::Removal
+            && matches!(
+                self.action,
+                ActionTag::SkipReward
+                    | ActionTag::RemovalSafeSkip
+                    | ActionTag::RemovalConfirm
+                    | ActionTag::RemovalPartialConfirm
+            )
+    }
+
+    fn skipped_removal(self) -> bool {
+        self.source == PageId::Removal
+            && matches!(
+                self.action,
+                ActionTag::SkipReward | ActionTag::RemovalSafeSkip
+            )
+    }
+}
+
+fn loop_fingerprint(evidence: impl Hash) -> u64 {
+    let mut hash = DefaultHasher::new();
+    evidence.hash(&mut hash);
+    hash.finish()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -280,6 +366,9 @@ impl Round {
             reward_commit: BTreeMap::new(),
             cards,
             next_transaction: Some(1),
+            restart_round_on_stall: false,
+            round_restart_until: None,
+            modal_trigger: None,
         }
     }
 
@@ -296,6 +385,24 @@ impl Round {
         goals: GoalLedger,
     ) {
         self.reset_for_start(now_ms, Some(engine), config, goals);
+    }
+
+    pub fn enable_round_restart_on_stall(&mut self) {
+        self.restart_round_on_stall = true;
+    }
+
+    pub fn begin_loop_round_restart(
+        &mut self,
+        intent: crate::RecoveryIntent,
+    ) -> Option<EngineStep> {
+        if !self.restart_round_on_stall || intent.reason != crate::Recovery::RepeatedPageLoop {
+            return None;
+        }
+        let step = self.engine.begin_round_restart(intent.ticket?, false)?;
+        self.round_restart_until =
+            Some(self.engine.now_ms().saturating_add(ROUND_RESTART_WINDOW_MS));
+        self.modal_trigger = None;
+        Some(step)
     }
 
     fn reset_for_start(
@@ -319,6 +426,7 @@ impl Round {
             next.confirmed_entry = self.confirmed_entry;
         }
         next.next_transaction = self.next_transaction;
+        next.restart_round_on_stall = self.restart_round_on_stall;
         *self = next;
     }
 
@@ -372,7 +480,41 @@ impl Round {
             && matches!(frame.page, PageId::FlashEffect | PageId::FlashEffectNext);
         let last_exhausted = self.engine.last_exhausted();
         original.route.normalize_treasury(&mut frame);
-        if original.codex.modal == Some(CodexModal::Observation)
+        let source = self.engine.business_page();
+        let trigger = self.modal_trigger.filter(|trigger| {
+            trigger.sent
+                && now_ms.saturating_sub(trigger.at_ms) <= MODAL_CAUSE_WINDOW_MS
+                && (source == Some(trigger.source) || crate::is_interrupt_page(trigger.source))
+        });
+        let meaning = original.common.modal.ocr_meaning;
+        let codex_modal = match (meaning, original.codex.modal) {
+            (Some(ModalMeaning::CodexObservation), _) | (None, Some(CodexModal::Observation))
+                if trigger.is_some_and(|cause| {
+                    matches!(
+                        (cause.source, cause.action),
+                        (PageId::SeasonList, ActionTag::SeasonObservation)
+                            | (PageId::CodexChoice, ActionTag::CodexReroll)
+                    )
+                }) =>
+            {
+                Some(CodexModal::Observation)
+            }
+            (Some(ModalMeaning::CodexGod), _) | (None, Some(CodexModal::GodNoStorage))
+                if trigger.is_some_and(|cause| {
+                    matches!(
+                        (cause.source, cause.action),
+                        (
+                            PageId::CodexChoice | PageId::CodexReward,
+                            ActionTag::CodexStore | ActionTag::RewardCodexProvisional
+                        )
+                    )
+                }) =>
+            {
+                Some(CodexModal::GodNoStorage)
+            }
+            _ => None,
+        };
+        if codex_modal == Some(CodexModal::Observation)
             && self.codex.observation_pending()
             && frame.page == PageId::Unknown
             && !frame.flags.network_retry
@@ -384,8 +526,38 @@ impl Round {
         frame.board = frame
             .board
             .or_else(|| original.codex.source_board(frame.page));
+        frame.flags.loop_fingerprint = (match frame.page {
+            PageId::Confirmation | PageId::NetworkDialog => {
+                original.common.modal.ocr_body_fingerprint
+            }
+            PageId::Shop => original
+                .route
+                .shop
+                .stock
+                .or(original.route.shop.shelf_art)
+                .map(|stock| {
+                    loop_fingerprint((
+                        stock,
+                        original.route.shop.free_remaining,
+                        original.route.shop.credits,
+                    ))
+                }),
+            PageId::CardOffer | PageId::TrainingCard => {
+                let titles = original.cards.offered.each_ref().map(|card| match card {
+                    crate::reward_cards::CardIdentity::Named(name) => Some(name.as_str()),
+                    _ => None,
+                });
+                titles
+                    .iter()
+                    .all(Option::is_some)
+                    .then(|| loop_fingerprint(titles))
+            }
+            _ => None,
+        })
+        .or(frame.flags.loop_fingerprint);
         if frame.board.is_none() {
             frame.board = match frame.page {
+                PageId::Story => original.common.story_board,
                 PageId::Event => original.route.event.board.or_else(|| {
                     original.route.event.treasury.map(|treasury| {
                         BoardFingerprint(match treasury.layout {
@@ -456,6 +628,25 @@ impl Round {
         let mut readback = original.reward_readback.clone();
         readback.merge(&original.cards.readback);
         readback.merge(&original.recipient.readback);
+        let removal_text_owned = trigger.is_some_and(|cause| {
+            cause.removal()
+                && if cause.skipped_removal() {
+                    meaning == Some(ModalMeaning::RemovalSkip)
+                        || meaning == Some(ModalMeaning::Ordinary)
+                            && original.common.modal.free_card_skip_confirm.is_some()
+                } else {
+                    meaning == Some(ModalMeaning::Removal)
+                }
+        });
+        if source != Some(PageId::Removal) || meaning.is_some() && !removal_text_owned {
+            readback.removal_modal = None;
+        } else if removal_text_owned && trigger.is_some_and(ModalTrigger::skipped_removal) {
+            readback.removal_modal = Some(crate::reward_flow::RemovalModal::Skip);
+        } else if meaning.is_some()
+            && readback.removal_modal == Some(crate::reward_flow::RemovalModal::Skip)
+        {
+            readback.removal_modal = None;
+        }
         readback.desire_stage_verified |= original.desire_shop.stage.is_some()
             || matches!(
                 original.season.s4.stage,
@@ -465,16 +656,19 @@ impl Round {
             );
         readback.merge(&self.power.readback(frame, &original.power));
         readback.treasury = original.route.event.treasury;
-        readback.codex_modal = original.codex.modal;
-        let free_card_skip_pending = self
-            .engine
-            .awaiting_free_reward_confirmation(crate::ActionTag::SkipReward);
-        let free_equipment_refine_pending = self
-            .engine
-            .awaiting_free_reward_confirmation(crate::ActionTag::RefineFreeEquipment);
+        readback.codex_modal = codex_modal;
+        let free_equipment_refine_pending = trigger.is_some_and(|cause| {
+            cause.action == ActionTag::RefineFreeEquipment && cause.may_confirm_free()
+        });
         let memory_skip_pending = self.engine.awaiting_memory_skip_confirmation();
         let memory_limit_origin = self.engine.memory_limit_confirmation_origin();
-        let (step, facts) = self
+        if self
+            .round_restart_until
+            .is_some_and(|until| now_ms >= until)
+        {
+            self.round_restart_until = None;
+        }
+        let (mut step, facts) = self
             .engine
             .on_reward_frame(now_ms, frame, &readback, |context| {
                 if self.config.disable_route_survey && frame.page == PageId::Route {
@@ -547,6 +741,14 @@ impl Round {
                 }
                 let mut common = original.common.clone();
                 common.transaction = id;
+                if frame.page == PageId::Story
+                    && frame.subtype.unwrap_or_default() == 0
+                    && common.story_continue
+                    && common.story_board.is_some()
+                    && last_exhausted == Some((ActionTag::StoryContinue, context.visit))
+                {
+                    common.story_safe_retry = true;
+                }
                 if frame.page == PageId::StorageList {
                     common.storage.qualified |= self.goals.status() == GoalStatus::Collected;
                     common.storage.resumed_without_entry = !self.entry.active_run();
@@ -577,22 +779,24 @@ impl Round {
                     );
                 }
                 let linked = self.routes.last_frame.map(|anchor| anchor.page);
+                let shop_refresh_trigger = trigger.is_some_and(|cause| cause.shop_refresh);
+                let paid_refresh_text = meaning == Some(ModalMeaning::PaidShopRefresh);
                 let shop_owns_confirmation = linked == Some(PageId::Shop)
+                    && shop_refresh_trigger
                     && !self.routes.shop.removal_requested()
                     && !self.cards.removal_in_progress()
                     && readback.removal_modal.is_none()
-                    && original.codex.modal.is_none()
+                    && codex_modal.is_none()
                     && !context.has_suspended;
                 let owned_refresh = shop_owns_confirmation
-                    && route.shop.refresh_dialog_candidate
+                    && paid_refresh_text
                     && self.routes.shop.payment_pending();
                 route.shop.free_refresh_owned = shop_owns_confirmation
                     && route.shop.free_refresh_confirm.is_some()
                     && self.routes.shop.free_refresh_pending()
                     && !self.routes.shop.payment_pending();
-                if route.shop.refresh_confirmation.is_some() || owned_refresh {
-                    route.shop.refresh_confirmation = id;
-                }
+                route.shop.refresh_dialog_candidate = paid_refresh_text && shop_owns_confirmation;
+                route.shop.refresh_confirmation = owned_refresh.then_some(id).flatten();
                 if frame.page == PageId::Event && !self.config.routes.event.collecting {
                     rank_event_cards(
                         &mut route.event,
@@ -643,6 +847,7 @@ impl Round {
                     .observe(&context, season_config.as_ref(), &season);
                 let mut cards = original.cards.clone();
                 cards.linked_page = linked;
+                cards.readback.removal_modal = readback.removal_modal;
                 cards.reserved_taboo_copy |= season_config.s1.copies == 2
                     && self.routes.events.confirmed_taboo_copy()
                     && self
@@ -717,6 +922,40 @@ impl Round {
                     prepared = Some((context, common));
                     return decision;
                 }
+                if self.round_restart_until.is_some() {
+                    if escape_destination(frame.page)
+                        || matches!(
+                            frame.page,
+                            PageId::Home | PageId::HomeAlternate | PageId::Login
+                        )
+                    {
+                        self.round_restart_until = None;
+                    } else if frame.page == PageId::Escape {
+                        prepared = Some((context, common));
+                        return RuleDecision::Offer(
+                            ActionSpec::input(
+                                ActionTag::EscapeConfirm,
+                                ESCAPE_CONFIRM,
+                                Completion::Departed,
+                            )
+                            .expect("known escape confirmation"),
+                        );
+                    } else if frame.indicates_run()
+                        && !frame.is_interrupt()
+                        && frame.page != PageId::Dice
+                        && common.escape_menu_visible
+                    {
+                        prepared = Some((context, common));
+                        return RuleDecision::Offer(
+                            ActionSpec::input(
+                                ActionTag::EscapeMenu,
+                                ESCAPE_MENU,
+                                Completion::Page(PageId::Escape),
+                            )
+                            .expect("known escape menu"),
+                        );
+                    }
+                }
                 if self.cards.restart_opening_card()
                     && !self.common.escape_requested
                     && matches!(frame.page, PageId::Route | PageId::Event | PageId::Safety)
@@ -728,6 +967,7 @@ impl Round {
                     return opening_escape();
                 }
                 let mut codex = original.codex.clone();
+                codex.modal = codex_modal;
                 let checked_difficulty =
                     self.entry
                         .season_detail(&self.config.entry, &original.entry, &context);
@@ -1118,11 +1358,15 @@ impl Round {
                     prepared = Some((context, common));
                     return decision;
                 }
-                common.modal.requires_business_owner |= route.shop.refresh_dialog_candidate
-                    || original.codex.modal.is_some()
-                    || readback.removal_modal.is_some()
-                    || original.cards.flash_unique_warning;
-                if !free_card_skip_pending {
+                common.modal.requires_business_owner = owned_refresh
+                    || meaning.is_some() && codex_modal.is_some()
+                    || removal_text_owned && readback.removal_modal.is_some();
+                if removal_text_owned && trigger.is_some_and(ModalTrigger::skipped_removal) {
+                    common.modal.removal_skip_confirm = common.modal.ocr_confirm;
+                }
+                if !trigger.is_some_and(|cause| {
+                    cause.action == ActionTag::SkipReward && cause.may_confirm_free()
+                }) {
                     common.modal.free_card_skip_confirm = None;
                 }
                 if !free_equipment_refine_pending {
@@ -1139,6 +1383,14 @@ impl Round {
                 };
                 if !reward_owns_warning {
                     common.modal.reward_memory_limit_confirm = None;
+                }
+                if matches!(frame.page, PageId::Confirmation | PageId::NetworkDialog)
+                    && common.modal.ocr_non_crystal_verified
+                    && !common.modal.requires_business_owner
+                    && (trigger.is_some_and(ModalTrigger::may_confirm_free)
+                        || shop_refresh_trigger && self.routes.shop.free_refresh_pending())
+                {
+                    common.modal.causal_confirm = common.modal.ocr_confirm;
                 }
                 let decision = decide_common_after_priority(
                     &context,
@@ -1164,6 +1416,22 @@ impl Round {
                 prepared = Some((context, common));
                 decision
             });
+        if self.restart_round_on_stall
+            && let EngineStep::Recover(intent) = step
+            && intent.reason != crate::Recovery::RepeatedPageLoop
+            && let Some(ticket) = intent.ticket
+            && let Some(local) = self.engine.begin_round_restart(
+                ticket,
+                frame.page == PageId::Unknown
+                    && frame.motion.is_some()
+                    && !frame.flags.network_retry
+                    && !frame.flags.overlay_incomplete
+                    && !frame.flags.blank_flash,
+            )
+        {
+            self.round_restart_until = Some(now_ms.saturating_add(ROUND_RESTART_WINDOW_MS));
+            step = local;
+        }
         let mut grants = Vec::new();
         match &step {
             EngineStep::Act(intent) => {
@@ -1386,6 +1654,17 @@ impl Round {
         undo: Option<RouteChange>,
     ) {
         self.common.record_dispatch(intent, ctx, common);
+        self.modal_trigger = Some(ModalTrigger {
+            source: ctx.frame.page,
+            subtype: ctx.frame.subtype,
+            action: intent.action,
+            attempt: intent.attempt,
+            at_ms: ctx.now_ms,
+            sent: false,
+            shop_refresh: ctx.frame.page == PageId::Shop
+                && intent.action == ActionTag::Navigate
+                && intent.input == crate::InputCommand::Tap(crate::route_shop::REFRESH),
+        });
         if let Some(undo) = undo {
             self.route_undo.insert(intent.attempt, undo);
         }
@@ -1414,6 +1693,8 @@ impl Round {
         if matches!(event, EngineEvent::Pause) && now_ms >= self.engine.now_ms() {
             self.cards.interrupt_removal();
             self.entry.pause_run();
+            self.round_restart_until = None;
+            self.modal_trigger = None;
         }
         let canceled = match event {
             EngineEvent::VerifiedCancel(id) => Some((id, self.engine.receipt_owner(id))),
@@ -1443,6 +1724,16 @@ impl Round {
         if let Some((id, report)) = report
             && !matches!(step, EngineStep::Wait(crate::WaitReason::StaleInput))
         {
+            if let Some(trigger) = self
+                .modal_trigger
+                .as_mut()
+                .filter(|trigger| trigger.attempt == id)
+            {
+                trigger.sent = matches!(
+                    report,
+                    DeliveryReport::Sent | DeliveryReport::DeliveryUnknown
+                );
+            }
             self.common.record_delivery(id, report);
             if report == DeliveryReport::NotSent {
                 self.route_survey.not_sent(id);

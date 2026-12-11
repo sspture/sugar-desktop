@@ -372,7 +372,13 @@ async fn start_uses_saved_script_and_stop_keeps_the_same_device_session() {
     let frame = RgbaFrame::from_capture(vec![0; 1280 * 720 * 4], 1280, 720).unwrap();
     let driver = sugar_driver::ReplayDriver::new(vec![frame; 24], None).with_simulated_delivery([]);
     let session = manager
-        .attach(driver, prepared, ConnectionMode::InputEnabled, None, None)
+        .attach(
+            driver,
+            prepared,
+            ConnectionMode::InputEnabled,
+            None,
+            SessionRecovery::Pause,
+        )
         .await
         .unwrap();
     let Worker::Runner { status, .. } = &session.worker else {
@@ -626,7 +632,13 @@ async fn diagnostics_fetch_the_current_frame_while_connected_and_idle() {
     let driver = sugar_driver::ReplayDriver::new(vec![frame(91), frame(111), frame(121)], None)
         .with_simulated_delivery([]);
     let session = manager
-        .attach(driver, prepared, ConnectionMode::InputEnabled, None, None)
+        .attach(
+            driver,
+            prepared,
+            ConnectionMode::InputEnabled,
+            None,
+            SessionRecovery::Pause,
+        )
         .await
         .unwrap();
     *manager.session.lock().await = Some(session);
@@ -735,7 +747,7 @@ async fn preview_connection_never_constructs_a_runner_and_saves_original_pixels(
             prepared,
             ConnectionMode::ReadOnly,
             None,
-            None,
+            SessionRecovery::Pause,
         )
         .await
         .unwrap();

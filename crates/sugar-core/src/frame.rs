@@ -93,6 +93,8 @@ pub struct FrameFlags {
     /// The local survey released a map whose close position became unreadable.
     pub route_survey_exit: bool,
     pub crystal_spend: Option<CrystalSpend>,
+    /// Stable semantic content for distinguishing repeated business screens.
+    pub loop_fingerprint: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -129,6 +131,7 @@ impl FrameSnapshot {
                 startup_season_observation: false,
                 route_survey_exit: false,
                 crystal_spend: None,
+                loop_fingerprint: None,
             },
             board: None,
             motion: None,

@@ -96,6 +96,7 @@ async fn runtime_connect(
     request.adb_path.get_or_insert(preferences.adb_path.clone());
     let watchdog = match preferences.watchdog {
         DesktopWatchdog::Pause => WatchdogPolicy::Pause,
+        DesktopWatchdog::RestartRound => WatchdogPolicy::RestartRound,
         DesktopWatchdog::AdbRestart => WatchdogPolicy::AdbRestart,
     };
     serialize(

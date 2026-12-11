@@ -1,4 +1,5 @@
 use crate::frame::FrameKey;
+use crate::page_loop::{PageLoop, PageLoopEvidence};
 use crate::reward_flow::{RewardFollowup, RewardReadback, VerifiedReward};
 use crate::{
     ActionSpec, ActionTag, AttemptId, Completion, CrystalSpend, FrameQuality, FrameSnapshot,
@@ -10,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 const WATCHDOG_MS: u64 = 180_000;
 const STARTUP_WAKE_MS: u64 = 3_000;
 const UNKNOWN_SAFE_POINT: LogicalPoint = LogicalPoint::new(640, 30);
+const STORY_UNKNOWN_SETTLE_MS: u64 = 3_000;
 const QUIET_GAP_MS: u64 = 3_000;
 const UNKNOWN_STAGES: [u64; 4] = [10_000, 15_000, 25_000, 35_000];
 pub(crate) const UNKNOWN_RESTART_MS: u64 = 50_000;
@@ -87,6 +89,7 @@ pub enum Recovery {
     RecheckFrame,
     StaticUnknown,
     Watchdog,
+    RepeatedPageLoop,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -347,6 +350,7 @@ pub struct Engine {
     milestones: BTreeSet<ProgressMark>,
     paused: Option<PauseReason>,
     startup_wake_at: Option<u64>,
+    story_unknown_tapped: Option<PageVisit>,
     unknown_since: Option<u64>,
     quiet: Option<QuietScreen>,
     crystal: Option<CrystalGuard>,
@@ -355,6 +359,8 @@ pub struct Engine {
     recovery: Option<RecoveryAttempt>,
     recovery_attempts: u8,
     recovery_failures: u8,
+    page_loop: PageLoop,
+    repeated_page_loop: Option<PageLoopEvidence>,
 }
 
 impl Engine {
@@ -387,6 +393,7 @@ impl Engine {
             paused: None,
             startup_wake_at: (config.mode == RunMode::Formal)
                 .then_some(now_ms.saturating_add(STARTUP_WAKE_MS)),
+            story_unknown_tapped: None,
             unknown_since: None,
             quiet: None,
             crystal: None,
@@ -395,6 +402,8 @@ impl Engine {
             recovery: None,
             recovery_attempts: 0,
             recovery_failures: 0,
+            page_loop: PageLoop::default(),
+            repeated_page_loop: None,
         }
     }
 
@@ -403,6 +412,9 @@ impl Engine {
     }
     pub fn current_page(&self) -> Option<PageId> {
         self.current.map(|key| key.page)
+    }
+    pub(crate) fn business_page(&self) -> Option<PageId> {
+        self.business.map(|(key, _)| key.page)
     }
     pub fn suspended_count(&self) -> usize {
         self.suspended.len()
@@ -487,29 +499,6 @@ impl Engine {
                 action.action == ActionTag::SkipReward
                     && action.origin.page == PageId::MemoryReplacement
                     && action.delivery != DeliveryState::AwaitingReport
-            })
-    }
-
-    pub(crate) fn awaiting_free_reward_confirmation(&self, tag: ActionTag) -> bool {
-        self.pending
-            .iter()
-            .chain(self.suspended.iter())
-            .any(|action| {
-                action.action == tag
-                    && action.delivery != DeliveryState::AwaitingReport
-                    && matches!(
-                        (tag, action.origin.page, action.origin.subtype),
-                        (
-                            ActionTag::SkipReward,
-                            PageId::CardRecipient,
-                            None | Some(0 | 1)
-                        ) | (ActionTag::RefineFreeEquipment, PageId::EquipmentOffer, _)
-                            | (
-                                ActionTag::RefineFreeEquipment,
-                                PageId::EquipmentRecipient,
-                                None | Some(0)
-                            )
-                    )
             })
     }
 
@@ -652,6 +641,15 @@ impl Engine {
         }
     }
 
+    pub fn take_repeated_page_loop(&mut self) -> Option<PageLoopEvidence> {
+        self.repeated_page_loop.take()
+    }
+
+    /// Whether the loop detector still needs the original frame for this sent input.
+    pub fn retains_page_loop_frame(&self, sequence: u64) -> bool {
+        self.page_loop.contains_sequence(sequence)
+    }
+
     fn next_attempt(&mut self) -> Option<AttemptId> {
         self.attempt_counter = self.attempt_counter.checked_add(1)?;
         Some(AttemptId(self.attempt_counter))
@@ -668,6 +666,7 @@ impl Engine {
     }
 
     fn hold(&mut self, reason: PauseReason) -> EngineStep {
+        self.page_loop = PageLoop::default();
         self.paused = Some(reason);
         if self
             .pending
@@ -734,6 +733,7 @@ impl Engine {
     }
 
     fn delivery(&mut self, id: AttemptId, report: DeliveryReport) -> EngineStep {
+        self.page_loop.delivery(id, report);
         if let Some(guard) = &mut self.crystal
             && guard.cancel_attempt == Some(id)
         {
@@ -824,6 +824,7 @@ impl Engine {
             self.startup_wake_at = None;
         }
         if let Some(step) = self.guard_crystal(frame) {
+            self.page_loop = PageLoop::default();
             return step;
         }
         if let Some(step) = self.recovering_frame(frame) {
@@ -861,6 +862,7 @@ impl Engine {
             // An intervening frame from the already-confirmed page breaks the candidate sequence.
             self.candidate = None;
         }
+        self.page_loop.observe(frame);
         self.verify_reward(&mut frame, readback);
         self.discard_unrelated_results(frame);
         if let Some(receipt) = frame.receipt
@@ -870,6 +872,7 @@ impl Engine {
                 .position(|p| p.receipt() == Some(receipt))
         {
             self.observing.remove(index);
+            self.page_loop = PageLoop::default();
             self.note_progress();
             return EngineStep::Collected(receipt);
         }
@@ -923,13 +926,16 @@ impl Engine {
             return match reason {
                 Recovery::ClearRecognition | Recovery::RecheckFrame => Self::recheck(reason),
                 Recovery::StaticUnknown => self.recover(reason),
-                Recovery::Watchdog => EngineStep::Wait(WaitReason::Idle),
+                Recovery::Watchdog | Recovery::RepeatedPageLoop => {
+                    EngineStep::Wait(WaitReason::Idle)
+                }
             };
         }
         if let RuleDecision::Milestone(mark) = decision
             && !frame.is_interrupt()
             && self.milestones.insert(mark)
         {
+            self.page_loop = PageLoop::default();
             self.last_progress = self.now;
         }
         if self.watchdog_due(self.last_progress, frame.flags.blank_flash) {
@@ -938,7 +944,18 @@ impl Engine {
         let RuleDecision::Offer(spec) = decision else {
             return EngineStep::Wait(WaitReason::Idle);
         };
-        self.propose(frame, spec)
+        let step = self.propose(frame, spec);
+        if self.config.mode == RunMode::Formal
+            && let EngineStep::Act(intent) = &step
+        {
+            if self.active_receipts().next().is_some() {
+                self.page_loop = PageLoop::default();
+            } else if let Some(evidence) = self.page_loop.prepare(frame, self.now, intent) {
+                self.repeated_page_loop = Some(evidence);
+                return self.recover(Recovery::RepeatedPageLoop);
+            }
+        }
+        step
     }
 
     fn confirm(&mut self, frame: FrameSnapshot) -> bool {
@@ -1316,8 +1333,10 @@ impl Engine {
                 }
                 _ => {}
             }
-            if pending.action == ActionTag::FreeRewardConfirm
-                && matches!(policy.retry,RetryPolicy::Limited(count) if ledger.sends > u32::from(count))
+            if matches!(
+                pending.action,
+                ActionTag::FreeRewardConfirm | ActionTag::StoryContinue
+            ) && matches!(policy.retry,RetryPolicy::Limited(count) if ledger.sends > u32::from(count))
             {
                 self.last_exhausted = Some((pending.action, pending.visit));
             }
@@ -1569,6 +1588,23 @@ impl Engine {
                 InputCommand::Tap(UNKNOWN_SAFE_POINT),
             );
         }
+        let follows_story = self.current.is_some_and(|key| {
+            key.page == PageId::Story && key.subtype.unwrap_or_default() == 0 && key.board.is_some()
+        }) && self
+            .retries
+            .get(&(self.visit, ActionTag::StoryContinue))
+            .is_some_and(|retry| retry.sends > 0);
+        let story_can_release = follows_story
+            && self.same_page_dispatch.is_none()
+            && self.suspended.is_empty()
+            && self.pending.as_ref().is_none_or(|pending| {
+                matches!(
+                    pending.action,
+                    ActionTag::StoryContinue | ActionTag::StorySafeTap
+                ) && pending.transaction.is_none()
+                    && pending.delivery == DeliveryState::Sent
+                    && pending.deadline.elapsed(self.now)
+            });
         if self
             .quiet
             .is_none_or(|q| q.sample != sample || self.now.saturating_sub(q.last) > QUIET_GAP_MS)
@@ -1585,6 +1621,19 @@ impl Engine {
             unreachable!()
         };
         quiet.last = self.now;
+        if story_can_release
+            && frame.quality == FrameQuality::Unknown
+            && self.story_unknown_tapped != Some(self.visit)
+            && self.now.saturating_sub(quiet.since) >= STORY_UNKNOWN_SETTLE_MS
+        {
+            self.story_unknown_tapped = Some(self.visit);
+            self.pending = None;
+            quiet.stage = UnknownStage::Back;
+            return self.recovery_input(
+                ActionTag::UnknownSafeTap,
+                InputCommand::Tap(UNKNOWN_SAFE_POINT),
+            );
+        }
         if self.now.saturating_sub(quiet.since) < UNKNOWN_STAGES[quiet.stage.index()] {
             return EngineStep::Wait(WaitReason::Unknown);
         }
@@ -1599,7 +1648,7 @@ impl Engine {
                 } else {
                     UnknownStage::Back
                 };
-                if !self.in_run || self.has_actions() {
+                if !self.in_run || self.has_actions() || follows_story {
                     return EngineStep::Wait(WaitReason::Unknown);
                 }
                 self.recovery_input(
@@ -1640,6 +1689,7 @@ impl Engine {
     }
 
     fn recover(&mut self, reason: Recovery) -> EngineStep {
+        self.page_loop = PageLoop::default();
         if self.config.mode == RunMode::Debug
             && (self.recovery_failures >= 3 || self.recovery_attempts >= 2)
         {
@@ -1726,6 +1776,28 @@ impl Engine {
             return EngineStep::Wait(WaitReason::Confirming);
         }
         self.schedule_recovery_retry()
+    }
+
+    /// Switch a watchdog recovery from an external restart to in-game navigation.
+    pub(crate) fn begin_round_restart(
+        &mut self,
+        ticket: AttemptId,
+        back_on_unknown: bool,
+    ) -> Option<EngineStep> {
+        if self.config.mode != RunMode::Formal
+            || !self.in_run
+            || !matches!(self.recovery, Some(RecoveryAttempt::Dispatch { ticket: id, .. }) if id == ticket)
+        {
+            return None;
+        }
+        self.recovery = None;
+        self.unknown_since = None;
+        self.note_progress();
+        Some(if back_on_unknown {
+            self.recovery_input(ActionTag::RecoveryBack, InputCommand::Back)
+        } else {
+            Self::recheck(Recovery::ClearRecognition)
+        })
     }
 
     fn schedule_recovery_retry(&mut self) -> EngineStep {

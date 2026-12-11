@@ -14,7 +14,7 @@ const GOODS_POINTS: [LogicalPoint; 5] = [
 ];
 const LEAVE: LogicalPoint = LogicalPoint::new(1150, 674);
 const REMOVAL: LogicalPoint = LogicalPoint::new(890, 221);
-const REFRESH: LogicalPoint = LogicalPoint::new(150, 674);
+pub(crate) const REFRESH: LogicalPoint = LogicalPoint::new(150, 674);
 const CONFIRM: LogicalPoint = LogicalPoint::new(843, 454);
 const LOAD_MS: u64 = 2_000;
 const PREVIEW_WAIT_MS: u64 = 3_000;

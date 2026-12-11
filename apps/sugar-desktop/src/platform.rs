@@ -23,6 +23,7 @@ const DEFAULT_DIAGNOSTICS_DIRECTORY: &str = r"D:\友纪战力巡查终端\diagno
 pub enum DesktopWatchdog {
     Pause,
     #[default]
+    RestartRound,
     AdbRestart,
 }
 
@@ -435,7 +436,7 @@ mod tests {
         let root = directory.path().to_owned();
         let store = PlatformStore::open(root.clone(), Vec::new(), None, true).unwrap();
         let initial = store.view().unwrap();
-        assert_eq!(initial.preferences.watchdog, DesktopWatchdog::AdbRestart);
+        assert_eq!(initial.preferences.watchdog, DesktopWatchdog::RestartRound);
         assert_eq!(
             initial.effective_diagnostics,
             std::env::current_exe()

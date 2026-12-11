@@ -189,6 +189,7 @@ actions! {
     RecoveryBack=>NAV, CrystalCancel=>PROTECTED_DIALOG,
 
     RouteSelect=>STATE_RETRY, TunnelNode=>STATE_RETRY, TunnelRecord=>STATE_RETRY, StoryContinue=>STATE_RETRY,
+    StorySafeTap=>STATE,
     TeamModeSwitch=>STATE_RETRY, TeamEnter=>STATE_RETRY, CodexEnter=>STATE_RETRY, SeasonEnter=>STATE_RETRY,
     SeasonSelectionReturn=>STATE_RETRY, BossSelect=>STATE_RETRY, EventTitleReveal=>STATE_RETRY,
     EventChoice=>STATE_RETRY, EventFallbackConfirm=>STATE_RETRY, EventBadge=>STATE_RETRY,

@@ -5,9 +5,11 @@ use crate::{
 };
 
 const CONTINUE: LogicalPoint = LogicalPoint::new(1140, 659);
-const ESCAPE_MENU: LogicalPoint = LogicalPoint::new(1220, 41);
+pub(crate) const ESCAPE_MENU: LogicalPoint = LogicalPoint::new(1220, 41);
+pub(crate) const ESCAPE_CONFIRM: LogicalPoint = LogicalPoint::new(1140, 669);
 const WAYPOINT_RETURN: LogicalPoint = LogicalPoint::new(56, 33);
 const STORAGE_DELETE_WAIT_MS: u64 = 3_000;
+const NOTICE_CLOSE_SETTLE_MS: u64 = 350;
 const STORAGE_DELETE_ATTEMPTS: u8 = 2;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -56,6 +58,10 @@ pub struct ModalObservation {
     pub safe_cancel: Option<LogicalPoint>,
     pub ocr_confirm: Option<LogicalPoint>,
     pub ocr_non_crystal_verified: bool,
+    pub ocr_meaning: Option<ModalMeaning>,
+    pub ocr_body_fingerprint: Option<u64>,
+    pub causal_confirm: Option<LogicalPoint>,
+    pub removal_skip_confirm: Option<LogicalPoint>,
     pub requires_business_owner: bool,
     pub free_card_skip_confirm: Option<LogicalPoint>,
     pub free_equipment_refine_confirm: Option<LogicalPoint>,
@@ -67,10 +73,21 @@ pub struct ModalObservation {
     pub override_decision: Option<RuleDecision>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ModalMeaning {
+    Ordinary,
+    Removal,
+    RemovalSkip,
+    PaidShopRefresh,
+    CodexObservation,
+    CodexGod,
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum NoticeKind {
     #[default]
     Other,
+    CardFlashResult,
     ExplorationRecordUnlocked,
     DifficultyUnlocked,
     /// An independently identified notice outside the removal workflow.
@@ -167,10 +184,13 @@ pub enum StorySide {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CommonObservation {
+    pub escape_menu_visible: bool,
     pub modal: ModalObservation,
     pub notice: NoticeObservation,
     pub detail_override: Option<RuleDecision>,
     pub story_continue: bool,
+    pub story_board: Option<crate::BoardFingerprint>,
+    pub story_safe_retry: bool,
     pub story_side: Option<StorySide>,
     pub battle: BattleObservation,
     pub checkpoint: CheckpointObservation,
@@ -420,10 +440,13 @@ impl CommonState {
                 if page != PageId::Waypoint50 {
                     self.clinic_selection = None;
                 }
-                if !matches!(page, PageId::Waypoint50 | PageId::ClinicReport)
-                    && self
-                        .clinic_payment
-                        .is_some_and(|payment| payment.token.is_none())
+                // A completed treatment can play a story before returning to the same room.
+                if !matches!(
+                    page,
+                    PageId::Waypoint50 | PageId::ClinicReport | PageId::Story
+                ) && self
+                    .clinic_payment
+                    .is_some_and(|payment| payment.token.is_none())
                 {
                     self.clinic_payment = None;
                 }
@@ -748,7 +771,7 @@ fn transaction(tag: ActionTag, point: LogicalPoint, id: Option<TransactionId>) -
     })
 }
 
-fn escape_destination(page: PageId) -> bool {
+pub(crate) fn escape_destination(page: PageId) -> bool {
     use PageId::*;
     matches!(
         page,
@@ -834,7 +857,9 @@ pub(crate) fn decide_common_after_priority(
         Loading | Unknown => RuleDecision::Idle,
         Confirmation | NetworkDialog => modal(ctx, cfg, obs, state),
         Story if subtype == 0 => {
-            if obs.story_continue {
+            if !cfg.debug && obs.story_continue && obs.story_safe_retry {
+                tap(StorySafeTap, LogicalPoint::new(1196, 630), Advanced)
+            } else if obs.story_continue {
                 tap(StoryContinue, LogicalPoint::new(1196, 623), Advanced)
             } else {
                 RuleDecision::Idle
@@ -855,9 +880,7 @@ pub(crate) fn decide_common_after_priority(
             },
             Departed,
         ),
-        Escape if state.escape_requested => {
-            tap(EscapeConfirm, LogicalPoint::new(1140, 669), Departed)
-        }
+        Escape if state.escape_requested => tap(EscapeConfirm, ESCAPE_CONFIRM, Departed),
         Escape => tap(EscapeClose, ESCAPE_MENU, Departed),
         Battle => battle(ctx, cfg, obs, state),
         Settlement => {
@@ -956,14 +979,21 @@ fn modal(
             .or(obs.modal.memory_skip_confirm)
             .or(obs.modal.reward_memory_limit_confirm)
             .or(obs.modal.settlement_skip_validation_confirm)
+            .or(obs.modal.removal_skip_confirm)
+    {
+        return tap(DismissModal, point, Completion::Advanced);
+    }
+    if !cfg.debug
+        && !obs.modal.requires_business_owner
+        && let Some(point) = obs.modal.causal_confirm
     {
         return tap(DismissModal, point, Completion::Advanced);
     }
     if obs.modal.requires_business_owner
         || !cfg.debug
             && !obs.modal.ocr_non_crystal_verified
-            && obs.modal.ocr_confirm.is_none()
-            && obs.modal.hide_checked.is_none()
+            && (obs.modal.ocr_meaning.is_some()
+                || obs.modal.ocr_confirm.is_none() && obs.modal.hide_checked.is_none())
     {
         let cancel = obs.modal.safe_cancel.or_else(|| {
             let identified = obs.modal.hide_checked.is_some();
@@ -1023,13 +1053,24 @@ fn notice(
 ) -> RuleDecision {
     if obs.notice.removal_submitted
         && !obs.notice.removal_confirmed
-        && obs.notice.kind == NoticeKind::Other
+        && matches!(
+            obs.notice.kind,
+            NoticeKind::Other | NoticeKind::CardFlashResult
+        )
     {
         if obs.notice.removal_complete {
             state.removal_receipt_seen = true;
         } else if cfg.debug || ctx.now_ms.saturating_sub(state.entered_at) < 3000 {
             return RuleDecision::Idle;
         }
+    }
+    // These banners are recognizable before the game accepts the close tap.
+    if ctx.frame.page == PageId::Notice
+        && (obs.notice.kind == NoticeKind::CardFlashResult
+            || ctx.frame.subtype == Some(0) && obs.notice.kind == NoticeKind::Other)
+        && ctx.now_ms.saturating_sub(state.entered_at) < NOTICE_CLOSE_SETTLE_MS
+    {
+        return RuleDecision::Idle;
     }
     let point = match obs.notice.kind {
         NoticeKind::ExplorationRecordUnlocked => LogicalPoint::new(640, 675),

@@ -336,7 +336,7 @@ async fn replay_connection(
             prepared,
             super::ConnectionMode::ReadOnly,
             None,
-            None,
+            super::SessionRecovery::Pause,
         )
         .await
         .map_err(anyhow::Error::msg)?;

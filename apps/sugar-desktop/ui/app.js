@@ -696,7 +696,8 @@ function renderPreferences(state) {
   setTextControl("ocr-directory", preferences.ocr_directory);
   setTextControl("complete-rounds", preferences.complete_rounds ?? 0);
   for (const key of fileKeys) setTextControl("ocr-" + key, preferences.ocr_hashes?.[key]);
-  const watchdog = preferences.watchdog === "pause" ? "pause" : "adb_restart";
+  const watchdog = ["pause", "adb_restart"].includes(preferences.watchdog)
+    ? preferences.watchdog : "restart_round";
   document.querySelector(`input[name="watchdog"][value="${watchdog}"]`).checked = true;
   const activeAssets = state.effective_assets && !state.asset_error;
   pill(byId("asset-status"), activeAssets ? "资源包可用" : state.asset_error ? "校验未通过" : "尚未定位", activeAssets ? "good" : "warn");
@@ -776,7 +777,7 @@ async function savePreferences() {
     }
     hashes[key] = value;
   }
-  const watchdog = document.querySelector('input[name="watchdog"]:checked')?.value || "adb_restart";
+  const watchdog = document.querySelector('input[name="watchdog"]:checked')?.value || "restart_round";
   const rounds = byId("complete-rounds");
   if (!rounds.validity.valid) throw new Error("轮数须为 0 至 65535 的整数。");
   const newValues = {
