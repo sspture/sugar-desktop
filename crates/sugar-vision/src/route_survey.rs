@@ -10,6 +10,13 @@ use sugar_core::{
 };
 
 impl Recognizer<'_> {
+    pub fn route_node_details(&self, image: &RgbaFrame, result: &Recognition) -> bool {
+        matches!(
+            PageId::from_raw(result.frame.page_id),
+            Some(PageId::NetworkDialog | PageId::Unknown | PageId::ExpandedMap)
+        ) && route_node_details(self.rule_pixels(image, result))
+    }
+
     pub fn route_survey_view(
         &self,
         image: &RgbaFrame,
@@ -32,6 +39,32 @@ impl Recognizer<'_> {
             )
         })
     }
+}
+
+fn route_node_details(pixels: Pixels<'_>) -> bool {
+    let bright = |x, y| {
+        pixels
+            .absolute(x, y)
+            .is_some_and(|rgb| rgb.into_iter().all(|c| c >= 230))
+    };
+    let dark = |x, y| {
+        pixels
+            .absolute(x, y)
+            .is_some_and(|rgb| rgb.into_iter().all(|c| c <= 40))
+    };
+    // The map's round info icon stays visible; the panel masks the zoom-out control.
+    bright(1216, 116)
+        && bright(1240, 116)
+        && dark(1228, 116)
+        && !expanded_controls(pixels)
+        // The node details have a dashed ruler down the left edge.
+        && [256, 272, 288, 304].into_iter().all(|y| {
+            pixels.absolute(22, y).is_some_and(|[r, g, b]| {
+                r >= 44 && r.abs_diff(g) <= 8 && r.abs_diff(b) <= 8
+            }) && dark(22, y + 4)
+        })
+        && [(1204, 659), (1210, 665), (1216, 671)].into_iter()
+            .all(|(x, y)| dark(x, y))
 }
 
 /// Read one settled viewport. Columns at the faded or clipped screen edges are omitted.
@@ -110,7 +143,19 @@ fn centers(pixels: Pixels<'_>) -> Option<Vec<i32>> {
     }
     let &peak = counts.iter().max()?;
     if peak < 9 {
-        return None;
+        // The short final floor can contain only two regular nodes. Use
+        // its start pin and three visible links instead of the grid density.
+        let [start, next, last] = [178, 342, 506];
+        return ROWS.into_iter().find_map(|y| {
+            if !start_pin(pixels, start, y) {
+                return None;
+            }
+            let boss_y = boss(pixels, last + 237)?;
+            (connected(pixels, start, y, y) == Some(true)
+                && connected(pixels, next, y, y) == Some(true)
+                && connected(pixels, last, y, boss_y) == Some(true))
+            .then(|| vec![start, next, last])
+        });
     }
     let phase = counts.iter().position(|&count| count == peak)? as i32;
     let adjacent: Vec<_> = (-3..=3)
@@ -157,12 +202,12 @@ fn read_tile(pixels: Pixels<'_>, x: i32, y: i32, season: Option<i64>) -> Option<
     let mut tile = tile(match base {
         Terrain::Battle => RouteNode::Battle,
         Terrain::Purple => RouteNode::Elite,
-        Terrain::Event => RouteNode::Event,
+        Terrain::Event if event_plate(pixels, x, y) => RouteNode::Event,
         Terrain::Amber if shop_badge(pixels, x, y) => RouteNode::Shop,
         Terrain::Amber if waypoint(pixels, x, y) => RouteNode::Empty,
         Terrain::Amber if flame(pixels, x, y) => RouteNode::Safety,
         Terrain::Amber => RouteNode::Empty,
-        Terrain::Start | Terrain::Empty => return None,
+        Terrain::Event | Terrain::Start | Terrain::Empty => return None,
     })?;
     match (season, tile.kind) {
         (Some(3), RouteNode::Battle | RouteNode::Elite) => {
@@ -174,6 +219,22 @@ fn read_tile(pixels: Pixels<'_>, x: i32, y: i32, season: Option<i64>) -> Option<
         _ => {}
     }
     Some(tile)
+}
+
+fn event_plate(pixels: Pixels<'_>, x: i32, y: i32) -> bool {
+    // A blue map highlight can match both fill samples. The lower diamond
+    // border also has cyan ink on each side of a real event tile.
+    [-1, 1].into_iter().all(|side| {
+        (7..=13).any(|dy| {
+            (22..=26).any(|dx| {
+                pixels
+                    .absolute(x + side * dx, y + dy)
+                    .is_some_and(|[r, g, b]| {
+                        g >= 145 && g >= r.saturating_add(40) && b >= g.saturating_sub(8)
+                    })
+            })
+        })
+    })
 }
 
 // Gold pixels of the season badges on the CN expanded map. The dark strokes
@@ -391,6 +452,59 @@ mod tests {
         assert_eq!(read_tile(pixels, 342, 365, None), tile(RouteNode::Safety));
         assert_eq!(read_tile(pixels, 506, 365, None), tile(RouteNode::Shop));
         assert_eq!(read_tile(pixels, 670, 365, None), tile(RouteNode::Empty));
+    }
+
+    #[test]
+    fn an_event_tile_needs_a_plate_border_on_both_sides() {
+        let mut bytes = vec![0; FRAME_BYTES];
+        for (x, color) in [(358, [40, 113, 147]), (850, [57, 83, 105])] {
+            for dx in [-24, 24] {
+                paint(&mut bytes, x + dx, 149, color);
+            }
+        }
+        for dx in [-25, 25] {
+            paint(&mut bytes, 358 + dx, 159, [126, 253, 255]);
+        }
+        let frame = RgbaFrame::new(bytes).unwrap();
+        let pixels = frame.view(Rotation::Normal, None);
+        assert_eq!(read_tile(pixels, 358, 149, None), tile(RouteNode::Event));
+        assert_eq!(read_tile(pixels, 850, 149, None), None);
+    }
+
+    #[test]
+    #[ignore = "requires the local S5 navigation incident screenshots"]
+    fn photographed_s5_background_does_not_break_the_map_join() {
+        let folder = std::env::var_os("SUGAR_S5_SURVEY_EVIDENCE").unwrap();
+        let read = |index: u8| {
+            let path = std::path::Path::new(&folder).join(format!("frame-{index:02}.png"));
+            let image = image::open(path).unwrap().into_rgba8();
+            let (width, height) = image.dimensions();
+            let frame = RgbaFrame::from_capture(image.into_raw(), width, height).unwrap();
+            read_route_survey(frame.view(Rotation::Normal, None), Some(5)).unwrap()
+        };
+        let prefix = read(1).append(&read(2)).unwrap().append(&read(3)).unwrap();
+        assert_eq!(prefix.columns.len(), 10);
+        assert_eq!(prefix.tile((8, 1)), None);
+        let joined = prefix.append(&read(4)).expect("verified S5 overlap");
+        assert_eq!(joined.columns.len(), 12);
+    }
+
+    #[test]
+    #[ignore = "requires the local S5 short final-floor map screenshot"]
+    fn photographed_s5_short_final_floor_links_start_to_boss() {
+        let path = std::env::var_os("SUGAR_S5_SHORT_SURVEY").unwrap();
+        let pixels = image::open(path).unwrap().into_rgba8();
+        let (width, height) = pixels.dimensions();
+        let frame = RgbaFrame::from_capture(pixels.into_raw(), width, height).unwrap();
+        let view = read_route_survey(frame.view(Rotation::Normal, None), Some(5))
+            .expect("the short S5 floor still has a complete map");
+        assert_eq!(view.start, Some((0, 3)));
+        assert_eq!(view.columns.len(), 3);
+        assert_eq!(view.tile((1, 3)).unwrap().kind, RouteNode::Event);
+        assert_eq!(view.tile((2, 3)).unwrap().kind, RouteNode::Shop);
+        assert_eq!(view.boss_from, BTreeSet::from([(2, 3)]));
+        assert!(view.links[&(0, 3)].contains(&(1, 3)));
+        assert!(view.links[&(1, 3)].contains(&(2, 3)));
     }
 
     #[test]

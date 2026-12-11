@@ -11,7 +11,7 @@ use std::{
 use sugar_core::{
     ActionIntent, ActionTag, AttemptId, DeliveryReport, EngineConfig, EngineEvent, EngineStep,
     EventQuotas, FrameQuality, FrameSnapshot, GoalLedger, GoalStatus, InputCommand, PageId,
-    PauseReason, ReceiptEvidence, Recovery, RecoveryIntent, Rotation, RunMode, TransactionId,
+    PauseReason, ReceiptEvidence, Recovery, RecoveryIntent, Rotation, RunMode,
     round::{Round, RoundConfig, RoundObservation, RoundStep},
 };
 use sugar_driver::{
@@ -45,7 +45,6 @@ pub enum Control {
     StopRun,
     /// End the device session and terminate the actor.
     Stop,
-    VerifiedCancel(TransactionId),
     RouteNavigation(bool),
     /// Capture and diagnose a single idle or paused frame without running rules.
     RefreshFrame,
@@ -109,7 +108,6 @@ pub enum RunEvent {
         report: DeliveryReport,
     },
     Timing(Box<TimingEvent>),
-    Cancelled(TransactionId),
     Release(DriverResult<()>),
     CaptureFailed(DriverError),
     ObservationFailed(String),
@@ -148,7 +146,6 @@ pub enum StartError {
     TimedOut,
     Unavailable,
     NotIdle,
-    PendingReceipt,
 }
 
 #[derive(Debug)]
@@ -493,17 +490,6 @@ impl<D: DeviceDriver> Actor<D> {
                 self.pause = None;
                 self.release().await;
             }
-            Control::VerifiedCancel(id)
-                if self
-                    .round
-                    .engine
-                    .active_receipts()
-                    .any(|token| token.transaction == id) =>
-            {
-                self.round
-                    .control(self.now(), EngineEvent::VerifiedCancel(id));
-                self.emit(RunEvent::Cancelled(id));
-            }
             Control::RouteNavigation(enabled) => {
                 self.set_route_navigation(enabled);
             }
@@ -525,10 +511,6 @@ impl<D: DeviceDriver> Actor<D> {
         }
         if Instant::now() >= deadline || reply.is_closed() {
             let _ = reply.send(Err(StartError::TimedOut));
-            return;
-        }
-        if self.round.engine.active_receipt_count() != 0 {
-            let _ = reply.send(Err(StartError::PendingReceipt));
             return;
         }
         let (ready, configured) = oneshot::channel();
@@ -561,17 +543,12 @@ impl<D: DeviceDriver> Actor<D> {
             return;
         }
         rules.disable_route_survey = self.round.config.disable_route_survey;
-        if activate.send(()).is_err()
-            || !self.round.restart_with_config(
-                self.now(),
-                config.engine,
-                rules,
-                config.goals.clone(),
-            )
-        {
+        if activate.send(()).is_err() {
             let _ = reply.send(Err(StartError::Unavailable));
             return;
         }
+        self.round
+            .restart_with_config(self.now(), config.engine, rules, config.goals.clone());
         self.initial_goals = config.goals.clone();
         self.observation_config = Arc::new(self.round.config.clone());
         self.diagnosis = None;
@@ -833,6 +810,7 @@ impl<D: DeviceDriver> Actor<D> {
             && let Some(incident) = trace.observe(IncidentObservation {
                 now_ms,
                 season: self.round.config.season.season,
+                visit: self.round.engine.visit(),
                 confirmed: self.round.engine.current_page() == Some(diagnosis.frame.page),
                 postcondition: matches!(step, EngineStep::Act(intent)
                     if self.round.engine.pending_attempt() == Some(intent.attempt)),
@@ -892,9 +870,10 @@ impl<D: DeviceDriver> Actor<D> {
 
     async fn recover(&mut self, intent: RecoveryIntent, ticket: AttemptId) {
         let formal = self.round.engine.mode() == RunMode::Formal;
-        let handler = self.recover.clone().filter(|_| {
-            formal || !self.formal_recovery_only && self.round.engine.active_receipt_count() == 0
-        });
+        let handler = self
+            .recover
+            .clone()
+            .filter(|_| formal || !self.formal_recovery_only);
         let has_handler = handler.is_some();
         let mut interrupted = None;
         let success = if let Some(handler) = handler {
@@ -1055,13 +1034,11 @@ impl<D: DeviceDriver> Actor<D> {
                     biased;
                     command = self.control.recv() => {
                         let command = command.unwrap_or(Control::Stop);
-                        let interrupt = command.interrupts_work()
-                            || matches!(command, Control::VerifiedCancel(id) if intent.transaction == Some(id));
-                        if interrupt {
+                        if command.interrupts_work() {
                             let report = delivery_report(Err(delivery.cancel()), &delivery);
                             break (report, Some(command), None);
                         }
-                        if matches!(command, Control::VerifiedCancel(_) | Control::RouteNavigation(_)) && deferred.len() < 32 {
+                        if matches!(command, Control::RouteNavigation(_)) && deferred.len() < 32 {
                             deferred.push(command);
                         }
                     }
@@ -1089,9 +1066,6 @@ impl<D: DeviceDriver> Actor<D> {
             trace.clear();
         }
         if let Some(command) = interruption {
-            if matches!(input, PhysicalInput::Swipe { .. }) && !command.interrupts_work() {
-                self.release().await;
-            }
             self.command(command).await;
         } else if matches!(input, PhysicalInput::Swipe { .. }) && report != DeliveryReport::Sent {
             self.release().await;
@@ -1333,6 +1307,69 @@ mod tests {
                 rules: RoundObservation::default(),
             })
         }
+    }
+
+    #[tokio::test]
+    async fn configured_start_resets_pending_receipts_and_applies_new_goals() {
+        use sugar_core::{ActionSpec, TransactionId};
+
+        let mut previous = round();
+        let receipt = ReceiptEvidence {
+            transaction: TransactionId(1),
+            action: ActionTag::PaidRewardConfirm,
+        };
+        previous
+            .engine
+            .on_frame(1, FrameSnapshot::known(1, PageId::Shop), |_| {
+                RuleDecision::Idle
+            });
+        let EngineStep::Act(intent) =
+            previous
+                .engine
+                .on_frame(2, FrameSnapshot::known(2, PageId::Shop), |_| {
+                    RuleDecision::Offer(
+                        ActionSpec::transaction(receipt.action, [640, 360], receipt.transaction)
+                            .unwrap(),
+                    )
+                })
+        else {
+            panic!("fixture must issue a purchase transaction");
+        };
+        previous.control(
+            3,
+            EngineEvent::Delivery(intent.attempt, DeliveryReport::DeliveryUnknown),
+        );
+        let driver = ReplayDriver::new(Vec::new(), None).with_simulated_delivery([]);
+        let (runner, channels) = Runner::new(
+            TimedDriver::new(driver, Duration::from_secs(1)),
+            NoFrames,
+            previous,
+        );
+        assert_eq!(channels.status.borrow().pending, [receipt]);
+        let actor = tokio::spawn(runner.run());
+        let next = round();
+        let config = Arc::new(RunConfiguration {
+            engine: EngineConfig::default(),
+            rules: next.config,
+            goals: GoalLedger::new(GoalConfig {
+                actor: GoalActor::Top,
+                section: GoalSection::FullFlow,
+                opening_chapter: false,
+                linked_s3: false,
+                targets: Vec::new(),
+                quotas: EventQuotas { copy: 2, remove: 0 },
+            }),
+            vision: Config::default(),
+        });
+        let started = start_configured(&channels.control, config, Duration::from_secs(1)).await;
+        channels.control.send(Control::Stop).await.unwrap();
+        let final_round = actor.await.unwrap();
+
+        let started = started.unwrap();
+        assert_eq!(started.state, RunState::Running);
+        assert!(started.pending.is_empty());
+        assert_eq!(started.quotas.copy, 2);
+        assert_eq!(final_round.goals.quota_remaining().copy, 2);
     }
 
     #[tokio::test]

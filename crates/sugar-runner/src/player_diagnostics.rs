@@ -1,5 +1,6 @@
 //! Detect repeatable runtime failures without taking new screenshots or changing decisions.
 use std::{
+    collections::HashSet,
     fmt,
     hash::{DefaultHasher, Hash, Hasher},
     sync::Arc,
@@ -11,7 +12,7 @@ use sugar_core::{
     LogicalPoint, PageId, PageVisit, PauseReason, Recovery, RecoveryIntent, WaitReason,
     is_interrupt_page,
     round::RoundObservation,
-    route_events::{EventEvidence, EventIdentity, EventTitle},
+    route_events::{EventEvidence, EventIdentity, EventReviewIssue, EventTitle, SelectionProof},
     route_shop::RefreshPrice,
     seasons::Season,
 };
@@ -22,6 +23,7 @@ use crate::{Diagnosis, InputRejection};
 const REPEATED_FAILURES: u32 = 3;
 const EVENT_GRACE_MS: u64 = 6_000;
 const EVENT_REPEAT_MS: u64 = 10_000;
+const EVENT_SAMPLE_STABLE_MS: u64 = 250;
 const MATCH_WINDOW_MS: u64 = 30_000;
 // The refresh action is a Navigate to this canonical shop control.
 const SHOP_REFRESH: LogicalPoint = LogicalPoint::new(150, 674);
@@ -53,6 +55,7 @@ pub struct DiagnosticIncident {
 pub(crate) struct IncidentObservation<'a> {
     pub now_ms: u64,
     pub season: Season,
+    pub visit: PageVisit,
     pub confirmed: bool,
     pub postcondition: bool,
     pub step: &'a EngineStep,
@@ -75,6 +78,7 @@ pub(crate) struct IncidentTrace {
     staged: Option<StagedAction>,
     shop: Option<ShopAttempt>,
     unread_event: Option<UnreadEvent>,
+    event_samples: EventSamples,
     sent: Option<FailedAction>,
     delivery_error: Option<FailedAction>,
 }
@@ -157,6 +161,157 @@ struct UnreadEvent {
     samples: u32,
 }
 
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum EventSample {
+    MissedText,
+    ConflictingRecognition,
+    FoldedTitle,
+    OptionVariant,
+    Confirmation,
+}
+
+impl EventSample {
+    fn read(event: &EventEvidence) -> Option<Self> {
+        if !event.partial
+            && event.selected == SelectionProof::Selected
+            && event.selected_ordinal.is_some()
+        {
+            return Some(Self::Confirmation);
+        }
+        let review = event.text_review.as_ref();
+        if event.title == EventTitle::Collapsed || event.title_folded {
+            return Some(Self::FoldedTitle);
+        }
+        let review = review?;
+        match review.issue {
+            Some(EventReviewIssue::ContradictingOrder) => Some(Self::ConflictingRecognition),
+            Some(EventReviewIssue::UnverifiedBody) => Some(Self::MissedText),
+            _ if event.title == EventTitle::OcrAttempted && review.title.is_none()
+                || review.options.iter().any(Option::is_none) =>
+            {
+                Some(Self::MissedText)
+            }
+            _ if event.option_variant || review.issue.is_some() && !review.options.is_empty() => {
+                Some(Self::OptionVariant)
+            }
+            _ => None,
+        }
+    }
+
+    fn label(self) -> (&'static str, &'static str) {
+        match self {
+            Self::MissedText => ("missedText", "事件文字漏读"),
+            Self::ConflictingRecognition => ("conflictingRecognition", "事件疑似误认"),
+            Self::FoldedTitle => ("foldedTitle", "事件标题折叠"),
+            Self::OptionVariant => ("optionVariant", "事件选项变体"),
+            Self::Confirmation => ("confirmation", "事件选项确认态"),
+        }
+    }
+}
+
+#[derive(Default)]
+struct EventSamples {
+    visit: Option<PageVisit>,
+    pending: Option<PendingEventSample>,
+    seen: HashSet<(EventSample, u64)>,
+}
+
+struct PendingEventSample {
+    key: (EventSample, u64),
+    at_ms: u64,
+    sequence: u64,
+}
+
+impl EventSamples {
+    fn observe(
+        &mut self,
+        view: &IncidentObservation<'_>,
+        kind: EventSample,
+    ) -> Option<DiagnosticIncident> {
+        if self.visit != Some(view.visit) {
+            self.visit = Some(view.visit);
+            self.pending = None;
+            self.seen.clear();
+        }
+        let event = &view.rules.route.event;
+        let review = event.text_review.as_ref();
+        let mut hash = DefaultHasher::new();
+        event_scene(event).hash(&mut hash);
+        event.board.hash(&mut hash);
+        view.diagnosis.frame.subtype.hash(&mut hash);
+        if event.board.is_none() {
+            if let Some(review) = review {
+                for option in &review.options {
+                    option
+                        .as_deref()
+                        .map(str::split_whitespace)
+                        .into_iter()
+                        .flatten()
+                        .for_each(|word| word.hash(&mut hash));
+                    option.is_some().hash(&mut hash);
+                }
+            }
+            for (index, panel) in event.fallback_panels.iter().enumerate() {
+                if review
+                    .and_then(|read| read.options.get(index))
+                    .is_none_or(Option::is_none)
+                {
+                    panel.title.hash(&mut hash);
+                }
+            }
+        }
+        if kind == EventSample::Confirmation {
+            event.selected_ordinal.hash(&mut hash);
+        }
+        let scene = hash.finish();
+        let key = (kind, scene);
+        // Within this confirmed visit the selection marker is stable even when OCR is not.
+        let seen_key = if kind == EventSample::Confirmation {
+            (kind, event.selected_ordinal.unwrap_or_default() as u64)
+        } else {
+            key
+        };
+        if self.seen.contains(&seen_key) {
+            self.pending = None;
+            return None;
+        }
+        if !matches!(kind, EventSample::Confirmation | EventSample::FoldedTitle) {
+            let sequence = view.diagnosis.frame.sequence;
+            let Some(pending) = self.pending.as_ref().filter(|pending| pending.key == key) else {
+                self.pending = Some(PendingEventSample {
+                    key,
+                    at_ms: view.now_ms,
+                    sequence,
+                });
+                return None;
+            };
+            if sequence <= pending.sequence
+                || view.now_ms.saturating_sub(pending.at_ms) < EVENT_SAMPLE_STABLE_MS
+            {
+                return None;
+            }
+        }
+        self.pending = None;
+        self.seen.insert(seen_key);
+        let (sample, title) = kind.label();
+        Some(DiagnosticIncident {
+            key: format!("{:?}:eventSample:{sample}:{scene:016x}", view.season),
+            title: title.into(),
+            frames: vec![view.shot()],
+            details: json!({
+                "kind": "eventSample",
+                "sample": sample,
+                "title": event.name.as_ref().or_else(|| review.and_then(|read| read.title.as_ref())),
+                "stage": event.stage.as_ref().map(|stage| stage.as_str()),
+                "issue": review.and_then(|read| read.issue).map(|issue| format!("{issue:?}")),
+                "options": review.map(|read| &read.options),
+                "selectedPosition": event.selected_ordinal,
+                "selectionProof": format!("{:?}", event.selected),
+            }),
+        })
+    }
+}
+
 struct FailedAction {
     key: String,
     frame: IncidentFrame,
@@ -186,6 +341,16 @@ impl IncidentTrace {
         if frame.page != PageId::Event {
             self.unread_event = None;
         }
+        let training = (frame.page == PageId::Event
+            && !matches!(view.step, EngineStep::HoldForUser(_)))
+        .then(|| EventSample::read(&view.rules.route.event))
+        .flatten();
+        let sample = if let Some(kind) = training {
+            self.event_samples.observe(&view, kind)
+        } else {
+            self.event_samples.pending = None;
+            None
+        };
         if !is_interrupt_page(frame.page) {
             if frame.page != PageId::Shop {
                 self.shop = None;
@@ -206,7 +371,7 @@ impl IncidentTrace {
             if matches!(frame.page, PageId::Battle | PageId::Loading | PageId::Login)
                 || matches!(intent.input, InputCommand::TouchUp)
             {
-                return None;
+                return sample;
             }
             let action = match (frame.page, intent.action, &intent.input) {
                 (PageId::Shop, ActionTag::Navigate, InputCommand::Tap(point))
@@ -254,7 +419,7 @@ impl IncidentTrace {
                 action,
                 frame: view.shot(),
             });
-            return None;
+            return sample;
         }
         if let EngineStep::HoldForUser(reason) = view.step {
             let code = match reason {
@@ -262,7 +427,6 @@ impl IncidentTrace {
                 PauseReason::CrystalSpendGuard | PauseReason::CrystalSpendGuardBlocked => {
                     "crystalGuard"
                 }
-                PauseReason::ReceiptUnverified(_) => "receiptUnverified",
                 PauseReason::UnknownInDebug => "unrecognized",
                 PauseReason::StalledInDebug => "stalled",
                 PauseReason::ActionNeedsUser => "actionNeedsUser",
@@ -283,6 +447,10 @@ impl IncidentTrace {
         }
         if frame.page != PageId::Event {
             return None;
+        }
+        if training.is_some() {
+            self.unread_event = None;
+            return sample;
         }
         let event = &view.rules.route.event;
         let review = event.text_review.as_ref();

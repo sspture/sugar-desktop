@@ -178,7 +178,7 @@ impl DesireShopState {
                 Some(RewardPlan::tracked(
                     action,
                     qualified.then_some(GoalFact::Desire(target)),
-                    RewardProof::ShopReturn { intermediary: None },
+                    RewardProof::OwnedDesireReceipt,
                 ))
             }
             _ => idle(),

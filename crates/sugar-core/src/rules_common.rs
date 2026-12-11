@@ -56,12 +56,13 @@ pub struct ModalObservation {
     pub safe_cancel: Option<LogicalPoint>,
     pub ocr_confirm: Option<LogicalPoint>,
     pub ocr_non_crystal_verified: bool,
+    pub requires_business_owner: bool,
     pub free_card_skip_confirm: Option<LogicalPoint>,
     pub free_equipment_refine_confirm: Option<LogicalPoint>,
     pub memory_skip_confirm: Option<LogicalPoint>,
+    pub reward_memory_limit_confirm: Option<LogicalPoint>,
     pub settlement_skip_validation_confirm: Option<LogicalPoint>,
     pub manual_season_observation: bool,
-    pub protected: bool,
     /// Verified decision from the owning codex, removal, flash, or route rule.
     pub override_decision: Option<RuleDecision>,
 }
@@ -148,6 +149,8 @@ pub struct StorageObservation {
     pub removable: [Option<bool>; 3],
     pub delete_points: [Option<LogicalPoint>; 3],
     pub cultivation_slot: u8,
+    /// After attaching mid-run, the preceding goal receipts may not be available.
+    pub(crate) resumed_without_entry: bool,
     pub qualified: bool,
     pub save_unqualified_clear: bool,
     pub season_preferences_only: bool,
@@ -920,9 +923,6 @@ fn modal(
     if !reconnect && state.linked_page == Some(PageId::Dice) {
         return RuleDecision::Idle;
     }
-    if obs.modal.protected {
-        return hold();
-    }
     if confirmation && obs.modal.startup_cancel && state.clinic_payment.is_none() {
         return tap(
             DismissModal,
@@ -931,10 +931,14 @@ fn modal(
         );
     }
     let clinic_context = state.linked_page == Some(PageId::Waypoint50) && state.clinic_requested;
-    if state.clinic_payment.is_some()
-        || !reconnect && cfg.clinic == ClinicMode::Gold && clinic_context
+    if !reconnect
+        && cfg.clinic == ClinicMode::Gold
+        && clinic_context
+        && state.clinic_payment.is_none()
     {
-        return hold();
+        return obs.modal.safe_cancel.map_or(RuleDecision::Idle, |point| {
+            tap(DismissModal, point, Completion::Advanced)
+        });
     }
     if reconnect {
         return if cfg.reconnect {
@@ -950,11 +954,17 @@ fn modal(
             .free_card_skip_confirm
             .or(obs.modal.free_equipment_refine_confirm)
             .or(obs.modal.memory_skip_confirm)
+            .or(obs.modal.reward_memory_limit_confirm)
             .or(obs.modal.settlement_skip_validation_confirm)
     {
         return tap(DismissModal, point, Completion::Advanced);
     }
-    if !cfg.debug && !obs.modal.ocr_non_crystal_verified {
+    if obs.modal.requires_business_owner
+        || !cfg.debug
+            && !obs.modal.ocr_non_crystal_verified
+            && obs.modal.ocr_confirm.is_none()
+            && obs.modal.hide_checked.is_none()
+    {
         let cancel = obs.modal.safe_cancel.or_else(|| {
             let identified = obs.modal.hide_checked.is_some();
             match (confirmation, subtype) {
@@ -1231,7 +1241,7 @@ fn extra_reward(
             {
                 return Some(RuleDecision::Idle);
             }
-            if payment.token.is_some() {
+            if payment.token.is_some() && ctx.now_ms.saturating_sub(payment.at) < 3000 {
                 return Some(RuleDecision::Idle);
             }
             state.extra_reward_handled = true;
@@ -1358,14 +1368,16 @@ fn storage(
     let qualified = evidence.qualified;
     let save_unqualified = cfg.save_cleared_runs || evidence.save_unqualified_clear;
     let clear = flow.boss && flow.cleared;
-    let keep = !(flow.failed || flow.aborted || flow.escape_seen || state.escape_requested)
+    let failed_or_aborted =
+        flow.failed || flow.aborted || flow.escape_seen || state.escape_requested;
+    let keep = !failed_or_aborted
         && (qualified
             || flow.result && (evidence.season_preferences_only || save_unqualified && clear));
+    let preserve = keep || !cfg.debug && !failed_or_aborted && evidence.resumed_without_entry;
     // Without a verified cultivation index, no row may be assumed safe to delete.
-    let can_delete =
-        cultivation < evidence.removable.len() && !obs.modal.protected && !ctx.has_suspended;
+    let can_delete = cultivation < evidence.removable.len() && !ctx.has_suspended;
     for (slot, removable) in evidence.removable.iter_mut().enumerate() {
-        if keep && slot == cultivation {
+        if preserve && slot == cultivation {
             continue;
         }
         if let Some(deletion) = &mut state.storage_deletions[slot] {
@@ -1396,7 +1408,7 @@ fn storage(
         let target = evidence.removable.get(cultivation).copied().flatten();
         let uncertain = cultivation >= evidence.removable.len()
             || evidence.removable.iter().enumerate().any(|(slot, ready)| {
-                if keep && slot == cultivation {
+                if preserve && slot == cultivation {
                     ready.is_none()
                 } else {
                     *ready != Some(false)
@@ -1410,7 +1422,7 @@ fn storage(
         }
         disposition = if keep && target == Some(true) {
             StorageDisposition::Keep
-        } else if uncertain {
+        } else if uncertain || preserve && !keep && target == Some(true) {
             StorageDisposition::Unreadable
         } else {
             StorageDisposition::Discard

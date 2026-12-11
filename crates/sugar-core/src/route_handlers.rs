@@ -60,6 +60,7 @@ pub struct RouteObservation {
     pub map: Option<MapEvidence>,
     pub survey_enabled: bool,
     pub survey_view: Option<crate::route_survey::MapView>,
+    pub survey_node_details: bool,
     pub map_signals: MapSignals,
     pub event: EventEvidence,
     pub shop: ShopEvidence,
@@ -69,6 +70,23 @@ pub struct RouteObservation {
     pub treasury_foreground: bool,
     pub treasury_rotation: Option<crate::Rotation>,
     pub card_demand: Option<CardRouteDemand>,
+}
+
+impl RouteObservation {
+    pub fn normalize_treasury(&self, frame: &mut crate::FrameSnapshot) -> bool {
+        if !self.treasury_foreground
+            || !matches!(frame.page, PageId::Unknown | PageId::Event)
+            || frame.flags.network_retry
+            || frame.flags.overlay_incomplete
+        {
+            return false;
+        }
+        frame.page = PageId::Event;
+        frame.quality = crate::FrameQuality::Known;
+        frame.rotation = self.treasury_rotation.or(frame.rotation);
+        frame.subtype = frame.subtype.or(Some(1));
+        true
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

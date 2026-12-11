@@ -178,8 +178,12 @@ impl Recognizer<'_> {
                     .is_some_and(|name| name == "receipt");
                     if result.frame.page_id == PageId::Notice.raw() && receipt {
                         if let Some(items) = items {
-                            recipient.readback.notice_name =
-                                items.desire(pixels, rect(566, 170, 198, 35));
+                            let area = rect(566, 170, 198, 35);
+                            recipient.readback.notice_name = items
+                                .desire(pixels, area)
+                                .or_else(|| items.card(pixels, area));
+                            recipient.readback.purchase_gear =
+                                items.gear(pixels, area).map(|gear| (gear.slot, gear.name));
                         } else {
                             recipient.readback.notice_name = models
                                 .read("判据_卡牌", [411, 467, 567, 737])

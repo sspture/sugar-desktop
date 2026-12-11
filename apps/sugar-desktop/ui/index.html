@@ -85,15 +85,7 @@
             </div>
           </section>
           <div class="runtime-alerts" id="runtime-alerts" hidden>
-            <p id="pause-reason" class="pause-status" hidden></p>
-            <section id="receipt-warning" class="receipt-warning" role="alert" aria-labelledby="receipt-title" hidden>
-              <h3 id="receipt-title">交易待核实</h3>
-              <p id="receipt-detail"></p>
-              <div class="receipt-actions">
-                <button class="action" type="button" id="confirm-receipt">我已核实当前画面，继续</button>
-                <button class="action danger" type="button" id="cancel-receipt">我已人工取消，清除该待核交易</button>
-              </div>
-            </section>
+            <p id="pause-reason" class="pause-status" role="status"></p>
           </div>
         </div>
 
@@ -188,7 +180,7 @@
         </section>
         <details class="surface advanced-paths" id="advanced-run-settings">
           <summary><svg class="icon" aria-hidden="true" viewBox="0 0 16 16"><path d="m6 4 4 4-4 4"/></svg>高级运行</summary>
-          <p class="field-hint">下次开始时应用。先处理当前待核交易。</p>
+          <p class="field-hint">下次开始时应用。</p>
           <fieldset class="advanced-content run-settings-fields" id="advanced-run-fields" aria-label="高级运行" disabled>
             <label class="field" for="run-cadence">采帧节奏<select id="run-cadence"><option value="0">快速</option><option value="1">标准</option><option value="2">省资源</option></select></label>
             <label class="field" for="run-delay">操作延迟倍率<select id="run-delay"></select></label>
@@ -203,7 +195,7 @@
             <div class="path-fields">
               <label class="field" for="asset-path">runtime-data.zip 路径<input id="asset-path" type="text" placeholder="留空时自动定位" autocomplete="off" spellcheck="false"></label>
               <label class="field" for="adb-path">ADB 可执行文件<input id="adb-path" type="text" placeholder="adb" autocomplete="off" spellcheck="false"></label>
-              <label class="field ocr-path" for="diagnostics-directory">截图诊断目录<input id="diagnostics-directory" type="text" placeholder="D:\友纪战力巡查终端\diagnostics" autocomplete="off" spellcheck="false"></label>
+              <label class="field ocr-path" for="diagnostics-directory">截图诊断目录<input id="diagnostics-directory" type="text" placeholder="程序同级 diagnostics" autocomplete="off" spellcheck="false"></label>
               <label class="field ocr-path" for="ocr-directory">PP-OCR 模型目录<input id="ocr-directory" type="text" placeholder="留空时查找程序同级 models/ppocr" autocomplete="off" spellcheck="false"></label>
             </div>
             <div id="ocr-files" class="ocr-files">
@@ -226,17 +218,6 @@
         <span class="community">交流群 <span>454611726</span></span>
     </footer>
   </div>
-
-  <dialog id="confirm-dialog" aria-labelledby="confirm-title">
-    <form method="dialog">
-      <h2 id="confirm-title"></h2>
-      <p id="confirm-text"></p>
-      <div class="dialog-actions">
-        <button class="action" value="cancel" autofocus>取消</button>
-        <button class="action primary" value="accept" id="confirm-accept">确认</button>
-      </div>
-    </form>
-  </dialog>
 
   <dialog class="frame-dialog" id="preview-dialog" aria-labelledby="preview-title">
     <div class="section-heading">

@@ -9,7 +9,8 @@ use std::{
 };
 
 use sugar_core::{
-    ActionTag, DeliveryReport, EngineStep, FrameSnapshot, GoalLedger, PageId, Recovery, WaitReason,
+    ActionTag, DeliveryReport, EngineEvent, EngineStep, FrameSnapshot, GoalLedger, InputCommand,
+    LogicalPoint, PageId, Recovery, WaitReason,
     round::{Round, RoundConfig},
     route_events::{EventIdentity, EventTitle},
     settings::{SettingsCatalog, SugarSettings},
@@ -38,8 +39,74 @@ fn frame(name: &str) -> RgbaFrame {
 }
 
 enum Fault {
+    None,
     CloseAnchor(Arc<AtomicBool>),
     EventBinding,
+}
+
+#[test]
+#[ignore = "requires the three local S3 route-node captures and portable runtime bundle"]
+fn real_node_details_never_reach_the_network_dialog_rule() {
+    for name in [
+        "frame-1796915841144-0.png",
+        "frame-1796915859502-1.png",
+        "frame-1796915876176-2.png",
+    ] {
+        let (mut observer, mut round) = ready(Fault::None);
+        let compact = frame("frame-1796889139372-0.png");
+        let details = frame(name);
+        let expanded = frame("frame-1796889150721-1.png");
+        let mut dismissal = false;
+        let mut back = false;
+        for (idx, (now, image)) in [
+            (0, &compact),
+            (200, &compact),
+            (950, &details),
+            (1_150, &details),
+            (1_450, &details),
+            (2_500, &details),
+            (3_200, &expanded),
+            (3_450, &expanded),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let seen = observer
+                .observe(image, idx as u64 + 1, &round.config, &round.goals)
+                .unwrap();
+            if std::ptr::eq(image, &details) {
+                assert_eq!(seen.diagnosis.frame.page, PageId::ExpandedMap, "{name}");
+                assert_eq!(
+                    seen.diagnosis.proof.as_deref(),
+                    Some("route-map-node-details")
+                );
+                assert!(seen.rules.route.survey_view.is_none());
+            } else {
+                assert!(!seen.rules.route.survey_node_details);
+            }
+            let result = round.on_frame(now, seen.diagnosis.frame, &seen.rules);
+            if let EngineStep::Act(intent) = result.engine {
+                assert_ne!(intent.action, ActionTag::DismissModal);
+                match intent.input {
+                    InputCommand::Tap(point) if point == LogicalPoint::new(1210, 665) => {
+                        assert!(!dismissal && std::ptr::eq(image, &details));
+                        dismissal = true;
+                    }
+                    InputCommand::Back => {
+                        assert!(dismissal && !back && std::ptr::eq(image, &details));
+                        back = true;
+                    }
+                    _ => {}
+                }
+                round.control(
+                    now + 1,
+                    EngineEvent::Delivery(intent.attempt, DeliveryReport::Sent),
+                );
+            }
+        }
+        assert!(dismissal, "{name} did not try to dismiss the details");
+        assert!(back, "{name} did not try bounded recovery when held open");
+    }
 }
 
 struct FaultObserver {

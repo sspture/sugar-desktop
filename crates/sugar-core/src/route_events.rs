@@ -144,6 +144,26 @@ pub struct EventTextReview {
     pub issue: Option<EventReviewIssue>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum EventPanelSafety {
+    #[default]
+    Unread,
+    Ordinary,
+    Exit,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct EventPanelRead {
+    pub lines: Vec<String>,
+    pub safety: EventPanelSafety,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EventCandidate {
+    pub stage: EventStageId,
+    pub options: Vec<EventOption>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EventReviewIssue {
     IncompleteOptions,
@@ -166,8 +186,11 @@ pub struct EventEvidence {
     pub identity: EventIdentity,
     pub name: Option<String>,
     pub text_review: Option<EventTextReview>,
-    /// An OCR board without a unique binding permits only independently proven exits.
+    /// Unbound OCR boards require independent evidence for the specific slot clicked.
     pub require_verified_options: bool,
+    pub panel_text: Vec<EventPanelRead>,
+    pub panel_boards: Vec<Option<BoardFingerprint>>,
+    pub catalog_candidates: Vec<EventCandidate>,
     pub reveal_title_before_choice: bool,
     pub event_id: Option<EventId>,
     pub stage: Option<EventStageId>,
@@ -179,6 +202,8 @@ pub struct EventEvidence {
     pub verified_fixed_choice: Option<usize>,
     pub title_preset: Option<usize>,
     pub title: EventTitle,
+    pub title_folded: bool,
+    pub option_variant: bool,
     pub selected: SelectionProof,
     pub selected_ordinal: Option<usize>,
     pub partial: bool,
@@ -191,6 +216,31 @@ pub struct EventEvidence {
     pub treasury: Option<TreasuryWitness>,
 }
 
+impl EventEvidence {
+    fn panel_safety(&self, ordinal: usize) -> EventPanelSafety {
+        self.panel_text
+            .get(ordinal - 1)
+            .map_or(EventPanelSafety::Unread, |panel| panel.safety)
+    }
+
+    fn observed_title(&self) -> Option<&str> {
+        self.text_review
+            .as_ref()
+            .and_then(|review| review.title.as_deref())
+            .or_else(|| {
+                (self.identity == EventIdentity::Verified || self.verified_fixed_choice.is_some())
+                    .then_some(self.name.as_deref())
+                    .flatten()
+            })
+    }
+
+    fn observed_options(&self) -> &[Option<String>] {
+        self.text_review
+            .as_ref()
+            .map_or(&[], |review| review.options.as_slice())
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EventDecision {
     pub identity: EventIdentity,
@@ -198,6 +248,7 @@ pub struct EventDecision {
     pub name: Option<String>,
     pub choice: Option<EventDecisionChoice>,
     pub text_review: Option<EventTextReview>,
+    pub fallback_ocr_lines: Option<Vec<Vec<String>>>,
     /// Available options independently verified as exits, when only such exits are allowed.
     pub safe_exits: Option<usize>,
     pub recovery_reason: Option<&'static str>,
@@ -234,6 +285,7 @@ enum SelectionKind {
     OpeningNeutral,
     Preset,
     Fallback(FallbackPanel),
+    TextChoice,
 }
 
 #[derive(Clone, Debug)]
@@ -247,6 +299,10 @@ struct Selection {
     option: EventOption,
     kind: SelectionKind,
     titles: Vec<Option<BoardFingerprint>>,
+    panel_boards: Vec<Option<BoardFingerprint>>,
+    panel_lines: Vec<Vec<String>>,
+    read_title: Option<String>,
+    read_options: Vec<Option<String>>,
     required: Option<u8>,
     selection_x: u16,
     sequence: u64,
@@ -271,6 +327,37 @@ struct TreasuryRound {
     reward_verified: bool,
 }
 
+#[derive(Clone, Debug)]
+struct EventHeading {
+    layout: u16,
+    board: Option<BoardFingerprint>,
+    title: Option<String>,
+    options: Vec<Option<String>>,
+}
+
+impl EventHeading {
+    fn matches(&self, layout: u16, view: &EventEvidence) -> bool {
+        self.layout == layout
+            && !evidence_conflicts(self.board, view.board)
+            && view.selected != SelectionProof::ChangedBoard
+            && !evidence_conflicts(self.title.as_deref(), view.observed_title())
+            && !option_names_conflict(&self.options, view.observed_options())
+    }
+}
+
+fn evidence_conflicts<T: Eq>(before: Option<T>, after: Option<T>) -> bool {
+    before
+        .zip(after)
+        .is_some_and(|(before, after)| before != after)
+}
+
+fn option_names_conflict(before: &[Option<String>], after: &[Option<String>]) -> bool {
+    before
+        .iter()
+        .zip(after)
+        .any(|(before, after)| evidence_conflicts(before.as_deref(), after.as_deref()))
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RouteEvents {
     visit: Option<PageVisit>,
@@ -280,6 +367,7 @@ pub struct RouteEvents {
     removal: Option<EventRemoval>,
     rejected: Vec<usize>,
     rejected_id: Option<EventId>,
+    heading: Option<EventHeading>,
     title_revealed: bool,
     title_preset_failed: bool,
     title_attempts: Vec<(u64, u64)>,
@@ -328,28 +416,65 @@ impl RouteEvents {
         }
         let verified =
             view.identity == EventIdentity::Verified || view.verified_fixed_choice.is_some();
+        let heading = frame
+            .subtype
+            .and_then(|layout| self.remembered_title(layout, view));
+        let name = view.observed_title().or(heading);
+        let raised_on_same_board = self.selected.as_ref().is_some_and(|selection| {
+            selection.raised_on(view)
+                && selection.matches_visible_board(selection.source_visit, view, true)
+        });
+        let mut review = view.text_review.clone();
+        if let (Some(name), Some(review)) = (name, &mut review) {
+            review.title.get_or_insert_with(|| name.to_owned());
+            if raised_on_same_board
+                && matches!(
+                    review.issue,
+                    Some(EventReviewIssue::IncompleteOptions | EventReviewIssue::UnknownOrder)
+                )
+            {
+                review.issue = None;
+            }
+        }
         let choice = self.selected.as_ref().and_then(|selection| {
             let selecting = matches!(step, EngineStep::Act(intent)
                 if matches!(intent.action, ActionTag::EventChoice | ActionTag::EventFallbackConfirm));
             let issued_now = selecting && (selection.sequence == frame.sequence
                 || selection.confirmation.is_some_and(|(sequence, _)| sequence == frame.sequence));
             let still_visible = (selecting || matches!(step, EngineStep::Wait(_)))
-                && selection.board.is_some() && selection.board == view.board
+                && (selection.board.is_some() && selection.board == view.board || raised_on_same_board)
                 && !view.partial && view.selected != SelectionProof::ChangedBoard;
             (issued_now || still_visible).then(|| EventDecisionChoice {
                 ordinal: selection.ordinal,
-                label: verified.then(|| selection.option.label.clone()).flatten(),
+                label: verified.then(|| selection.option.label.clone()).flatten().or_else(|| {
+                    selection.read_options.get(selection.ordinal - 1).cloned().flatten()
+                }),
                 confirming: selection.confirmation.is_some(),
-                fallback: matches!(selection.kind, SelectionKind::Fallback(_)),
+                fallback: matches!(selection.kind, SelectionKind::Fallback(_) | SelectionKind::TextChoice),
             })
+        });
+        let fallback_ocr_lines = choice.as_ref().filter(|choice| choice.fallback).map(|_| {
+            view.panel_text
+                .iter()
+                .map(|panel| panel.lines.clone())
+                .collect()
         });
         Some(EventDecision {
             identity: view.identity,
-            title: view.title,
-            name: verified.then(|| view.name.clone()).flatten(),
+            title: if name.is_some() {
+                EventTitle::Verified
+            } else {
+                view.title
+            },
+            name: name.map(str::to_owned),
             choice,
-            text_review: view.text_review.clone(),
-            recovery_reason: self.review_retry.as_ref().map(|retry| retry.reason),
+            text_review: review,
+            fallback_ocr_lines,
+            recovery_reason: self
+                .review_retry
+                .as_ref()
+                .filter(|_| !raised_on_same_board)
+                .map(|retry| retry.reason),
             safe_exits: (!verified
                 && view.require_verified_options
                 && !view.fallback_panels.is_empty())
@@ -695,6 +820,22 @@ impl RouteEvents {
             }
         }
         let remove_two = opening && cfg.opening_policy == OpeningPolicy::RemoveTwo;
+        if layout == 1
+            && view.identity != EventIdentity::Verified
+            && view.require_verified_options
+            && !view.panel_boards.is_empty()
+            && view.fallback_panels.len() == 1
+            && !remove_two
+            && !cfg.debug
+            && !view.partial
+            && !view.other_transaction_pending
+            && !ctx.has_suspended
+            && (view.panel_safety(1) != EventPanelSafety::Unread
+                || view.fallback_panels[0].safe_exit)
+            && Self::safe_fallback(view, layout, &self.rejected) == Some(1)
+        {
+            return self.select(ctx, view, layout, 1, SelectionKind::TextChoice, None);
+        }
         if !(neutral.is_some() && view.messenger)
             && (!view.require_verified_options || view.identity == EventIdentity::Verified)
             && !self.title_preset_failed
@@ -734,6 +875,15 @@ impl RouteEvents {
             return self.guard(ctx, cfg, view, reason);
         }
         if view.identity != EventIdentity::Verified {
+            if cfg.enabled
+                && !cfg.debug
+                && !view.partial
+                && !view.other_transaction_pending
+                && !ctx.has_suspended
+                && let Some(ordinal) = self.consensus(cfg, view)
+            {
+                return self.select(ctx, view, layout, ordinal, SelectionKind::TextChoice, None);
+            }
             return self.fallback(ctx, cfg, view, layout);
         }
         if view.options.len() != layout
@@ -859,16 +1009,66 @@ impl RouteEvents {
         self.review_retry = None;
         self.rejected.clear();
         self.rejected_id = None;
-        self.title_revealed = false;
+        if self.heading.is_none() {
+            self.title_revealed = false;
+            self.title_attempts.clear();
+        }
         self.title_preset_failed = false;
-        self.title_attempts.clear();
         self.unread_opening_sequence = None;
         self.titleless_wait = None;
         self.fallback_reprobed = false;
         self.tunnel_record_sent = false;
     }
 
+    fn remembered_title(&self, layout: u16, view: &EventEvidence) -> Option<&str> {
+        self.heading
+            .as_ref()
+            .filter(|heading| heading.matches(layout, view))?
+            .title
+            .as_deref()
+    }
+
+    fn observe_heading(&mut self, layout: u16, view: &EventEvidence) {
+        if self
+            .heading
+            .as_ref()
+            .is_some_and(|heading| !heading.matches(layout, view))
+        {
+            self.clear_heading();
+        }
+        let heading = self.heading.get_or_insert_with(|| EventHeading {
+            layout,
+            board: None,
+            title: None,
+            options: vec![None; usize::from(layout)],
+        });
+        if heading.title.is_none() {
+            heading.title = view.observed_title().map(str::to_owned);
+        }
+        heading.board = heading.board.or(view.board);
+        for (prior, current) in heading.options.iter_mut().zip(view.observed_options()) {
+            if prior.is_none() {
+                prior.clone_from(current);
+            }
+        }
+    }
+
+    fn clear_heading(&mut self) {
+        if self.heading.take().is_some() {
+            self.title_revealed = false;
+            self.title_attempts.clear();
+        }
+    }
+
     fn title(&mut self, ctx: &RuleContext, view: &EventEvidence) -> Option<RuleDecision> {
+        if ctx
+            .frame
+            .subtype
+            .and_then(|layout| self.remembered_title(layout, view))
+            .is_some()
+        {
+            return None;
+        }
         match view.title {
             EventTitle::Collapsed if !self.title_revealed => {
                 self.title_revealed = true;
@@ -942,9 +1142,13 @@ impl RouteEvents {
         let new_read = retry.last.is_none_or(|(sequence, last)| {
             ctx.frame.sequence > sequence && ctx.now_ms.saturating_sub(last) >= REVIEW_INTERVAL_MS
         });
-        let expired = elapsed >= REVIEW_LIMIT_MS;
-        if !expired && (!new_read || retry.retries < REVIEW_RETRIES) {
-            if new_read {
+        let reviewing = if view.panel_boards.is_empty() {
+            elapsed < REVIEW_LIMIT_MS && (!new_read || retry.retries < REVIEW_RETRIES)
+        } else {
+            elapsed < 2_000
+        };
+        if reviewing {
+            if new_read && retry.retries < REVIEW_RETRIES {
                 retry.retries += 1;
                 retry.last = Some((ctx.frame.sequence, ctx.now_ms));
                 return RuleDecision::Recover(Recovery::RecheckFrame);
@@ -956,18 +1160,20 @@ impl RouteEvents {
             && !view.partial
             && self.selected.is_none()
             && view.fallback_panels.len() == layout
-            && let Some((i, &panel)) = view.fallback_panels.iter().enumerate().find(|(i, panel)| {
-                panel.available && panel.safe_exit && !self.rejected.contains(&(i + 1))
-            })
+            && let Some(ordinal) = Self::safe_fallback(view, layout, &self.rejected)
         {
-            return self.select(
-                ctx,
-                view,
-                layout,
-                i + 1,
-                SelectionKind::Fallback(panel),
-                None,
-            );
+            let panel = view.fallback_panels[ordinal - 1];
+            let kind = if view.panel_boards.is_empty() {
+                SelectionKind::Fallback(panel)
+            } else {
+                SelectionKind::TextChoice
+            };
+            return self.select(ctx, view, layout, ordinal, kind, None);
+        }
+        // A blind Back on this foreground event opens the evacuation menu.
+        // Do not keep bouncing between it and the same unread event.
+        if !view.panel_boards.is_empty() && elapsed >= REVIEW_BACK_MS {
+            return RuleDecision::Recover(Recovery::StaticUnknown);
         }
         if elapsed >= REVIEW_BACK_MS && !retry.back_requested {
             retry.back_requested = true;
@@ -995,6 +1201,9 @@ impl RouteEvents {
     ) -> RuleDecision {
         if cfg.debug || view.other_transaction_pending || view.fallback_panels.len() != layout {
             return self.guard(ctx, cfg, view, "事件版面与选项识别冲突");
+        }
+        if view.require_verified_options && !view.panel_boards.is_empty() {
+            return self.guard(ctx, cfg, view, "事件选项需要单独核实");
         }
         let available = |rejected: &[usize]| {
             view.fallback_panels
@@ -1065,6 +1274,36 @@ impl RouteEvents {
         )
     }
 
+    fn safe_fallback(view: &EventEvidence, layout: usize, rejected: &[usize]) -> Option<usize> {
+        let available = |ordinal| {
+            let panel: &FallbackPanel = &view.fallback_panels[ordinal - 1];
+            panel.available && !rejected.contains(&ordinal)
+        };
+        (1..=layout)
+            .rev()
+            .filter(|&ordinal| available(ordinal))
+            .find(|&ordinal| {
+                view.fallback_panels[ordinal - 1].safe_exit
+                    || view.panel_safety(ordinal) == EventPanelSafety::Exit
+            })
+            .or_else(|| {
+                (!view.panel_boards.is_empty())
+                    .then(|| (1..=layout).rev().find(|&ordinal| available(ordinal)))
+                    .flatten()
+            })
+    }
+
+    fn consensus(&self, cfg: &EventConfig, view: &EventEvidence) -> Option<usize> {
+        let mut choices = view.catalog_candidates.iter();
+        let proposal = |candidate: &EventCandidate| {
+            self.rank_options(cfg, view, Some(&candidate.stage), &candidate.options)
+        };
+        let first = proposal(choices.next()?)?;
+        choices
+            .all(|candidate| proposal(candidate) == Some(first))
+            .then_some(first)
+    }
+
     fn fixed(
         &mut self,
         ctx: &RuleContext,
@@ -1089,7 +1328,9 @@ impl RouteEvents {
         };
         let x = CENTERS[layout - 1][index];
         // A proven escape does not verify the catalog row that happened to occupy its slot.
-        let option = if matches!(kind, SelectionKind::Fallback(panel) if panel.safe_exit) {
+        let option = if kind == SelectionKind::TextChoice
+            || matches!(kind, SelectionKind::Fallback(panel) if panel.safe_exit)
+        {
             EventOption::default()
         } else {
             view.options.get(index).cloned().unwrap_or_default()
@@ -1101,7 +1342,8 @@ impl RouteEvents {
             SelectionKind::OpeningGlyph | SelectionKind::Preset => LogicalPoint::new(x, 575),
             SelectionKind::Catalog
             | SelectionKind::OpeningNeutral
-            | SelectionKind::VerifiedFixed => option.target.unwrap_or(LogicalPoint::new(x, 575)),
+            | SelectionKind::VerifiedFixed
+            | SelectionKind::TextChoice => option.target.unwrap_or(LogicalPoint::new(x, 575)),
         };
         if !target.in_bounds() || self.rejected.contains(&ordinal) {
             return RuleDecision::Idle;
@@ -1121,6 +1363,21 @@ impl RouteEvents {
                 .iter()
                 .map(|panel| panel.title)
                 .collect(),
+            panel_boards: view.panel_boards.clone(),
+            panel_lines: view
+                .panel_text
+                .iter()
+                .map(|panel| panel.lines.clone())
+                .collect(),
+            read_title: view
+                .observed_title()
+                .or_else(|| {
+                    ctx.frame
+                        .subtype
+                        .and_then(|layout| self.remembered_title(layout, view))
+                })
+                .map(str::to_owned),
+            read_options: view.observed_options().to_vec(),
             required,
             selection_x: target.0[0],
             sequence: ctx.frame.sequence,
@@ -1177,7 +1434,19 @@ impl RouteEvents {
             return self.guard(ctx, cfg, view, "事件确认后未见可核实的进展");
         }
         let elapsed = ctx.now_ms.saturating_sub(selected.at_ms);
-        if elapsed < 500 || ctx.frame.sequence <= selected.sequence {
+        let lifted = selected.raised_on(view);
+        let live_catalog =
+            selected.kind == SelectionKind::Catalog && !selected.panel_boards.is_empty();
+        let text_choice = selected.kind == SelectionKind::TextChoice;
+        let same_after_fold = lifted
+            && selected.heading_folded(view)
+            && selected.matches_visible_board(ctx.visit, view, true);
+        if same_after_fold && (view.other_transaction_pending || ctx.has_suspended) {
+            return RuleDecision::Idle;
+        }
+        if ctx.frame.sequence <= selected.sequence
+            || elapsed < 500 && !(lifted && (live_catalog || text_choice || same_after_fold))
+        {
             return RuleDecision::Idle;
         }
         let available = view
@@ -1186,6 +1455,42 @@ impl RouteEvents {
             .and_then(|option| option.available);
         if available == Some(false) {
             self.reject_selection();
+            return RuleDecision::Idle;
+        }
+        if live_catalog || text_choice {
+            if view.other_transaction_pending || ctx.has_suspended {
+                return RuleDecision::Idle;
+            }
+            let same_board = selected.matches_visible_board(ctx.visit, view, lifted);
+            if (available == Some(true) || same_after_fold) && same_board {
+                if lifted {
+                    selected.confirmation = Some((ctx.frame.sequence, ctx.now_ms));
+                    let tag = if text_choice {
+                        ActionTag::EventFallbackConfirm
+                    } else {
+                        ActionTag::EventChoice
+                    };
+                    return offer(
+                        tag,
+                        LogicalPoint::new(selected.selection_x, 683),
+                        Completion::Advanced,
+                    );
+                }
+                if view.selected_ordinal.is_none() && elapsed >= 1_500 && !selected.retried {
+                    selected.retried = true;
+                    selected.at_ms = ctx.now_ms;
+                    selected.sequence = ctx.frame.sequence;
+                    return offer(
+                        ActionTag::EventChoice,
+                        LogicalPoint::new(selected.selection_x, 575),
+                        Completion::SamePage,
+                    );
+                }
+            }
+            if elapsed >= 1_500 {
+                self.reject_selection();
+                return self.guard(ctx, cfg, view, "事件选项点击后未核实同板选中");
+            }
             return RuleDecision::Idle;
         }
         let is_fixed = matches!(
@@ -1204,7 +1509,12 @@ impl RouteEvents {
                 return RuleDecision::Idle;
             }
         }
-        if view.require_verified_options && !is_fixed && !same_catalog && !same_verified_fixed {
+        if view.require_verified_options
+            && !is_fixed
+            && !same_catalog
+            && !same_verified_fixed
+            && !same_after_fold
+        {
             if elapsed >= 1_500 {
                 self.reject_selection();
             }
@@ -1212,6 +1522,7 @@ impl RouteEvents {
         }
         if selected.kind == SelectionKind::OpeningNeutral
             && (!same_catalog
+                && !same_after_fold
                 && (view.stage != selected.stage || view.identity != EventIdentity::Verified)
                 || view.selected_ordinal != Some(selected.ordinal))
         {
@@ -1226,7 +1537,7 @@ impl RouteEvents {
                 || view
                     .selected_ordinal
                     .is_some_and(|ordinal| ordinal != selected.ordinal)
-                || available != Some(true))
+                || available != Some(true) && !same_after_fold)
         {
             if elapsed < 1_500 {
                 return RuleDecision::Idle;
@@ -1291,6 +1602,13 @@ impl RouteEvents {
         }
         if page != PageId::Event {
             self.review_retry = None;
+            self.clear_heading();
+        } else if let Some(layout) = ctx
+            .frame
+            .subtype
+            .filter(|_| view.require_verified_options && !view.partial)
+        {
+            self.observe_heading(layout, view);
         }
         if page == PageId::Event && view.treasury.is_none() {
             self.treasury.reward_verified = false;
@@ -1304,11 +1622,21 @@ impl RouteEvents {
                 && selected.board == view.board
                 && view.identity == EventIdentity::Verified
                 && !view.partial;
+            let entered_treasury = selected.confirmation.is_some()
+                && view.treasury.is_some_and(|treasury| {
+                    treasury.layout == TreasuryLayout::Live
+                        && treasury.visible.contains(&Some(true))
+                });
+            let newly_bound_during_selection = selected.kind == SelectionKind::TextChoice
+                && selected.confirmation.is_none()
+                && selected.stage.is_none();
             let changed_stage = (view.identity == EventIdentity::Verified
+                && !newly_bound_during_selection
                 && (view.event_id.is_some() && view.event_id != selected.event_id
                     || view.stage.is_some() && view.stage != selected.stage
                     || selected.board.zip(view.board).is_some_and(|(a, b)| a != b)))
-                || view.selected == SelectionProof::ChangedBoard && !same_board;
+                || view.selected == SelectionProof::ChangedBoard && !same_board
+                || entered_treasury;
             let sequence = selected
                 .confirmation
                 .map_or(selected.sequence, |(sequence, _)| sequence);
@@ -1427,19 +1755,26 @@ impl RouteEvents {
     }
 
     fn best_option(&self, cfg: &EventConfig, view: &EventEvidence) -> Option<usize> {
-        let preferred = view
-            .stage
-            .as_ref()
-            .and_then(|stage| cfg.preferred.get(stage));
+        self.rank_options(cfg, view, view.stage.as_ref(), &view.options)
+    }
+
+    fn rank_options(
+        &self,
+        cfg: &EventConfig,
+        view: &EventEvidence,
+        stage: Option<&EventStageId>,
+        options: &[EventOption],
+    ) -> Option<usize> {
+        let preferred = stage.and_then(|stage| cfg.preferred.get(stage));
         let blocked = !cfg.smart
-            || view.options.iter().enumerate().any(|(index, option)| {
+            || options.iter().enumerate().any(|(index, option)| {
                 let ordinal = index + 1;
                 !view.blocked.contains(&ordinal)
                     && option.available == Some(true)
                     && (!option.repeats || view.outside.contains(&ordinal))
             });
         let mut best = None;
-        for (index, option) in view.options.iter().enumerate() {
+        for (index, option) in options.iter().enumerate() {
             let ordinal = index + 1;
             if self.rejected.contains(&ordinal)
                 || option.available != Some(true)
@@ -1455,6 +1790,84 @@ impl RouteEvents {
             }
         }
         best.map(|(_, ordinal)| ordinal)
+    }
+}
+
+impl Selection {
+    fn raised_on(&self, view: &EventEvidence) -> bool {
+        view.selected == SelectionProof::Selected && view.selected_ordinal == Some(self.ordinal)
+    }
+
+    fn heading_folded(&self, view: &EventEvidence) -> bool {
+        self.read_title.is_some() && (view.title_folded || view.title == EventTitle::Collapsed)
+    }
+
+    fn matches_visible_board(&self, visit: PageVisit, view: &EventEvidence, lifted: bool) -> bool {
+        let index = self.ordinal - 1;
+        let title = view.observed_title();
+        let options = view.observed_options();
+        // OCR can retire the engine's visit when the raised title goes unread.
+        // Permit that transition only with fresh evidence for the original slot.
+        if !lifted && self.source_visit != visit
+            || view.partial
+            || self.panel_boards.len() != self.layout
+            || view.panel_boards.len() != self.layout
+            || evidence_conflicts(self.board, view.board)
+            || evidence_conflicts(self.read_title.as_deref(), title)
+            || option_names_conflict(&self.read_options, options)
+        {
+            return false;
+        }
+        // Raising an option also folds the title bubble. The new pixels and
+        // missing title are expected when the original slot is visibly raised.
+        if lifted && self.heading_folded(view) {
+            return true;
+        }
+        let same_ink = |i: usize| {
+            self.panel_boards[i].is_some() && self.panel_boards[i] == view.panel_boards[i]
+        };
+        let same_title = self
+            .read_title
+            .as_deref()
+            .zip(title)
+            .is_some_and(|(old, new)| old == new);
+        let same_catalog = self.board.is_some() && self.board == view.board;
+        let same_lines = |i: usize| {
+            self.panel_lines
+                .get(i)
+                .zip(view.panel_text.get(i))
+                .is_some_and(|(old, new)| old.len() >= 2 && old == &new.lines)
+        };
+        if !lifted || self.layout > 1 {
+            return (0..self.layout)
+                .filter(|&i| !lifted || i != index)
+                .all(|i| {
+                    same_ink(i)
+                        || lifted
+                            && (self.layout == 3 || same_title || same_catalog)
+                            && same_lines(i)
+                });
+        }
+        same_ink(index)
+            || same_catalog
+            || self
+                .read_options
+                .get(index)
+                .and_then(Option::as_deref)
+                .zip(options.get(index).and_then(Option::as_deref))
+                .is_some_and(|(old, new)| old == new)
+            || same_title
+                && self
+                    .titles
+                    .get(index)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|old| {
+                        view.fallback_panels
+                            .get(index)
+                            .and_then(|panel| panel.title)
+                            == Some(old)
+                    })
     }
 }
 
@@ -1672,6 +2085,312 @@ mod neutral_event_tests {
                 })
                 .collect(),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_folded_heading_after_selecting_keeps_its_name_and_confirms_the_lifted_slot() {
+        let config = EventConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        for layout in 1..=3 {
+            let context = |seq, now, visit| {
+                let mut ctx = frame(PageId::Event, seq, now);
+                ctx.frame.subtype = Some(layout as u16);
+                ctx.visit = PageVisit(visit);
+                ctx
+            };
+            let labels = (1..=layout)
+                .map(|i| Some(format!("选项{i}")))
+                .collect::<Vec<_>>();
+            let mut view = EventEvidence {
+                require_verified_options: true,
+                options: vec![
+                    EventOption {
+                        available: Some(true),
+                        ..Default::default()
+                    };
+                    layout
+                ],
+                panel_boards: vec![Some(BoardFingerprint(10)); layout],
+                identity: EventIdentity::Unknown,
+                title: EventTitle::Collapsed,
+                title_folded: true,
+                text_review: Some(EventTextReview {
+                    options: labels.clone(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let mut state = RouteEvents::default();
+            assert!(
+                matches!(state.decide(&context(1, 0, 1), &config, &view), RuleDecision::Offer(spec)
+                if spec.tag() == ActionTag::EventTitleReveal)
+            );
+
+            view.title = EventTitle::Verified;
+            view.title_folded = false;
+            view.name = Some("计划的启示".into());
+            view.identity = EventIdentity::Verified;
+            view.board = Some(BoardFingerprint(1));
+            view.text_review.as_mut().unwrap().title = view.name.clone();
+            let chosen = state.decide(&context(2, 500, 2), &config, &view);
+            let RuleDecision::Offer(chosen) = chosen else {
+                panic!("{chosen:?}")
+            };
+            assert_eq!(chosen.tag(), ActionTag::EventChoice);
+            let InputCommand::Tap(point) = *chosen.input_command() else {
+                panic!("{chosen:?}")
+            };
+            let ordinal = CENTERS[layout - 1]
+                .iter()
+                .position(|&center| center == point.0[0])
+                .unwrap()
+                + 1;
+            assert_eq!(point.0[1], 575);
+
+            view.identity = EventIdentity::Unknown;
+            view.board = None;
+            view.name = None;
+            view.title = EventTitle::Collapsed;
+            view.title_folded = true;
+            view.panel_boards.fill(Some(BoardFingerprint(99)));
+            view.text_review.as_mut().unwrap().title = None;
+            view.text_review.as_mut().unwrap().issue = Some(EventReviewIssue::IncompleteOptions);
+            view.selected = SelectionProof::Selected;
+            view.selected_ordinal = Some(ordinal);
+            let raised = context(3, 750, 3);
+            let mut wrong_board = view.clone();
+            wrong_board.text_review.as_mut().unwrap().options[0] = Some("别的选项".into());
+            assert!(!state.selected.as_ref().unwrap().matches_visible_board(
+                raised.visit,
+                &wrong_board,
+                true
+            ));
+            let decision = state.decide(&raised, &config, &view);
+            assert!(
+                matches!(decision, RuleDecision::Offer(ref spec)
+                if spec.tag() == ActionTag::EventChoice && *spec.input_command() == InputCommand::Tap(LogicalPoint::new(point.0[0], 683))),
+                "{layout} options: {decision:?}"
+            );
+            let shown = state
+                .decision(
+                    raised.frame,
+                    &view,
+                    &EngineStep::Wait(crate::WaitReason::Idle),
+                )
+                .unwrap();
+            assert_eq!(shown.name.as_deref(), Some("计划的启示"));
+            assert_eq!(shown.title, EventTitle::Verified);
+            let review = shown.text_review.unwrap();
+            assert_eq!(review.title.as_deref(), Some("计划的启示"));
+            assert_eq!(review.issue, None);
+            assert!(state.rejected.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_new_visit_without_a_new_board_does_not_reopen_the_heading() {
+        let config = EventConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let mut state = RouteEvents::default();
+        let mut view = EventEvidence {
+            require_verified_options: true,
+            identity: EventIdentity::Unknown,
+            title: EventTitle::Collapsed,
+            text_review: Some(EventTextReview {
+                options: vec![Some("调查".into()), Some("返回".into()), None],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(
+            matches!(state.decide(&frame(PageId::Event, 1, 0), &config, &view), RuleDecision::Offer(spec)
+            if spec.tag() == ActionTag::EventTitleReveal)
+        );
+        view.title = EventTitle::OcrAttempted;
+        view.text_review.as_mut().unwrap().title = Some("计划的启示".into());
+        state.observe_transition(&frame(PageId::Event, 2, 500), &view);
+
+        view.title = EventTitle::Collapsed;
+        view.text_review.as_mut().unwrap().title = None;
+        let mut changed_visit = frame(PageId::Event, 3, 900);
+        changed_visit.visit = PageVisit(2);
+        assert!(
+            !matches!(state.decide(&changed_visit, &config, &view), RuleDecision::Offer(spec)
+            if spec.tag() == ActionTag::EventTitleReveal)
+        );
+        let status = state
+            .decision(
+                changed_visit.frame,
+                &view,
+                &EngineStep::Wait(crate::WaitReason::Idle),
+            )
+            .unwrap();
+        assert_eq!(status.name.as_deref(), Some("计划的启示"));
+
+        view.text_review.as_mut().unwrap().options[0] = Some("另一个事件的选项".into());
+        changed_visit.frame.sequence += 1;
+        assert!(
+            matches!(state.decide(&changed_visit, &config, &view), RuleDecision::Offer(spec)
+            if spec.tag() == ActionTag::EventTitleReveal)
+        );
+        assert!(
+            state
+                .decision(
+                    changed_visit.frame,
+                    &view,
+                    &EngineStep::Wait(crate::WaitReason::Idle)
+                )
+                .unwrap()
+                .name
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_text_choice_can_confirm_when_the_raised_board_gets_a_catalog_identity() {
+        let config = EventConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let mut view = EventEvidence {
+            require_verified_options: true,
+            options: vec![
+                EventOption {
+                    available: Some(true),
+                    ..Default::default()
+                };
+                3
+            ],
+            fallback_panels: vec![
+                FallbackPanel {
+                    available: true,
+                    ..Default::default()
+                };
+                3
+            ],
+            panel_boards: (1..=3).map(|index| Some(BoardFingerprint(index))).collect(),
+            ..Default::default()
+        };
+        let mut state = RouteEvents::default();
+        assert!(matches!(
+            state.decide(&frame(PageId::Event, 1, 0), &config, &view),
+            RuleDecision::Recover(Recovery::RecheckFrame)
+        ));
+        assert!(
+            matches!(state.decide(&frame(PageId::Event, 2, 2_100), &config, &view), RuleDecision::Offer(spec)
+            if spec.input_command() == &InputCommand::Tap(LogicalPoint::new(975, 575)))
+        );
+        view.selected = SelectionProof::Selected;
+        view.selected_ordinal = Some(3);
+        view.identity = EventIdentity::Verified;
+        view.event_id = Some("now-known".into());
+        view.stage = Some("now-known-stage".into());
+        assert!(
+            matches!(state.decide(&frame(PageId::Event, 3, 2_750), &config, &view), RuleDecision::Offer(spec)
+            if spec.tag() == ActionTag::EventFallbackConfirm && spec.input_command() == &InputCommand::Tap(LogicalPoint::new(975, 683)))
+        );
+    }
+
+    #[test]
+    fn an_unbound_single_choice_with_readable_text_does_not_need_title_reveal() {
+        let mut ctx = frame(PageId::Event, 1, 0);
+        ctx.frame.subtype = Some(1);
+        let config = EventConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let view = EventEvidence {
+            title: EventTitle::Collapsed,
+            require_verified_options: true,
+            options: vec![EventOption {
+                available: Some(true),
+                ..Default::default()
+            }],
+            panel_boards: vec![Some(BoardFingerprint(1))],
+            fallback_panels: vec![FallbackPanel {
+                available: true,
+                ..Default::default()
+            }],
+            panel_text: vec![EventPanelRead {
+                safety: EventPanelSafety::Ordinary,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(
+            matches!(RouteEvents::default().decide(&ctx, &config, &view), RuleDecision::Offer(spec)
+            if spec.tag() == ActionTag::EventChoice && spec.input_command() == &InputCommand::Tap(LogicalPoint::new(640, 575)))
+        );
+    }
+
+    #[test]
+    fn two_catalog_stages_must_agree_before_the_formal_fallback_deadline() {
+        let options = ["left", "middle", "right"].map(|id| EventOption {
+            key: id.into(),
+            available: Some(true),
+            ..Default::default()
+        });
+        for agree in [true, false] {
+            let cfg = EventConfig {
+                enabled: true,
+                preferred: BTreeMap::from([
+                    ("stage-a".into(), vec!["middle".into()]),
+                    (
+                        "stage-b".into(),
+                        vec![if agree { "middle" } else { "left" }.into()],
+                    ),
+                ]),
+                ..Default::default()
+            };
+            let view = EventEvidence {
+                require_verified_options: true,
+                identity: EventIdentity::Ambiguous,
+                catalog_candidates: ["stage-a", "stage-b"]
+                    .into_iter()
+                    .map(|stage| EventCandidate {
+                        stage: stage.into(),
+                        options: options.to_vec(),
+                    })
+                    .collect(),
+                panel_boards: (1..=3).map(|index| Some(BoardFingerprint(index))).collect(),
+                panel_text: vec![
+                    EventPanelRead {
+                        safety: EventPanelSafety::Ordinary,
+                        ..Default::default()
+                    };
+                    3
+                ],
+                fallback_panels: vec![
+                    FallbackPanel {
+                        available: true,
+                        ..Default::default()
+                    };
+                    3
+                ],
+                options: options.to_vec(),
+                ..Default::default()
+            };
+            let mut state = RouteEvents::default();
+            let initial = state.decide(&frame(PageId::Event, 1, 0), &cfg, &view);
+            if agree {
+                assert!(
+                    matches!(initial, RuleDecision::Offer(spec) if spec.input_command() == &InputCommand::Tap(LogicalPoint::new(640, 575)))
+                );
+            } else {
+                assert!(matches!(
+                    initial,
+                    RuleDecision::Recover(Recovery::RecheckFrame)
+                ));
+                let fallback = state.decide(&frame(PageId::Event, 2, 2_100), &cfg, &view);
+                assert!(
+                    matches!(fallback, RuleDecision::Offer(spec) if spec.input_command() == &InputCommand::Tap(LogicalPoint::new(975, 575)))
+                );
+            }
         }
     }
 

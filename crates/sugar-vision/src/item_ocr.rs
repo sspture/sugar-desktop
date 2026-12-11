@@ -260,6 +260,14 @@ impl<'a> ItemReader<'a> {
         one(&self.catalog.card, &title(pixels, self.provider, area)?).cloned()
     }
 
+    pub(crate) fn opening_card(self, pixels: Pixels<'_>, area: Rect) -> Option<GoalName> {
+        self.card(pixels, area).or_else(|| {
+            // Dimmed offers can hide the ink used to crop a bright title.
+            let text = entry_ocr::line(pixels, self.provider, OcrSite::EventTitle, area)?;
+            one(&self.catalog.card, &normalize(&text)).cloned()
+        })
+    }
+
     pub(crate) fn equipment_refine_button(self, pixels: Pixels<'_>) -> bool {
         let area = Rect {
             x: 779,
@@ -397,7 +405,7 @@ impl<'a> ItemReader<'a> {
         else {
             return None;
         };
-        u8::try_from(value).ok().filter(|&n| n <= 4)
+        u8::try_from(value).ok().filter(|&n| n <= 6)
     }
 
     pub(crate) fn gear_effect(
@@ -675,8 +683,12 @@ fn normalize(text: &str) -> String {
     entry_ocr::normalize(text)
         .chars()
         .filter(|ch| !matches!(ch, '\u{200b}'..='\u{200f}'))
-        .map(|ch| TEXT.simplified_chars.get(&ch).copied().unwrap_or(ch))
+        .map(simplified_char)
         .collect()
+}
+
+pub(crate) fn simplified_char(ch: char) -> char {
+    TEXT.simplified_chars.get(&ch).copied().unwrap_or(ch)
 }
 
 fn prose(text: &str) -> String {
@@ -817,6 +829,28 @@ mod tests {
         OcrLine {
             text: text.into(),
             rect: Some(rect),
+        }
+    }
+
+    #[test]
+    fn memory_refresh_accepts_through_six_remaining() {
+        let frame = RgbaFrame::new(vec![0; FRAME_BYTES]).unwrap();
+        let pixels = frame.view(Rotation::Normal, None);
+        let catalog = ItemCatalog::default();
+        for (value, expected) in [
+            (0, Some(0)),
+            (4, Some(4)),
+            (5, Some(5)),
+            (6, Some(6)),
+            (7, None),
+        ] {
+            let provider =
+                StubOcr([(OcrSite::MemoryRefreshCount, OcrResult::Number(value))].into());
+            let reader = ItemReader {
+                catalog: &catalog,
+                provider: &provider,
+            };
+            assert_eq!(reader.memory_refresh(pixels, 0), expected);
         }
     }
 

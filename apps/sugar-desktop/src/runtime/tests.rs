@@ -246,96 +246,42 @@ fn read_only_is_default_and_acceptance_rejects_input_even_when_approved() {
 }
 
 #[test]
-fn resume_and_cancel_require_current_exact_pending_receipt() {
+fn pending_receipts_are_diagnostic_even_when_the_dice_guard_pauses() {
     let evidence = ReceiptEvidence {
-        transaction: TransactionId(u64::MAX),
+        transaction: sugar_core::TransactionId(u64::MAX),
         action: ActionTag::RemovalConfirm,
     };
     let view = RunStatus {
-        pause: Some(sugar_core::PauseReason::ReceiptUnverified(evidence)),
+        pause: Some(sugar_core::PauseReason::CrystalSpendGuardBlocked),
         ..runner_status(RunState::Paused, vec![evidence])
     };
     let request = ControlRequest {
         action: ControlAction::Resume,
-        transaction_id: Some(u64::MAX.to_string()),
     };
-    assert!(plan_control(&view, &request).is_err());
-    assert!(matches!(
-        plan_control(
-            &view,
-            &ControlRequest {
-                action: ControlAction::ConfirmResume,
-                ..request.clone()
-            }
-        )
-        .unwrap(),
-        Control::Resume
-    ));
-    assert!(matches!(
-        plan_control(
-            &view,
-            &ControlRequest {
-                action: ControlAction::VerifiedCancel,
-                ..request.clone()
-            }
-        )
-        .unwrap(),
-        Control::VerifiedCancel(id) if id == evidence.transaction
-    ));
-    assert!(
-        plan_control(
-            &view,
-            &ControlRequest {
-                action: ControlAction::VerifiedCancel,
-                transaction_id: Some("12".into())
-            }
-        )
-        .is_err()
+    assert!(matches!(plan_control(&view, &request), Ok(Control::Resume)));
+    let mut snapshot = RuntimeSnapshot::default();
+    snapshot.use_runner(&view);
+    assert_eq!(
+        snapshot.pause,
+        Some(model::pause_label(
+            sugar_core::PauseReason::CrystalSpendGuardBlocked
+        ))
     );
-    let mut snapshot = RuntimeSnapshot::default();
-    snapshot.use_runner(&view);
-    let receipt = snapshot.receipt.unwrap();
-    assert_eq!(receipt.id, "18446744073709551615");
-    assert_eq!(receipt.action_name, "确认删卡");
-}
-
-#[test]
-fn manually_paused_formal_run_can_resume_with_a_pending_receipt() {
-    let evidence = ReceiptEvidence {
-        transaction: TransactionId(42),
-        action: ActionTag::RemovalConfirm,
-    };
-    let view = RunStatus {
-        mode: RunMode::Formal,
-        pause: Some(sugar_core::PauseReason::User),
-        ..runner_status(RunState::Paused, vec![evidence])
-    };
-    assert!(matches!(
-        plan_control(
-            &view,
-            &ControlRequest {
-                action: ControlAction::Resume,
-                transaction_id: None
-            },
-        ),
-        Ok(Control::Resume)
-    ));
-    let mut snapshot = RuntimeSnapshot::default();
-    snapshot.use_runner(&view);
-    assert!(snapshot.receipt.is_none());
     assert_eq!(snapshot.pending.len(), 1);
+    assert_eq!(snapshot.pending[0].id, "18446744073709551615");
+    assert_eq!(snapshot.pending[0].action_name, "确认删卡");
 }
 
 #[tokio::test]
-async fn verified_cancel_routes_to_session_then_clears_monitor_warning() {
+async fn pending_receipts_allow_pause_resume_stop_start_and_disconnect() {
     let temp = tempfile::tempdir().unwrap();
     let manager = RuntimeManager::for_mode(temp.path().to_path_buf(), false);
     let evidence = ReceiptEvidence {
-        transaction: TransactionId(87),
+        transaction: sugar_core::TransactionId(87),
         action: ActionTag::PaidRewardConfirm,
     };
     let (control, mut commands) = mpsc::channel(4);
-    let (statuses, status) = watch::channel(runner_status(RunState::Paused, vec![evidence]));
+    let (statuses, status) = watch::channel(runner_status(RunState::Running, vec![evidence]));
     let (events, incoming) = broadcast::channel(4);
     let mut snapshot = RuntimeSnapshot::default();
     snapshot.use_runner(&status.borrow());
@@ -350,18 +296,23 @@ async fn verified_cancel_routes_to_session_then_clears_monitor_warning() {
         display.clone(),
         manager.events.clone(),
     ));
-    let mut logged = manager.subscribe();
+    // Each command must reach the runner with no separate receipt action.
     let runner = tokio::spawn(async move {
-        assert!(matches!(
-            commands.recv().await.unwrap(),
-            Control::VerifiedCancel(TransactionId(87))
-        ));
-        statuses.send_replace(runner_status(RunState::Paused, Vec::new()));
-        events
-            .send(sugar_runner::RunEvent::Cancelled(TransactionId(87)))
-            .unwrap();
-        assert!(matches!(commands.recv().await.unwrap(), Control::Stop));
-        statuses.send_replace(runner_status(RunState::Stopped, Vec::new()));
+        for (command, state) in [
+            (Control::Pause, RunState::Paused),
+            (Control::Resume, RunState::Running),
+            (Control::StopRun, RunState::Idle),
+            (Control::Start, RunState::Running),
+            (Control::Stop, RunState::Stopped),
+        ] {
+            let actual = commands.recv().await.unwrap();
+            assert_eq!(
+                std::mem::discriminant(&actual),
+                std::mem::discriminant(&command)
+            );
+            statuses.send_replace(runner_status(state, vec![evidence]));
+        }
+        drop(events);
         fixture_round()
     });
     *manager.session.lock().await = Some(Session {
@@ -372,43 +323,28 @@ async fn verified_cancel_routes_to_session_then_clears_monitor_warning() {
         events: manager.events.clone(),
         worker: Worker::Runner {
             control,
-            status,
+            status: status.clone(),
             runner,
             monitor,
         },
     });
-    manager
-        .control(
-            ControlRequest {
-                action: ControlAction::VerifiedCancel,
-                transaction_id: Some("87".into()),
-            },
-            None,
-        )
-        .await
-        .unwrap();
-    // Wait for the monitor to publish the cancellation event from the runner.
-    let mut saw_cancellation = false;
-    for _ in 0..2 {
-        let event = tokio::time::timeout(Duration::from_secs(2), logged.recv())
+    let mut status = status;
+    for (action, expected) in [
+        (ControlAction::Pause, RunState::Paused),
+        (ControlAction::Resume, RunState::Running),
+        (ControlAction::Stop, RunState::Idle),
+        (ControlAction::Start, RunState::Running),
+    ] {
+        manager
+            .control(ControlRequest { action }, None)
             .await
-            .unwrap()
             .unwrap();
-        if event.kind == "cancelled" {
-            assert_eq!(event.data["transactionId"], "87");
-            saw_cancellation = true;
-            break;
-        }
+        await_status(&mut status, |view| view.state == expected)
+            .await
+            .unwrap();
     }
-    assert!(saw_cancellation);
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while !manager.snapshot().await.pending.is_empty() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
     manager.disconnect().await.unwrap();
+    assert!(manager.snapshot().await.pending.is_empty());
 }
 
 struct CaptureOnly {
@@ -444,10 +380,7 @@ async fn start_uses_saved_script_and_stop_keeps_the_same_device_session() {
     };
     let mut status = status.clone();
     *manager.session.lock().await = Some(session);
-    let request = |action| ControlRequest {
-        action,
-        transaction_id: None,
-    };
+    let request = |action| ControlRequest { action };
     edit["values"]["c22"] = json!(1);
     edit["values"]["c23"] = json!(0);
     edit["values"]["c40"] = json!(8);
@@ -565,6 +498,7 @@ async fn current_decision_updates_from_waits_without_logging_every_frame() {
                 name: Some("可能性画廊".into()),
                 choice: None,
                 text_review: None,
+                fallback_ocr_lines: None,
                 safe_exits: None,
                 recovery_reason: None,
             })),
@@ -812,7 +746,6 @@ async fn preview_connection_never_constructs_a_runner_and_saves_original_pixels(
             .control(
                 ControlRequest {
                     action: ControlAction::Start,
-                    transaction_id: None,
                 },
                 None,
             )

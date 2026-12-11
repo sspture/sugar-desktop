@@ -36,11 +36,11 @@ pub struct OcrHashes {
 }
 
 impl OcrHashes {
-    fn ppocr_v5_mobile() -> Self {
+    fn portable_default() -> Self {
         Self {
             detector: "a431985659dc921974177a95adcfbb90fd9e51989a5e04d70d0b75f597b6e61d".into(),
-            recognizer: "da72dc72ca4dc220df0dfde68c1dedc31c58d3e76a25871122e5056227d50092".into(),
-            dictionary: "d1979e9f794c464c0d2e0b70a7fe14dd978e9dc644c0e71f14158cdf8342af1b".into(),
+            recognizer: "7795d64f7af361bf7ee6eda44b4cb3bd2b340275978079fe2eae2f78429e86ff".into(),
+            dictionary: "c5cbe34ef40c29c4df07ed012bf96569cb69a2d2a01a07027e9f13cb832bd9cd".into(),
             runtime: "c0926f3b9a7f166e13630f600d78c155562d808936ca3c3a9e0449c755ec7e39".into(),
         }
     }
@@ -84,6 +84,9 @@ impl DesktopPreferences {
         self.assets_path = nonempty_path(self.assets_path);
         self.ocr_directory = nonempty_path(self.ocr_directory);
         self.diagnostics_directory = nonempty_path(self.diagnostics_directory);
+        if self.diagnostics_directory.as_deref() == Some(Path::new(DEFAULT_DIAGNOSTICS_DIRECTORY)) {
+            self.diagnostics_directory = None;
+        }
         if self
             .diagnostics_directory
             .as_ref()
@@ -107,14 +110,10 @@ impl DesktopPreferences {
 
     pub fn diagnostic_path(&self) -> PathBuf {
         self.diagnostics_directory.clone().unwrap_or_else(|| {
-            if Path::new(r"D:\").is_dir() {
-                PathBuf::from(DEFAULT_DIAGNOSTICS_DIRECTORY)
-            } else {
-                std::env::current_exe().ok().map_or_else(
-                    || PathBuf::from("diagnostics"),
-                    |exe| exe.with_file_name("diagnostics"),
-                )
-            }
+            std::env::current_exe().ok().map_or_else(
+                || PathBuf::from("diagnostics"),
+                |exe| exe.with_file_name("diagnostics"),
+            )
         })
     }
 
@@ -242,7 +241,7 @@ impl PlatformStore {
             .all(|name| directory.join(name).is_file())
         {
             prefs.ocr_directory = Some(directory.clone());
-            prefs.ocr_hashes = OcrHashes::ppocr_v5_mobile();
+            prefs.ocr_hashes = OcrHashes::portable_default();
         }
         Ok(prefs)
     }
@@ -252,7 +251,7 @@ impl PlatformStore {
         // Saving unrelated settings should keep a detected bundle relocatable.
         if prefs.ocr_directory.is_some()
             && prefs.ocr_directory == self.portable_ocr
-            && prefs.ocr_hashes == OcrHashes::ppocr_v5_mobile()
+            && prefs.ocr_hashes == OcrHashes::portable_default()
         {
             prefs.ocr_directory = None;
             prefs.ocr_hashes = OcrHashes::default();
@@ -437,19 +436,22 @@ mod tests {
         let store = PlatformStore::open(root.clone(), Vec::new(), None, true).unwrap();
         let initial = store.view().unwrap();
         assert_eq!(initial.preferences.watchdog, DesktopWatchdog::AdbRestart);
-        if Path::new(r"D:\").is_dir() {
-            assert_eq!(
-                initial.effective_diagnostics,
-                Path::new(DEFAULT_DIAGNOSTICS_DIRECTORY)
-            );
-        } else {
-            assert_eq!(
-                initial.effective_diagnostics,
-                std::env::current_exe()
-                    .unwrap()
-                    .with_file_name("diagnostics")
-            );
+        assert_eq!(
+            initial.effective_diagnostics,
+            std::env::current_exe()
+                .unwrap()
+                .with_file_name("diagnostics")
+        );
+        let prior_default = DesktopPreferences {
+            diagnostics_directory: Some(PathBuf::from(DEFAULT_DIAGNOSTICS_DIRECTORY)),
+            ..DesktopPreferences::default()
         }
+        .validate()
+        .unwrap();
+        assert_eq!(
+            prior_default.diagnostic_path(),
+            initial.effective_diagnostics
+        );
         let old: DesktopPreferences = serde_json::from_str(r#"{"adb_path":"adb"}"#).unwrap();
         assert_eq!(old.diagnostic_path(), initial.effective_diagnostics);
         assert!(initial.acceptance_read_only);
@@ -540,7 +542,7 @@ mod tests {
         assert_eq!(detected.preferences.ocr_directory.as_ref(), Some(&bundled));
         assert_eq!(
             detected.preferences.ocr_hashes,
-            OcrHashes::ppocr_v5_mobile()
+            OcrHashes::portable_default()
         );
         assert_eq!(detected.ocr.state, "invalid");
         assert!(
@@ -559,20 +561,28 @@ mod tests {
         let view = store
             .save(DesktopPreferences {
                 ocr_directory: Some(custom.clone()),
+                ocr_hashes: OcrHashes {
+                    recognizer: "11".repeat(32),
+                    dictionary: "22".repeat(32),
+                    ..OcrHashes::portable_default()
+                },
                 ..DesktopPreferences::default()
             })
             .unwrap();
         assert_eq!(view.preferences.ocr_directory, Some(custom));
-        assert_eq!(view.preferences.ocr_hashes, OcrHashes::default());
+        assert_eq!(view.preferences.ocr_hashes.recognizer, "11".repeat(32));
+        assert_eq!(view.preferences.ocr_hashes.dictionary, "22".repeat(32));
     }
 
     #[test]
-    #[ignore = "requires the extracted M6 OCR portable bundle"]
+    #[ignore = "requires the extracted portable bundle"]
     fn extracted_bundle_loads_the_pinned_ocr_without_manual_preferences() {
-        let executable = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../artifacts/m6-ocr/verify-extracted/Sugar/sugar-desktop.exe")
-            .canonicalize()
-            .unwrap();
+        let executable = PathBuf::from(
+            std::env::var_os("SUGAR_TEST_PORTABLE_EXE")
+                .expect("set SUGAR_TEST_PORTABLE_EXE to the extracted executable"),
+        )
+        .canonicalize()
+        .unwrap();
         let temp = tempfile::tempdir().unwrap();
         let bundled = executable.parent().unwrap().join("models/ppocr");
         let store = PlatformStore::open(

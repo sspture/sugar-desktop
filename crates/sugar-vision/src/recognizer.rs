@@ -12,6 +12,7 @@ use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::{ops::Deref, sync::Arc};
 use sugar_assets::Assets;
+use sugar_core::CrystalSpend;
 
 #[derive(Clone, Debug, Deserialize, Default)]
 pub struct Config {
@@ -40,6 +41,7 @@ pub struct Recognition {
     pub frame: Observation,
     pub proof: Option<String>,
     pub missing: BTreeSet<String>,
+    pub(crate) crystal_spend: Option<CrystalSpend>,
     pub(crate) title: String,
     pub(crate) sampled_rotation: Rotation,
 }
@@ -58,6 +60,7 @@ impl Recognition {
             proof: (!proof.is_empty()).then(|| proof.to_owned()),
             title: title.to_owned(),
             missing: BTreeSet::new(),
+            crystal_spend: None,
             sampled_rotation: pixels.rotation,
         }
     }
@@ -357,6 +360,26 @@ impl<'a> Recognizer<'a> {
                         "时之发条充能",
                         "crystal-recharge-fixed-icons",
                     );
+                }
+                if crate::dice_evidence::recharge_dialog_visible(pixels)
+                    && ocr.supports(crate::OcrSite::CrystalDialog)
+                    && let Some(lines) = crate::crystal_evidence::read(pixels, ocr)
+                    && let Some(crystal) = crate::crystal_evidence::classify(&lines).crystal
+                {
+                    let mut result = Recognition::page(
+                        39,
+                        Some(12),
+                        pixels,
+                        "时之发条充能",
+                        "crystal-recharge-ocr",
+                    );
+                    result.crystal_spend =
+                        Some(if crate::dice_evidence::recharge_cancel_visible(pixels) {
+                            crystal
+                        } else {
+                            CrystalSpend::ConfirmOnly
+                        });
+                    return result;
                 }
                 if Self::extra_reward_disabled(pixels) {
                     return Recognition::page(

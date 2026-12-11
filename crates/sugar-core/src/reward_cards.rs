@@ -338,7 +338,7 @@ impl CardsState {
         }
     }
 
-    pub fn protect_modal(&self) -> bool {
+    pub fn removal_in_progress(&self) -> bool {
         self.removal.is_some()
     }
 
@@ -402,6 +402,9 @@ impl CardsState {
             };
         }
         if !is_interrupt_page(page) {
+            if !on_list {
+                self.list = ListState::default();
+            }
             if page != PageId::CardRecipient
                 && !matches!(page, PageId::CardOffer | PageId::TrainingCard)
             {
@@ -802,6 +805,11 @@ impl CardsState {
         } else {
             PageId::CopyList
         };
+        let confirm = if flash {
+            ActionTag::SimpleRewardConfirm
+        } else {
+            ActionTag::CopyActorConfirm
+        };
         let target = actor_index(cfg.actor.unwrap_or(GoalActor::Top));
         if ctx.now_ms.saturating_sub(self.entered_at) < 1000 {
             return idle();
@@ -813,22 +821,18 @@ impl CardsState {
             if age < 500 {
                 return idle();
             }
-            let verified = !flash
-                || obs.confirm_ready == Some(true)
-                    && (!choice.ready_before
-                        || choice
-                            .actor
-                            .is_some_and(|index| obs.actor_selected[index] == Some(true)));
+            let verified = obs.confirm_ready == Some(true)
+                && (!flash
+                    || !choice.ready_before
+                    || choice
+                        .actor
+                        .is_some_and(|index| obs.actor_selected[index] == Some(true)));
             if verified {
                 self.choice
                     .as_mut()
                     .expect("current actor selection")
                     .submitted = true;
-                return tap(
-                    ActionTag::SimpleRewardConfirm,
-                    CONFIRM,
-                    Completion::Page(child),
-                );
+                return tap(confirm, CONFIRM, Completion::Page(child));
             }
             if age < 2000 {
                 return idle();
@@ -842,11 +846,7 @@ impl CardsState {
                 return idle();
             }
             self.borrowed = true;
-            return consume(tap(
-                ActionTag::SimpleRewardConfirm,
-                CONFIRM,
-                Completion::Page(child),
-            ));
+            return consume(tap(confirm, CONFIRM, Completion::Page(child)));
         }
         let selected = if self.actor_attempts < 2 {
             target
@@ -1039,7 +1039,7 @@ impl CardsState {
             ));
         }
         let request = self.removal.as_mut()?;
-        let modal = obs.readback.removal_modal;
+        let modal = Some(obs.readback.removal_modal?);
         Some(match (request.stage, modal) {
             (RemovalStage::Submitted(count), Some(RemovalModal::Partial))
                 if count == 1
@@ -1162,22 +1162,13 @@ impl CardsState {
             return safe_remove_skip(request);
         }
         if request.interrupted {
-            return if cfg.debug {
-                hold()
-            } else if obs.other_transaction {
-                idle()
-            } else {
-                leave_removal(request, obs)
-            };
+            return leave_removal(request, obs);
         }
-        if !cfg.debug
-            && !obs.other_transaction
-            && (matches!(request.stage, Submitted(_) | PartialSubmitted(_))
-                && request
-                    .submitted_at
-                    .is_some_and(|sent| ctx.now_ms.saturating_sub(sent) >= 6000)
-                || request.stage == Choosing
-                    && ctx.now_ms.saturating_sub(self.entered_at) >= 90_000)
+        if matches!(request.stage, Submitted(_) | PartialSubmitted(_))
+            && request
+                .submitted_at
+                .is_some_and(|sent| ctx.now_ms.saturating_sub(sent) >= 3000)
+            || request.stage == Choosing && ctx.now_ms.saturating_sub(self.entered_at) >= 90_000
         {
             return leave_removal(request, obs);
         }
@@ -1193,7 +1184,7 @@ impl CardsState {
                 .map(|required| (view, required))
         }) else {
             let since = *request.unread_since.get_or_insert(ctx.now_ms);
-            return if !cfg.debug && ctx.now_ms.saturating_sub(since) >= 3000 {
+            return if ctx.now_ms.saturating_sub(since) >= 3000 {
                 leave_removal(request, obs)
             } else {
                 idle()
@@ -1320,11 +1311,8 @@ impl CardsState {
         request.mismatch_since = None;
         if obs.confirm_ready != Some(true) {
             let since = *request.missing_confirm_since.get_or_insert(ctx.now_ms);
-            return if !cfg.debug
-                && obs.skip_ready == Some(true)
-                && ctx.now_ms.saturating_sub(since) >= 2500
-            {
-                safe_remove_skip(request)
+            return if ctx.now_ms.saturating_sub(since) >= 2500 {
+                leave_removal(request, obs)
             } else {
                 idle()
             };
@@ -1349,7 +1337,7 @@ fn removal_fact(ledger: &GoalLedger, count: u8) -> Option<GoalFact> {
 }
 
 fn leave_removal(request: &mut Removal, obs: &CardsEvidence) -> RewardPlan {
-    if obs.skip_ready == Some(false) {
+    if obs.skip_ready != Some(true) {
         request.stage = RemovalStage::Skipped;
         return consume(back());
     }
@@ -1461,6 +1449,9 @@ impl CardsState {
                 || self.borrowed
                 || obs.reserved_taboo_copy && reserved.is_none())
         {
+            return skip(SKIP);
+        }
+        if copy && self.list.submitted && !obs.other_transaction && !cfg.debug {
             return skip(SKIP);
         }
         if self.list.submitted || ctx.now_ms.saturating_sub(self.entered_at) < 1000 {

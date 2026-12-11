@@ -245,6 +245,7 @@ enum FreeProgress {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct RefreshConfirmation {
     id: TransactionId,
+    until: u64,
     last_sequence: u64,
     changed_stock: Option<BoardFingerprint>,
     lower_credits: Option<u32>,
@@ -254,6 +255,7 @@ struct RefreshConfirmation {
 pub struct RouteShop {
     cursor: Cursor,
     wrong_mark_items: [bool; 5],
+    attempted_purchases: [bool; 5],
     unread_previews: [bool; 5],
     unread_probe: Option<(Probe, u64)>,
     credit_retry: Option<u64>,
@@ -283,6 +285,12 @@ impl RouteShop {
     pub(crate) fn record_name(&mut self, names: &[Option<GoalName>; 5]) {
         if let Some(name) = self.choice.and_then(|choice| names[choice.index].clone()) {
             self.choice_name = Some(name);
+        }
+    }
+
+    pub(crate) fn record_purchase_attempt(&mut self) {
+        if let Some(choice) = self.choice {
+            self.attempted_purchases[choice.index] = true;
         }
     }
 
@@ -417,11 +425,12 @@ impl RouteShop {
         if view.escaping || !cfg.enabled || self.unverified_refresh {
             return self.depart(view);
         }
-        if self
-            .paid_refresh
-            .is_some_and(|payment| payment.confirmation.is_some())
-        {
-            return RuleDecision::Idle;
+        if let Some(confirmation) = self.paid_refresh.and_then(|payment| payment.confirmation) {
+            if ctx.now_ms < confirmation.until {
+                return RuleDecision::Idle;
+            }
+            self.retire_refresh(confirmation.id, true);
+            return self.depart(view);
         }
         if self.free_refresh.is_some()
             && let Some(decision) = self.advance_free_refresh(ctx, cfg, view)
@@ -518,7 +527,7 @@ impl RouteShop {
         }
         while self.cursor.stage < 3 {
             let index = self.cursor.index;
-            if self.wrong_mark_items[index] {
+            if self.wrong_mark_items[index] || self.attempted_purchases[index] {
                 self.next_item();
                 continue;
             }
@@ -661,6 +670,7 @@ impl RouteShop {
         self.choice = None;
         self.choice_name = None;
         self.wrong_mark_items = [false; 5];
+        self.attempted_purchases = [false; 5];
         self.unread_previews = [false; 5];
         self.credit_retry = None;
     }
@@ -870,6 +880,9 @@ impl RouteShop {
         }
         payment.confirmation = Some(RefreshConfirmation {
             id,
+            until: ctx
+                .now_ms
+                .saturating_add(ActionTag::ShopRefreshConfirm.policy().timeout_ms),
             last_sequence: ctx.frame.sequence,
             changed_stock: None,
             lower_credits: None,

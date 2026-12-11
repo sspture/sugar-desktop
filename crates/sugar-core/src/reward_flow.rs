@@ -27,6 +27,7 @@ pub struct TreasuryWitness {
 pub struct RewardReadback {
     pub fact: Option<GoalFact>,
     pub notice_name: Option<GoalName>,
+    pub purchase_gear: Option<(crate::GearSlot, GoalName)>,
     pub removal_count: Option<u8>,
     pub removal_complete: bool,
     pub copy_notice: bool,
@@ -43,6 +44,10 @@ impl RewardReadback {
             .notice_name
             .take()
             .or_else(|| evidence.notice_name.clone());
+        self.purchase_gear = self
+            .purchase_gear
+            .take()
+            .or_else(|| evidence.purchase_gear.clone());
         self.removal_count = self.removal_count.or(evidence.removal_count);
         self.removal_complete |= evidence.removal_complete;
         self.copy_notice |= evidence.copy_notice;
@@ -65,9 +70,8 @@ pub enum RewardProof {
     },
     RemovalPartialPrompt,
     RemovalMemoryLimit,
-    ShopReturn {
-        intermediary: Option<PageId>,
-    },
+    PaidPurchase,
+    OwnedDesireReceipt,
     PaidDesire,
     CodexTransition {
         pages: &'static [PageId],
@@ -86,6 +90,7 @@ pub struct RewardCommit {
     pub reject_wrong_shop_engraving: bool,
     pub consume_opening: bool,
     pub desire_purchase: bool,
+    pub shop_purchase: bool,
     pub memory_exhausted: bool,
     pub workshop_finished: bool,
 }
@@ -150,7 +155,6 @@ pub(crate) struct RewardFollowup {
     pub(crate) facts: Vec<GoalFact>,
     pub(crate) actor: Option<GoalActor>,
     pub(crate) paid_desire_target: Option<GoalName>,
-    intermediary_seen: bool,
     treasury_absence: Option<(TreasuryWitness, u64)>,
 }
 
@@ -161,7 +165,6 @@ impl RewardFollowup {
             facts,
             actor: None,
             paid_desire_target: None,
-            intermediary_seen: false,
             treasury_absence: None,
         }
     }
@@ -175,6 +178,9 @@ impl RewardFollowup {
     }
 
     fn proof_variant_allows_fact(&self, fact: &GoalFact, readback: &RewardReadback) -> bool {
+        if self.proof == RewardProof::PaidPurchase {
+            return purchase_supports(fact, readback);
+        }
         !matches!(self.proof, RewardProof::CopyReward(_))
             || matches!(fact, GoalFact::Copy(_))
             || readback.fact.as_ref() == Some(fact)
@@ -189,6 +195,7 @@ impl RewardFollowup {
         frame: FrameSnapshot,
         origin: FrameKey,
         readback: &RewardReadback,
+        released: bool,
     ) -> Option<bool> {
         use PageId::*;
         let page = frame.page;
@@ -204,12 +211,14 @@ impl RewardFollowup {
                     })
         };
         let verified = match self.proof {
-            RewardProof::Pages(pages) => reached(pages),
-            RewardProof::BoardChanged => origin.board_changed(frame.key()),
+            RewardProof::Pages(pages) => !released && reached(pages),
+            RewardProof::BoardChanged => !released && origin.board_changed(frame.key()),
             RewardProof::NamedReward => named(),
-            RewardProof::NamedRewardOrPages(pages) => named() || page != Notice && reached(pages),
+            RewardProof::NamedRewardOrPages(pages) => {
+                named() || !released && page != Notice && reached(pages)
+            }
             RewardProof::CopyReward(pages) => {
-                page == Notice && readback.copy_notice || reached(pages)
+                page == Notice && readback.copy_notice || !released && reached(pages)
             }
             RewardProof::Removal { count } => {
                 if page == Confirmation
@@ -234,14 +243,17 @@ impl RewardFollowup {
                     && readback.removal_modal == Some(RemovalModal::MemoryLimit))
                 .then_some(false);
             }
-            RewardProof::ShopReturn { intermediary } => {
-                self.intermediary_seen |= intermediary == Some(page)
-                    && (page != DesireReward || readback.desire_stage_verified);
-                page == Shop && (intermediary.is_none() || self.intermediary_seen)
+            RewardProof::PaidPurchase => {
+                matches!(page, Notice | ItemReceipt)
+                    && self
+                        .facts
+                        .iter()
+                        .any(|fact| purchase_supports(fact, readback))
             }
+            // This action closes a result whose card identity was already read on page 59.
+            RewardProof::OwnedDesireReceipt => page == Shop,
             RewardProof::PaidDesire => {
-                return (page == Shop || page == DesireReward && readback.desire_stage_verified)
-                    .then_some(false);
+                return (page == DesireReward && readback.desire_stage_verified).then_some(false);
             }
             RewardProof::CodexTransition {
                 pages,
@@ -259,15 +271,16 @@ impl RewardFollowup {
                     }
                     None => origin.board_changed(frame.key()),
                 };
-                expected_modal
-                    || if board_changed {
-                        changed && (pages.is_empty() || pages.contains(&page))
-                    } else {
-                        reached(pages)
-                    }
+                !released
+                    && (expected_modal
+                        || if board_changed {
+                            changed && (pages.is_empty() || pages.contains(&page))
+                        } else {
+                            reached(pages)
+                        })
             }
             RewardProof::Treasury { slot } => {
-                if matches!(page.raw(), 23 | 25..=38 | 56..=60) {
+                if !released && matches!(page.raw(), 23 | 25..=38 | 56..=60) {
                     true
                 } else if origin.same_screen(frame.key())
                     && origin.board == frame.board
@@ -287,6 +300,29 @@ impl RewardFollowup {
             }
         };
         verified.then_some(true)
+    }
+}
+
+fn purchase_supports(fact: &GoalFact, readback: &RewardReadback) -> bool {
+    use GoalFact::*;
+    if readback.fact.as_ref() == Some(fact) {
+        return true;
+    }
+    match fact {
+        Card(name) => readback.notice_name.as_ref() == Some(name),
+        Gear { slot, name, .. } => {
+            readback
+                .purchase_gear
+                .as_ref()
+                .is_some_and(|(seen_slot, seen)| seen_slot == slot && seen == name)
+                || matches!(
+                    &readback.fact,
+                    Some(WornEquipment { slot: seen_slot, name: seen, .. })
+                    if seen_slot == slot && seen == name
+                )
+        }
+        // An item receipt is not evidence of who wore it or of its engraving.
+        _ => false,
     }
 }
 

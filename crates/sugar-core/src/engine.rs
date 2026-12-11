@@ -3,8 +3,7 @@ use crate::reward_flow::{RewardFollowup, RewardReadback, VerifiedReward};
 use crate::{
     ActionSpec, ActionTag, AttemptId, Completion, CrystalSpend, FrameQuality, FrameSnapshot,
     InputCommand, InterruptPolicy, LogicalPoint, MotionFingerprint, PageId, PageVisit, PausePolicy,
-    ReceiptEvidence, ReceiptPolicy, RetryPolicy, TransactionId, is_interrupt_page,
-    is_settlement_interrupt,
+    ReceiptEvidence, RetryPolicy, TransactionId, is_interrupt_page, is_settlement_interrupt,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -17,6 +16,8 @@ pub(crate) const UNKNOWN_RESTART_MS: u64 = 50_000;
 const RECOVERY_TIMEOUT_MS: u64 = 15_000;
 const RECOVERY_BACKOFF_MS: [u64; 3] = [15_000, 60_000, 180_000];
 const EXIT_WAIT_MS: u64 = 8_000;
+const RESULT_WINDOW_MS: u64 = 10_000;
+const RESULT_LIMIT: usize = 16;
 const CRYSTAL_CANCEL_WAIT_MS: u64 = 1_000;
 const CRYSTAL_PROOF_WAIT_MS: u64 = 5_000;
 
@@ -59,7 +60,6 @@ pub enum PauseReason {
     User,
     CrystalSpendGuard,
     CrystalSpendGuardBlocked,
-    ReceiptUnverified(ReceiptEvidence),
     UnknownInDebug,
     StalledInDebug,
     ActionNeedsUser,
@@ -186,6 +186,7 @@ impl Deadline {
 pub struct ActiveTransaction {
     token: ReceiptEvidence,
     reward: Option<RewardFollowup>,
+    inference_conflicted: bool,
 }
 
 #[derive(Debug)]
@@ -194,13 +195,12 @@ struct Pending {
     completion: Completion,
     origin: FrameKey,
     visit: PageVisit,
-    business_visit: PageVisit,
     attempt: AttemptId,
     origin_sequence: u64,
     delivery: DeliveryState,
     deadline: Deadline,
     transaction: Option<ActiveTransaction>,
-    receipt_only: bool,
+    result_until: u64,
     settlement_interrupted: bool,
 }
 
@@ -214,8 +214,19 @@ impl Pending {
         self.transaction.as_ref().map(|tx| tx.token)
     }
 
-    fn needs_receipt(&self) -> bool {
-        self.action.policy().receipt == ReceiptPolicy::RequireVerifiedReceipt || self.receipt_only
+    fn result_can_follow(&self, frame: FrameSnapshot) -> bool {
+        use PageId::*;
+        if self.origin.same_screen(frame.key()) || frame.is_interrupt() {
+            return true;
+        }
+        match self.action {
+            ActionTag::PaidRewardConfirm | ActionTag::DesireReceiptClose => {
+                matches!(frame.page, Shop | DesireReward)
+            }
+            ActionTag::ShopRefreshConfirm => frame.page == Shop,
+            ActionTag::ClinicConfirm => matches!(frame.page, Waypoint50 | ClinicReport),
+            _ => frame.page == PowerNotice,
+        }
     }
 
     fn confirmed(&self, frame: FrameSnapshot) -> bool {
@@ -293,7 +304,7 @@ enum RecoveryAttempt {
     Starting { until: u64 },
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 struct CrystalGuard {
     evidence: Option<CrystalSpend>,
     consecutive: u8,
@@ -317,6 +328,7 @@ pub struct Engine {
     attempt_counter: u64,
     visit: PageVisit,
     current: Option<FrameKey>,
+    flash_memory_limit_origin: Option<PageId>,
     business: Option<(FrameKey, PageVisit)>,
     candidate: Option<FrameKey>,
     confirmed_grace: bool,
@@ -324,6 +336,9 @@ pub struct Engine {
     same_page_dispatch: Option<(AttemptId, u64)>,
     not_before_ms: u64,
     suspended: Vec<Pending>,
+    // These records may collect a result but never own the input channel.
+    observing: Vec<Pending>,
+    released_inputs: Vec<(ReceiptEvidence, PageVisit)>,
     // Only the idempotency key survives retirement. It carries no receipt or business state.
     spent: BTreeSet<TransactionId>,
     expired_receipts: Vec<(ReceiptEvidence, PageVisit)>,
@@ -333,7 +348,6 @@ pub struct Engine {
     paused: Option<PauseReason>,
     startup_wake_at: Option<u64>,
     unknown_since: Option<u64>,
-    unknown_from_receipt: bool,
     quiet: Option<QuietScreen>,
     crystal: Option<CrystalGuard>,
     exit_attempt: Option<(FrameKey, u64)>,
@@ -355,6 +369,7 @@ impl Engine {
             attempt_counter: 0,
             visit: PageVisit::default(),
             current: None,
+            flash_memory_limit_origin: None,
             business: None,
             candidate: None,
             confirmed_grace: false,
@@ -362,6 +377,8 @@ impl Engine {
             same_page_dispatch: None,
             not_before_ms: 0,
             suspended: Vec::new(),
+            observing: Vec::new(),
+            released_inputs: Vec::new(),
             spent: BTreeSet::new(),
             expired_receipts: Vec::new(),
             quarantined: BTreeSet::new(),
@@ -371,7 +388,6 @@ impl Engine {
             startup_wake_at: (config.mode == RunMode::Formal)
                 .then_some(now_ms.saturating_add(STARTUP_WAKE_MS)),
             unknown_since: None,
-            unknown_from_receipt: false,
             quiet: None,
             crystal: None,
             exit_attempt: None,
@@ -406,7 +422,28 @@ impl Engine {
     pub(crate) fn restart(&self, now_ms: u64, config: Option<EngineConfig>) -> Self {
         let mut engine = Self::new(config.unwrap_or(self.config), now_ms);
         engine.attempt_counter = self.attempt_counter;
+        engine.crystal = self.crystal.map(|guard| CrystalGuard {
+            consecutive: 0,
+            clear_frames: 0,
+            cancels: 0,
+            cancel_attempt: None,
+            blocked_before_send: false,
+            retry_at: now_ms,
+            started_at: now_ms,
+            last_seen: now_ms,
+            ..guard
+        });
         engine
+    }
+
+    pub(crate) fn take_released_inputs(&mut self) -> Vec<(ReceiptEvidence, PageVisit)> {
+        std::mem::take(&mut self.released_inputs)
+    }
+
+    pub(crate) fn clear_results(&mut self) {
+        for action in std::mem::take(&mut self.observing) {
+            self.expire_result(&action);
+        }
     }
 
     pub(crate) fn take_expired_receipts(&mut self) -> Vec<(ReceiptEvidence, PageVisit)> {
@@ -415,6 +452,31 @@ impl Engine {
 
     pub fn pending_attempt(&self) -> Option<AttemptId> {
         self.pending.as_ref().map(|action| action.attempt)
+    }
+
+    pub(crate) fn memory_limit_confirmation_origin(&self) -> Option<PageId> {
+        if let Some(origin) = self.flash_memory_limit_origin
+            && self.current_page() == Some(PageId::Confirmation)
+        {
+            return Some(origin);
+        }
+        self.pending
+            .iter()
+            .chain(self.suspended.iter().rev())
+            .filter(|action| action.delivery != DeliveryState::AwaitingReport)
+            .find_map(|action| match (action.action, action.origin.page) {
+                (ActionTag::CopyPresetConfirm | ActionTag::EventCopyReceipt, PageId::CopyList) => {
+                    Some(action.origin.page)
+                }
+                (ActionTag::FlashEffectChoose, PageId::FlashEffect | PageId::FlashEffectNext)
+                    if self
+                        .current
+                        .is_some_and(|key| key.same_screen(action.origin)) =>
+                {
+                    Some(action.origin.page)
+                }
+                _ => None,
+            })
     }
 
     pub(crate) fn awaiting_memory_skip_confirmation(&self) -> bool {
@@ -458,6 +520,7 @@ impl Engine {
                 .pending
                 .iter()
                 .chain(self.suspended.iter())
+                .chain(self.observing.iter())
                 .any(|pending| pending.attempt == id)
     }
 
@@ -465,6 +528,7 @@ impl Engine {
         self.suspended
             .iter()
             .chain(self.pending.iter())
+            .chain(self.observing.iter())
             .filter_map(Pending::receipt)
     }
     pub(crate) fn receipt_owner(
@@ -474,6 +538,7 @@ impl Engine {
         self.pending
             .iter()
             .chain(self.suspended.iter())
+            .chain(self.observing.iter())
             .find_map(|pending| {
                 let token = pending.receipt()?;
                 (token.transaction == transaction).then_some((token, pending.visit))
@@ -599,16 +664,19 @@ impl Engine {
                 action.deadline.freeze(now);
                 true
             }
-            PausePolicy::ReceiptOnly => {
-                action.deadline.freeze(now);
-                action.receipt_only = true;
-                true
-            }
         }
     }
 
     fn hold(&mut self, reason: PauseReason) -> EngineStep {
         self.paused = Some(reason);
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.transaction.is_some())
+            && let Some(pending) = self.pending.take()
+        {
+            self.release_input(pending, false);
+        }
         if self
             .pending
             .as_mut()
@@ -619,6 +687,7 @@ impl Engine {
         self.suspended
             .retain_mut(|p| Self::pause_action(p, self.now));
         self.current = None;
+        self.flash_memory_limit_origin = None;
         self.candidate = None;
         self.unknown_since = None;
         self.quiet = None;
@@ -645,13 +714,6 @@ impl Engine {
                 action.deadline =
                     Deadline::Running(self.now.saturating_add(action.action.policy().timeout_ms));
             }
-            if self.config.mode == RunMode::Formal {
-                for action in &mut self.suspended {
-                    if action.needs_receipt() {
-                        action.deadline.resume(self.now);
-                    }
-                }
-            }
         }
         EngineStep::Wait(WaitReason::Confirming)
     }
@@ -665,7 +727,7 @@ impl Engine {
         {
             self.pending = None;
         }
-        self.suspended
+        self.observing
             .retain(|p| p.receipt().is_none_or(|token| token.transaction != id));
         self.paused
             .map_or(EngineStep::Wait(WaitReason::Idle), EngineStep::HoldForUser)
@@ -701,15 +763,18 @@ impl Engine {
         if report == DeliveryReport::NotSent {
             let state = if self.pending.as_ref().is_some_and(awaiting) {
                 self.pending.take()
+            } else if let Some(i) = self.suspended.iter().position(awaiting) {
+                Some(self.suspended.remove(i))
             } else {
-                self.suspended
+                self.observing
                     .iter()
                     .position(awaiting)
-                    .map(|i| self.suspended.remove(i))
+                    .map(|i| self.observing.remove(i))
             };
             if let Some(state) = state {
                 if let Some(receipt) = state.receipt() {
                     self.spent.remove(&receipt.transaction);
+                    self.quarantined.remove(&(state.visit, state.action));
                 }
                 if let Some(record) = self.retries.get_mut(&(state.visit, state.action)) {
                     record.sends = record.sends.saturating_sub(1);
@@ -720,6 +785,7 @@ impl Engine {
                 .pending
                 .iter_mut()
                 .chain(self.suspended.iter_mut())
+                .chain(self.observing.iter_mut())
                 .find(|p| awaiting(p));
             if let Some(pending) = pending {
                 pending.delivery = if report == DeliveryReport::Sent {
@@ -727,9 +793,6 @@ impl Engine {
                 } else {
                     DeliveryState::Uncertain
                 };
-                if pending.delivery == DeliveryState::Uncertain && pending.receipt().is_some() {
-                    pending.receipt_only = true;
-                }
             }
         }
         self.paused.map_or(
@@ -773,11 +836,11 @@ impl Engine {
             self.same_page_dispatch = None;
             self.cool_after_input();
         }
+        self.expire_results();
         if !frame.is_complete() || frame.page == PageId::Loading && self.has_actions() {
             return self.unknown(frame);
         }
         self.unknown_since = None;
-        self.unknown_from_receipt = false;
         self.quiet = None;
         let key = frame.key();
         if self.current != Some(key) {
@@ -799,6 +862,17 @@ impl Engine {
             self.candidate = None;
         }
         self.verify_reward(&mut frame, readback);
+        self.discard_unrelated_results(frame);
+        if let Some(receipt) = frame.receipt
+            && let Some(index) = self
+                .observing
+                .iter()
+                .position(|p| p.receipt() == Some(receipt))
+        {
+            self.observing.remove(index);
+            self.note_progress();
+            return EngineStep::Collected(receipt);
+        }
         if let Some(step) = self.advance(frame) {
             return step;
         }
@@ -869,6 +943,18 @@ impl Engine {
 
     fn confirm(&mut self, frame: FrameSnapshot) -> bool {
         let key = frame.key();
+        let previous = self.current_page();
+        // Completing the flash action retires it even if an earlier dismissal delays the dialog rule.
+        self.flash_memory_limit_origin = if frame.page == PageId::Confirmation
+            && matches!(
+                previous,
+                Some(PageId::FlashEffect | PageId::FlashEffectNext)
+            ) {
+            self.memory_limit_confirmation_origin()
+                .filter(|origin| Some(*origin) == previous)
+        } else {
+            None
+        };
         self.current = Some(key);
         self.candidate = None;
         self.in_run |= frame.indicates_run();
@@ -947,7 +1033,19 @@ impl Engine {
             } else {
                 guard.clear_frames = 0;
             }
-            if self.config.mode == RunMode::Formal
+            if frame.is_complete()
+                && guard.clear_frames == 0
+                && self.now.saturating_sub(guard.last_seen) >= CRYSTAL_PROOF_WAIT_MS
+            {
+                let reason = if guard.blocked_before_send {
+                    PauseReason::CrystalSpendGuardBlocked
+                } else {
+                    PauseReason::CrystalSpendGuard
+                };
+                return Some(self.hold(reason));
+            }
+            if !frame.is_complete()
+                && self.config.mode == RunMode::Formal
                 && self.config.watchdog == Watchdog::Recover
                 && self.now.saturating_sub(guard.last_seen) >= UNKNOWN_RESTART_MS
             {
@@ -1030,52 +1128,69 @@ impl Engine {
         self.recovery_input(ActionTag::RecoveryBack, InputCommand::Back)
     }
 
-    fn verify_reward(
-        &mut self,
-        frame: &mut FrameSnapshot,
-        mut readback: Option<&mut RewardFrame<'_>>,
-    ) {
-        for pending in self
+    fn verify_reward(&mut self, frame: &mut FrameSnapshot, readback: Option<&mut RewardFrame<'_>>) {
+        let explicit = frame.receipt.take();
+        if frame.flags.network_retry {
+            return;
+        }
+        let mut matches = Vec::new();
+        for (pending, released) in self
             .pending
             .iter_mut()
-            .chain(self.suspended.iter_mut().rev())
+            .map(|pending| (pending, false))
+            .chain(self.observing.iter_mut().map(|pending| (pending, true)))
         {
-            if frame.sequence <= pending.origin_sequence {
+            if frame.sequence <= pending.origin_sequence
+                || pending.delivery == DeliveryState::AwaitingReport
+                || self.now >= pending.result_until
+            {
                 continue;
             }
             let Some(transaction) = pending.transaction.as_mut() else {
                 continue;
             };
-            let Some(reward) = transaction.reward.as_mut() else {
-                continue;
-            };
-            if !frame.flags.network_retry
-                && frame.receipt.is_none_or(|token| token == transaction.token)
-                && let Some(readback) = readback.as_deref_mut()
-                && let Some(credit) = reward.verify(*frame, pending.origin, readback.evidence)
+            if explicit.is_some_and(|token| token != transaction.token)
+                || explicit.is_none() && transaction.inference_conflicted
             {
-                frame.receipt = Some(transaction.token);
-                readback.verified = Some((
-                    transaction.token,
-                    VerifiedReward {
+                continue;
+            }
+            let verified = if let Some(reward) = transaction.reward.as_mut() {
+                readback.as_ref().and_then(|view| {
+                    let credit = reward.verify(*frame, pending.origin, view.evidence, released)?;
+                    Some(Some(VerifiedReward {
                         facts: if credit {
-                            reward.verified_facts(readback.evidence)
+                            reward.verified_facts(view.evidence)
                         } else {
                             Vec::new()
                         },
                         actor: reward.actor,
-                        desire_target: if frame.page == PageId::DesireReward {
-                            reward.paid_desire_target.clone()
-                        } else {
-                            None
-                        },
-                    },
-                ));
-                return;
+                        desire_target: (frame.page == PageId::DesireReward)
+                            .then(|| reward.paid_desire_target.clone())
+                            .flatten(),
+                    }))
+                })
+            } else {
+                (explicit == Some(transaction.token)).then_some(None)
+            };
+            if let Some(facts) = verified {
+                matches.push((transaction.token, facts));
             }
-            if frame.receipt == Some(transaction.token) {
-                // Reward proofs authored with the transaction also constrain externally supplied receipts.
-                frame.receipt = None;
+        }
+        if matches.len() > 1 {
+            // This result cannot distinguish the candidate actions. Expiration of one
+            // candidate must not make the same on-screen receipt attributable to another.
+            let owners = self.pending.iter_mut().chain(self.observing.iter_mut());
+            for transaction in owners.filter_map(|pending| pending.transaction.as_mut()) {
+                if matches.iter().any(|(token, _)| *token == transaction.token) {
+                    transaction.inference_conflicted = true;
+                }
+            }
+        } else if let Some((token, facts)) = matches.pop() {
+            frame.receipt = Some(token);
+            if let Some(facts) = facts
+                && let Some(readback) = readback
+            {
+                readback.verified = Some((token, facts));
             }
         }
     }
@@ -1090,22 +1205,6 @@ impl Engine {
                     pending.settlement_interrupted = true;
                 }
             }
-        }
-        if let Some(receipt) = frame.receipt
-            && let Some(i) = self
-                .suspended
-                .iter()
-                .rposition(|action| action.receipt() == Some(receipt))
-        {
-            let pending = self.suspended.remove(i);
-            return self.complete(pending, frame);
-        }
-        if self.config.mode == RunMode::Formal && self.expire_suspended() {
-            return Some(if Self::is_payment_modal(frame) {
-                self.exit_screen(frame)
-            } else {
-                Self::recheck(Recovery::RecheckFrame)
-            });
         }
         loop {
             if self.pending.is_none()
@@ -1128,15 +1227,40 @@ impl Engine {
             }
             let changed = !pending.origin.same_screen(key);
             let policy = pending.action.policy();
-            if self.config.mode == RunMode::Formal
-                && pending.needs_receipt()
-                && pending.deadline.elapsed(self.now)
+            let changed_board = pending.origin.board_changed(key);
+            if pending.transaction.is_some()
+                && (changed || changed_board || pending.deadline.elapsed(self.now))
             {
-                self.retire_receipt(&pending);
-                if Self::is_payment_modal(frame) {
-                    return Some(self.exit_screen(frame));
+                let on_origin = !changed && !changed_board;
+                if on_origin
+                    && pending.action == ActionTag::FreeRewardConfirm
+                    && pending.delivery == DeliveryState::Sent
+                {
+                    let sends = self.retries[&(pending.visit, pending.action)].sends;
+                    if matches!(policy.retry, RetryPolicy::Limited(limit) if sends > u32::from(limit))
+                    {
+                        self.last_exhausted = Some((pending.action, pending.visit));
+                    }
+                    self.observe_result(pending);
+                    return Some(EngineStep::Wait(WaitReason::Idle));
                 }
-                return Some(Self::recheck(Recovery::RecheckFrame));
+                if pending.result_can_follow(frame) {
+                    self.release_input(pending, on_origin);
+                } else {
+                    self.expire_result(&pending);
+                }
+                if changed_board && !changed {
+                    if !self.allocate_visit() {
+                        return Some(self.hold(PauseReason::CounterExhausted));
+                    }
+                    if !frame.is_interrupt() {
+                        self.business = Some((key, self.visit));
+                    }
+                }
+                if on_origin {
+                    return Some(Self::recheck(Recovery::RecheckFrame));
+                }
+                continue;
             }
             if changed && frame.is_interrupt() {
                 if policy.interrupt == InterruptPolicy::RetireOnPreview
@@ -1146,14 +1270,12 @@ impl Engine {
                 {
                     continue;
                 }
-                if self.config.mode == RunMode::Debug || !pending.needs_receipt() {
-                    pending.deadline.freeze(self.now);
-                }
+                pending.deadline.freeze(self.now);
                 self.suspended.push(pending);
                 return None;
             }
-            let changed_board = policy.lock_instance && pending.origin.board_changed(key);
-            if (changed || changed_board) && !pending.needs_receipt() {
+            let changed_board = policy.lock_instance && changed_board;
+            if (changed || changed_board) && pending.transaction.is_none() {
                 if changed_board {
                     if !self.allocate_visit() {
                         return Some(self.hold(PauseReason::CounterExhausted));
@@ -1175,13 +1297,6 @@ impl Engine {
                     return Some(self.watchdog(frame.flags.blank_flash));
                 }
                 return Some(EngineStep::Wait(waiting));
-            }
-            if pending.needs_receipt() {
-                let receipt = pending.receipt();
-                self.pending = Some(pending);
-                return Some(self.hold(
-                    receipt.map_or(PauseReason::ActionNeedsUser, PauseReason::ReceiptUnverified),
-                ));
             }
             let ledger = self
                 .retries
@@ -1221,31 +1336,47 @@ impl Engine {
         }
     }
 
-    fn is_payment_modal(frame: FrameSnapshot) -> bool {
-        !frame.flags.network_retry
-            && matches!(frame.page, PageId::Confirmation | PageId::NetworkDialog)
-    }
-
-    fn retire_receipt(&mut self, pending: &Pending) {
+    fn release_input(&mut self, pending: Pending, still_on_origin: bool) {
         if let Some(receipt) = pending.receipt() {
             self.quarantined.insert((pending.visit, pending.action));
-            self.quarantined
-                .insert((pending.business_visit, pending.action));
+            if still_on_origin {
+                self.released_inputs.push((receipt, pending.visit));
+            }
+            self.observe_result(pending);
+        }
+    }
+
+    fn observe_result(&mut self, pending: Pending) {
+        if self.observing.len() == RESULT_LIMIT {
+            let oldest = self.observing.remove(0);
+            self.expire_result(&oldest);
+        }
+        self.observing.push(pending);
+    }
+
+    fn expire_result(&mut self, pending: &Pending) {
+        if let Some(receipt) = pending.receipt() {
             self.expired_receipts.push((receipt, pending.visit));
         }
     }
 
-    fn expire_suspended(&mut self) -> bool {
-        let mut expired = false;
-        for index in (0..self.suspended.len()).rev() {
-            let pending = &self.suspended[index];
-            if pending.needs_receipt() && pending.deadline.elapsed(self.now) {
-                let pending = self.suspended.remove(index);
-                self.retire_receipt(&pending);
-                expired = true;
+    fn discard_unrelated_results(&mut self, frame: FrameSnapshot) {
+        for index in (0..self.observing.len()).rev() {
+            let action = &self.observing[index];
+            if action.receipt() != frame.receipt && !action.result_can_follow(frame) {
+                let pending = self.observing.remove(index);
+                self.expire_result(&pending);
             }
         }
-        expired
+    }
+
+    fn expire_results(&mut self) {
+        for index in (0..self.observing.len()).rev() {
+            if self.now >= self.observing[index].result_until {
+                let pending = self.observing.remove(index);
+                self.expire_result(&pending);
+            }
+        }
     }
 
     fn complete(&mut self, pending: Pending, frame: FrameSnapshot) -> Option<EngineStep> {
@@ -1287,14 +1418,9 @@ impl Engine {
             return EngineStep::Wait(WaitReason::BlockedTransaction);
         }
         if spec.transaction.is_some_and(|id| self.spent.contains(&id)) {
-            return EngineStep::Wait(WaitReason::BlockedTransaction);
+            return EngineStep::Wait(WaitReason::Idle);
         }
-        if spec.transaction.is_some()
-            && (self.quarantined.contains(&(self.visit, spec.tag))
-                || self
-                    .business
-                    .is_some_and(|(_, visit)| self.quarantined.contains(&(visit, spec.tag))))
-        {
+        if spec.transaction.is_some() && self.quarantined.contains(&(self.visit, spec.tag)) {
             return self.exit_screen(frame);
         }
         if spec.completion == Completion::SamePage {
@@ -1331,6 +1457,11 @@ impl Engine {
         let Some(attempt) = self.next_attempt() else {
             return self.hold(PauseReason::CounterExhausted);
         };
+        if spec.tag == ActionTag::FreeRewardConfirm {
+            // A retry on the same page replaces the observation for the same free claim.
+            self.observing
+                .retain(|p| p.visit != self.visit || p.action != spec.tag);
+        }
         let transaction = spec.transaction.map(|id| {
             self.spent.insert(id);
             ActiveTransaction {
@@ -1339,6 +1470,7 @@ impl Engine {
                     action: spec.tag,
                 },
                 reward: spec.reward,
+                inference_conflicted: false,
             }
         });
         self.retries
@@ -1357,13 +1489,12 @@ impl Engine {
             completion: spec.completion,
             origin: frame.key(),
             visit: self.visit,
-            business_visit: self.business.map_or(self.visit, |(_, visit)| visit),
             attempt,
             origin_sequence: frame.sequence,
             delivery: DeliveryState::AwaitingReport,
             deadline: Deadline::Running(self.now.saturating_add(policy.timeout_ms)),
             transaction,
-            receipt_only: false,
+            result_until: self.now.saturating_add(RESULT_WINDOW_MS),
             settlement_interrupted: false,
         });
         EngineStep::Act(intent)
@@ -1376,25 +1507,13 @@ impl Engine {
     fn unknown(&mut self, frame: FrameSnapshot) -> EngineStep {
         self.candidate = None;
         let since = *self.unknown_since.get_or_insert(self.now);
-        if self.active_receipts().next().is_some() {
-            self.unknown_from_receipt = true;
-        }
-        if self.config.mode == RunMode::Formal {
-            if self
-                .pending
-                .as_ref()
-                .is_some_and(|action| action.needs_receipt() && action.deadline.elapsed(self.now))
-                && let Some(action) = self.pending.take()
-            {
-                self.retire_receipt(&action);
-            }
-            self.expire_suspended();
-        } else if let Some(action) = self.pending.as_ref()
-            && action.needs_receipt()
-            && action.deadline.elapsed(self.now)
-            && let Some(receipt) = action.receipt()
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.transaction.is_some() && p.deadline.elapsed(self.now))
+            && let Some(pending) = self.pending.take()
         {
-            return self.hold(PauseReason::ReceiptUnverified(receipt));
+            self.release_input(pending, true);
         }
         if self.config.mode == RunMode::Formal
             && self.config.watchdog == Watchdog::Recover
@@ -1433,7 +1552,6 @@ impl Engine {
                 .current
                 .is_some_and(|key| key.page == PageId::ExpandedMap)
             && !self.has_actions()
-            && !self.unknown_from_receipt
         {
             return self.recovery_input(ActionTag::RecoveryBack, InputCommand::Back);
         }
@@ -1444,7 +1562,6 @@ impl Engine {
         if frame.quality == FrameQuality::Unknown
             && self.startup_wake_at.is_some_and(|at| self.now >= at)
             && !self.has_actions()
-            && !self.unknown_from_receipt
         {
             self.startup_wake_at = None;
             return self.recovery_input(
@@ -1482,7 +1599,7 @@ impl Engine {
                 } else {
                     UnknownStage::Back
                 };
-                if !self.in_run || self.has_actions() || self.unknown_from_receipt {
+                if !self.in_run || self.has_actions() {
                     return EngineStep::Wait(WaitReason::Unknown);
                 }
                 self.recovery_input(
@@ -1492,7 +1609,7 @@ impl Engine {
             }
             UnknownStage::Back => {
                 quiet.stage = UnknownStage::Finished;
-                if self.in_run && self.active_receipt_count() == 0 {
+                if self.in_run && !self.has_actions() {
                     self.recovery_input(ActionTag::RecoveryBack, InputCommand::Back)
                 } else {
                     EngineStep::Wait(WaitReason::Unknown)
@@ -1510,10 +1627,6 @@ impl Engine {
 
     fn watchdog(&mut self, _blank_flash: bool) -> EngineStep {
         if self.config.mode == RunMode::Debug {
-            let receipt = self.active_receipts().next();
-            if let Some(receipt) = receipt {
-                return self.hold(PauseReason::ReceiptUnverified(receipt));
-            }
             return self.hold(PauseReason::StalledInDebug);
         }
         self.recover(Recovery::Watchdog)
@@ -1536,13 +1649,14 @@ impl Engine {
             return self.hold(PauseReason::CounterExhausted);
         };
         if let Some(pending) = self.pending.take() {
-            self.retire_receipt(&pending);
+            self.expire_result(&pending);
         }
         self.same_page_dispatch = None;
         self.not_before_ms = 0;
         for pending in std::mem::take(&mut self.suspended) {
-            self.retire_receipt(&pending);
+            self.expire_result(&pending);
         }
+        self.clear_results();
         self.retries.clear();
         self.quarantined.clear();
         self.current = None;

@@ -196,7 +196,7 @@ fn startup_tap_is_blocked_after_recognition_or_on_an_incomplete_frame() {
 }
 
 #[test]
-fn static_unknown_requires_continuous_samples_and_never_taps_with_a_transaction() {
+fn static_unknown_recovers_after_input_releases_even_if_a_result_is_pending() {
     for protected in [false, true] {
         let mut engine = Engine::new(EngineConfig::default(), 0);
         let offer = if protected {
@@ -242,12 +242,8 @@ fn static_unknown_requires_continuous_samples_and_never_taps_with_a_transaction(
                 _ => {}
             }
         }
-        if protected {
-            assert_eq!(milestones, [(11, 0), (36, 3), (51, 2)]);
-            assert_eq!(engine.active_receipt_count(), 0);
-        } else {
-            assert_eq!(milestones, [(11, 0), (16, 1), (26, 1), (36, 3), (51, 2)]);
-        }
+        assert_eq!(milestones, [(11, 0), (16, 1), (26, 1), (36, 3), (51, 2)]);
+        assert_eq!(engine.active_receipt_count(), 0);
     }
 }
 

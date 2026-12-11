@@ -149,6 +149,15 @@ fn repeated_free_refresh_dialog_then_unchanged_shelf_leaves() {
     let (mut observer, mut round) = for_card(0); // a card absent from this shelf
     let shelf = frame(fixture("SUGAR_SHOP_SHELF"));
     let dialog = frame(fixture("SUGAR_SHOP_FREE_DIALOG"));
+    let confirm = observer
+        .observe(&dialog, 0, &round.config, &round.goals)
+        .unwrap()
+        .rules
+        .route
+        .shop
+        .free_refresh_confirm
+        .expect("free refresh text and its visible confirm button");
+    assert!((800..=900).contains(&confirm.0[0]) && (440..=470).contains(&confirm.0[1]));
     let mut on_dialog = false;
     let mut refreshes = 0;
     let mut confirms = 0;
@@ -167,7 +176,7 @@ fn repeated_free_refresh_dialog_then_unchanged_shelf_leaves() {
                 refreshes += 1;
                 on_dialog = true;
             }
-            InputCommand::Tap(LogicalPoint([x, 456])) if x > 640 && on_dialog => {
+            InputCommand::Tap(point) if point == confirm && on_dialog => {
                 confirms += 1;
                 on_dialog = false; // the device returns without changing stock or free count
             }

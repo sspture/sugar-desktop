@@ -218,6 +218,16 @@ impl Recognizer<'_> {
                     Some(1) => Some(true),
                     _ => None,
                 };
+                out.nightmare_confirm_ready = [(1100, 645), (1160, 640), (1160, 672), (1215, 648)]
+                    .into_iter()
+                    .all(|(x, y)| {
+                        pixels.absolute(x, y).is_some_and(|[red, green, blue]| {
+                            red >= 140
+                                && blue >= 195
+                                && red.saturating_sub(green) >= 35
+                                && blue.saturating_sub(green) >= 60
+                        })
+                    });
             }
             Some(PageId::SeasonList) => {
                 out.season_rows = self.entry_detector().difficulty_rows(pixels)

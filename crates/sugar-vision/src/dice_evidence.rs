@@ -101,7 +101,10 @@ impl DiceDetector {
         };
         DiceEvidence {
             stage: matched.map(|stage| stage.id),
-            point: matched.map(|stage| stage.point),
+            point: matched.and_then(|stage| {
+                (stage.id != DiceStage::InsufficientHourglass || recharge_cancel_visible(pixels))
+                    .then_some(stage.point)
+            }),
             linked_dice,
         }
     }
@@ -117,6 +120,31 @@ impl Stage {
             })
         })
     }
+}
+
+pub(crate) fn recharge_dialog_visible(pixels: Pixels<'_>) -> bool {
+    // The full-width charge panel has bright inner edges and two horizontal rules.
+    [(235, 120), (1045, 120), (235, 450), (1045, 450)]
+        .into_iter()
+        .all(|(x, y)| {
+            pixels
+                .absolute(x, y)
+                .is_some_and(|rgb| rgb.into_iter().all(|v| v >= 215))
+        })
+        && [(220, 120), (1060, 120), (220, 450), (1060, 450)]
+            .into_iter()
+            .all(|(x, y)| {
+                pixels
+                    .absolute(x, y)
+                    .is_some_and(|rgb| rgb.into_iter().all(|v| v <= 165))
+            })
+        && [(248, 166), (1030, 166), (248, 336), (1030, 336)]
+            .into_iter()
+            .all(|(x, y)| {
+                pixels
+                    .absolute(x, y)
+                    .is_some_and(|rgb| rgb.into_iter().all(|v| (130..=218).contains(&v)))
+            })
 }
 
 pub(crate) fn recharge_cancel_visible(pixels: Pixels<'_>) -> bool {

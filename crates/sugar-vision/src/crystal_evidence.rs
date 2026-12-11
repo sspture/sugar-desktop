@@ -13,11 +13,13 @@ pub(crate) struct DialogText {
     pub cancel: Option<LogicalPoint>,
     pub confirm: Option<LogicalPoint>,
     pub ocr_non_crystal_verified: bool,
+    pub mentions_premium_currency: bool,
     pub credit_refresh: bool,
     pub free_shop_refresh: Option<LogicalPoint>,
     pub free_card_skip_confirm: Option<LogicalPoint>,
     pub free_equipment_refine_confirm: Option<LogicalPoint>,
     pub memory_skip_confirm: Option<LogicalPoint>,
+    pub reward_memory_limit_confirm: Option<LogicalPoint>,
     pub settlement_skip_validation_confirm: Option<LogicalPoint>,
 }
 
@@ -34,19 +36,6 @@ pub(crate) fn classify(lines: &[OcrLine]) -> DialogText {
         .map(|line| line.text.chars().filter(|ch| !ch.is_whitespace()).collect())
         .collect();
     let body = texts.concat();
-    let currency = body.replace("水晶球", "");
-    let crystal = ["水晶", "晶石", "晶钻"]
-        .iter()
-        .any(|word| currency.contains(word))
-        && [
-            "消耗", "花费", "支付", "扣除", "使用", "不足", "不够", "兑换", "购买", "补充",
-        ]
-        .iter()
-        .any(|word| currency.contains(word))
-        || body.contains("沙漏")
-            && ["不足", "不够", "补充", "购买"]
-                .iter()
-                .any(|word| body.contains(word));
     let mut labels = lines
         .iter()
         .zip(&texts)
@@ -72,11 +61,22 @@ pub(crate) fn classify(lines: &[OcrLine]) -> DialogText {
         .filter(|(line, _)| in_dialog_body(line))
         .map(|(_, text)| text.as_str())
         .collect::<String>();
-    let risky = has_unverified_cost(&dialog_body)
-        || lines
+    let unlocated = || {
+        lines
             .iter()
             .zip(&texts)
-            .any(|(line, text)| line.rect.is_none() && has_unverified_cost(text));
+            .filter(|(line, _)| line.rect.is_none())
+            .map(|(_, text)| text.as_str())
+    };
+    let crystal = is_dice_charge_text(&dialog_body)
+        || lines.iter().zip(&texts).any(|(line, text)| {
+            (line.rect.is_none() || in_dialog_body(line)) && is_dice_charge_text(text)
+        });
+    let mentions_premium_currency =
+        has_premium_currency(&dialog_body) || unlocated().any(has_premium_currency);
+    let risky = mentions_premium_currency
+        || has_unverified_cost(&dialog_body)
+        || unlocated().any(has_unverified_cost);
     let ocr_non_crystal_verified = !crystal
         && !risky
         && dialog_body
@@ -129,6 +129,22 @@ pub(crate) fn classify(lines: &[OcrLine]) -> DialogText {
             && left.0[1].abs_diff(right.0[1]) <= 12)
             .then_some(right)
     });
+    let reward_memory_limit_confirm = cancel.zip(confirm).and_then(|(left, right)| {
+        let body: String = lines
+            .iter()
+            .zip(&texts)
+            .filter(|(line, text)| in_dialog_body(line) && !memory_limit_points(text))
+            .flat_map(|(_, text)| text.chars())
+            .filter(|ch| !matches!(ch, '.' | '。' | ',' | '，'))
+            .collect();
+        let body = body.strip_suffix("模糊的记忆").unwrap_or(&body);
+        (!crystal
+            && body == "选择奖励时模糊记忆将超出模糊记忆超出时部分存储数据会发生变化"
+            && left.0[0] < 640
+            && (425..=485).contains(&right.0[1])
+            && left.0[1].abs_diff(right.0[1]) <= 12)
+            .then_some(right)
+    });
     let settlement_skip_validation_confirm = cancel.zip(confirm).and_then(|(left, right)| {
         let body = normalized_body
             .strip_suffix("下次登录前不再显示")
@@ -152,19 +168,35 @@ pub(crate) fn classify(lines: &[OcrLine]) -> DialogText {
             .then_some(right)
     });
     DialogText {
-        crystal: crystal.then(|| cancel.map_or(CrystalSpend::ConfirmOnly, CrystalSpend::Cancel)),
+        crystal: crystal.then(|| {
+            cancel
+                .filter(|point| point.0[0] < 640)
+                .map_or(CrystalSpend::ConfirmOnly, CrystalSpend::Cancel)
+        }),
         cancel,
         confirm,
         ocr_non_crystal_verified,
+        mentions_premium_currency,
         credit_refresh: !crystal
+            && !mentions_premium_currency
             && body.contains("信用点")
             && (body.contains("更新商品") || body.contains("刷新")),
         free_shop_refresh,
         free_card_skip_confirm,
         free_equipment_refine_confirm,
         memory_skip_confirm,
+        reward_memory_limit_confirm,
         settlement_skip_validation_confirm,
     }
+}
+
+fn memory_limit_points(text: &str) -> bool {
+    text.to_ascii_lowercase()
+        .strip_suffix("pt")
+        .and_then(|ratio| ratio.split_once('/'))
+        .is_some_and(|(points, limit)| {
+            points.parse::<u16>().is_ok() && limit.parse::<u16>().is_ok()
+        })
 }
 
 fn in_dialog_body(line: &OcrLine) -> bool {
@@ -178,11 +210,38 @@ fn in_dialog_body(line: &OcrLine) -> bool {
     })
 }
 
+fn is_dice_charge_text(text: &str) -> bool {
+    ["时之发条充能", "時之發條充能"].into_iter().any(|phrase| {
+        text.match_indices(phrase).any(|(start, _)| {
+            text[start + phrase.len()..]
+                .chars()
+                .next()
+                .is_none_or(|next| !('\u{3400}'..='\u{9fff}').contains(&next))
+        })
+    }) || [
+        "沙漏不足",
+        "沙漏不够",
+        "沙漏不夠",
+        "沙漏耗尽",
+        "沙漏耗盡",
+        "沙漏已耗尽",
+        "沙漏已耗盡",
+        "沙漏用完",
+        "沙漏已用完",
+    ]
+    .iter()
+    .any(|phrase| text.contains(phrase))
+}
+
+fn has_premium_currency(text: &str) -> bool {
+    let text = text.replace("水晶球", "");
+    ["水晶", "晶石", "晶钻", "晶鑽"]
+        .iter()
+        .any(|word| text.contains(word))
+}
+
 fn has_unverified_cost(text: &str) -> bool {
     const RISK_WORDS: &[&str] = &[
-        "水晶",
-        "晶石",
-        "晶钻",
         "沙漏",
         "信用点",
         "金币",
@@ -209,7 +268,6 @@ fn has_unverified_cost(text: &str) -> bool {
         "替换",
         "神之介入",
     ];
-    let text = text.replace("水晶球", "");
     RISK_WORDS.iter().any(|word| text.contains(word)) || text.to_ascii_lowercase().contains("pt")
 }
 
@@ -271,6 +329,35 @@ mod tests {
     }
 
     #[test]
+    fn only_the_exact_free_memory_limit_warning_is_a_copy_confirmation() {
+        let lines = [
+            line(
+                "选择奖励时，模糊记忆将超出。",
+                Some([213., 126., 526., 147.]),
+            ),
+            line(
+                "模糊记忆超出时，部分存储数据会发生变化。",
+                Some([143., 153., 580., 179.]),
+            ),
+            line("模糊的记忆", Some([202., 220., 290., 242.])),
+            line("100 / 140pt", Some([347., 220., 448., 242.])),
+            line("160 / 140PT", Some([498., 220., 606., 242.])),
+            line("取消", Some([153., 295., 197., 322.])),
+            line("确认", Some([559., 294., 607., 324.])),
+        ];
+        let confirm = |lines: &[OcrLine]| classify(lines).reward_memory_limit_confirm;
+        assert_eq!(confirm(&lines), Some(LogicalPoint::new(853, 455)));
+        let mut paid = lines.clone();
+        paid[3].text = "花费100水晶".into();
+        assert_eq!(classify(&paid).crystal, None);
+        assert_eq!(confirm(&paid), None);
+        paid[3].text = "花费100PT".into();
+        assert_eq!(confirm(&paid), None);
+        paid[1].text = "请确认是否替换法典".into();
+        assert_eq!(confirm(&paid), None);
+    }
+
+    #[test]
     fn only_the_exact_settlement_no_card_prompt_can_skip_validation() {
         let lines = [
             line("还有可获得的额外战利品。", Some([235., 120., 506., 152.])),
@@ -297,7 +384,7 @@ mod tests {
     }
 
     #[test]
-    fn recognizes_crystal_terms_and_only_uses_unique_verified_cancel_label() {
+    fn recognizes_dice_charge_and_only_uses_unique_left_cancel_label() {
         let footer = line("取 消", Some([150., 362., 182., 388.]));
         let frame = RgbaFrame::new(vec![0; FRAME_BYTES]).unwrap();
         let lines = read(
@@ -306,7 +393,10 @@ mod tests {
                 [(
                     OcrSite::CrystalDialog,
                     OcrResult::Text(vec![
-                        line("是否消耗 50 水晶购买体力", None),
+                        line(
+                            "消耗20个水晶，为时之发条充能5",
+                            Some([239., 212., 505., 234.]),
+                        ),
                         footer.clone(),
                         line("确定", Some([550., 362., 582., 388.])),
                     ]),
@@ -323,6 +413,7 @@ mod tests {
         assert!(!result.credit_refresh);
         for footer in [
             vec![line("确认", Some([150., 362., 182., 388.]))],
+            vec![line("取消", Some([550., 362., 582., 388.]))],
             vec![line("取消", Some([150., 42., 182., 68.]))],
             vec![footer.clone(), footer],
             vec![line("取消", None)],
@@ -332,6 +423,39 @@ mod tests {
                 .chain(footer)
                 .collect();
             assert_eq!(classify(&lines).crystal, Some(CrystalSpend::ConfirmOnly));
+        }
+    }
+
+    #[test]
+    fn generic_cost_words_and_underlying_page_text_cannot_set_the_dice_guard() {
+        for body in [
+            "是否消耗 50 水晶购买体力",
+            "当前晶石不足，请补充",
+            "沙漏商店购买奖励",
+            "是否购买时之发条充能材料？",
+        ] {
+            assert_eq!(classify(&[line(body, None)]).crystal, None, "{body}");
+        }
+        let lines = [
+            line("购买时之发条充能材料", Some([545., 26., 722., 58.])),
+            line("是否要更新商品？", Some([210., 140., 540., 168.])),
+            line("取消", Some([150., 296., 200., 323.])),
+            line("确认", Some([558., 296., 606., 323.])),
+        ];
+        let dialog = classify(&lines);
+        assert_eq!(dialog.crystal, None);
+        assert_eq!(dialog.free_shop_refresh, Some(LogicalPoint::new(852, 456)));
+    }
+
+    #[test]
+    fn explicit_winder_charge_without_a_dice_page_or_currency_label_is_guarded() {
+        for body in ["时之发条充能", "時之發條充能", "時間沙漏已耗盡，是否補充"]
+        {
+            assert_eq!(
+                classify(&[line(body, None)]).crystal,
+                Some(CrystalSpend::ConfirmOnly),
+                "{body}"
+            );
         }
     }
 

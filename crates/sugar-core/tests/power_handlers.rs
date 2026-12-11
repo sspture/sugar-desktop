@@ -492,6 +492,90 @@ fn a_one_pixel_counter_shift_is_not_observed_as_a_spent_refresh() {
 }
 
 #[test]
+fn unread_mask_engraving_refreshes_after_recheck_only_with_verified_refresh() {
+    use sugar_core::power_handlers::CounterShape;
+
+    // The lit refresh control and counter observed in the live page-58 failure.
+    let rows = [
+        60_u8, 231, 131, 131, 128, 128, 112, 112, 192, 128, 131, 131, 195, 126,
+    ];
+    let bits = rows
+        .into_iter()
+        .flat_map(|row| (0..8).map(move |column| b'0' + (row >> column & 1)))
+        .collect::<Vec<_>>();
+    let counter = MaskCounter::Shape(CounterShape::from_bits(8, 14, &bits).unwrap());
+    let goals = mark();
+    for (available, counter, debug, collect_masks, expected) in [
+        (
+            Some(true),
+            Some(counter),
+            false,
+            false,
+            Some(ActionTag::Navigate),
+        ),
+        (Some(true), None, false, false, Some(ActionTag::SkipReward)),
+        (Some(false), None, false, false, Some(ActionTag::SkipReward)),
+        (
+            Some(true),
+            Some(MaskCounter::Count(0)),
+            false,
+            false,
+            Some(ActionTag::SkipReward),
+        ),
+        (Some(true), Some(counter), true, false, None),
+        (
+            Some(true),
+            Some(counter),
+            false,
+            true,
+            Some(ActionTag::SkipReward),
+        ),
+    ] {
+        let mut state = PowerState::default();
+        let config = PowerConfig {
+            mask_mark_enabled: true,
+            actor: Some(GoalActor::Middle),
+            debug,
+            collect_masks,
+            ..PowerConfig::default()
+        };
+        let mut view = PowerEvidence::default();
+        view.mask.stage = Some(MaskStage::Offer);
+        view.mask.selected_actor = Some(GoalActor::Middle);
+        view.mask.refresh_available = available;
+        view.mask.refresh_counter = counter;
+        for (sequence, now_ms) in [(12675, 0), (12680, 2499), (12686, 2709)] {
+            let plan = state
+                .decide(
+                    &context(PageId::MaskEngraving, sequence, now_ms),
+                    &config,
+                    &view,
+                    &goals,
+                    Some(TransactionId(1)),
+                )
+                .unwrap();
+            let expected = if now_ms < 2500 {
+                None
+            } else {
+                expected.map(|tag| {
+                    let point = if tag == ActionTag::Navigate {
+                        LogicalPoint::new(1120, 481)
+                    } else {
+                        LogicalPoint::new(975, 669)
+                    };
+                    (tag, point)
+                })
+            };
+            assert_eq!(
+                read(plan.decision()),
+                expected,
+                "{available:?} at {now_ms}ms"
+            );
+        }
+    }
+}
+
+#[test]
 fn mask_body_continues_with_verified_remaining_refreshes_when_ocr_is_unread() {
     let mut state = PowerState::default();
     let goals = ledger(GoalTarget::collection(

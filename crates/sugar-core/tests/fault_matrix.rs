@@ -108,69 +108,43 @@ fn guard_case(tag: ActionTag, interrupt: PageId, mode: RunMode, fault: Fault) {
         transaction: TransactionId(102),
         action: tag,
     };
-    state.pair(interrupt, 2, Some(wrong), RuleDecision::Offer(spec.clone()));
-    assert_eq!(
-        state.engine.suspended_count(),
-        1,
+    let close = ActionSpec::input(ActionTag::Navigate, POINT, Completion::Departed).unwrap();
+    let unblocked = state.pair(interrupt, 2, Some(wrong), RuleDecision::Offer(close));
+    assert!(
+        matches!(unblocked, EngineStep::Act(_)),
         "{tag:?} {interrupt:?} {mode:?} {fault:?}"
     );
+    assert_eq!(state.engine.suspended_count(), 0);
     assert_eq!(
         state.engine.active_receipts().collect::<Vec<_>>(),
         [expected]
     );
-    if mode == RunMode::Formal && !matches!(fault, Fault::Sent | Fault::PauseResume) {
-        state.time += 25_000;
-        assert!(!matches!(
-            state.frame(interrupt, 2, None, RuleDecision::Offer(spec.clone())),
-            EngineStep::HoldForUser(_) | EngineStep::Collected(_)
-        ));
-        assert_eq!(state.engine.active_receipt_count(), 0);
-        assert!(!matches!(
-            state.pair(HOME, 1, Some(expected), RuleDecision::Offer(spec)),
-            EngineStep::Act(ActionIntent {
-                transaction: Some(_),
-                ..
-            }) | EngineStep::Collected(_)
-                | EngineStep::HoldForUser(_)
-        ));
-        return;
-    }
-    state.time += if mode == RunMode::Debug { 25_000 } else { 200 };
-    assert!(!matches!(
-        state.frame(interrupt, 2, None, RuleDecision::Offer(spec.clone())),
-        EngineStep::Act(_)
-    ));
     if matches!(fault, Fault::PauseResume) {
         assert_eq!(
             state.event(EngineEvent::Pause),
             EngineStep::HoldForUser(PauseReason::User)
         );
-        state.time += 50_000;
+        state.time += 200;
         state.event(EngineEvent::Resume);
-        assert_eq!(state.engine.active_receipt_count(), 1);
     }
-    let result = state.pair(HOME, 1, None, RuleDecision::Offer(spec.clone()));
-    assert_eq!(result, EngineStep::Wait(WaitReason::AwaitingEvidence));
-    assert_eq!(state.engine.suspended_count(), 0);
     if matches!(fault, Fault::EvidenceTimeout) {
-        state.time += tag.policy().timeout_ms;
+        state.time += 10_001;
+        let late = state.pair(HOME, 1, Some(expected), RuleDecision::Offer(spec.clone()));
+        assert!(!matches!(
+            late,
+            EngineStep::Collected(_) | EngineStep::HoldForUser(_)
+        ));
+    } else {
+        state.time += 3500;
         assert_eq!(
-            state.frame(HOME, 1, None, RuleDecision::Offer(spec.clone())),
-            EngineStep::HoldForUser(PauseReason::ReceiptUnverified(expected))
+            state.pair(HOME, 1, Some(expected), RuleDecision::Offer(spec.clone())),
+            EngineStep::Collected(expected)
         );
-        assert_eq!(state.engine.active_receipt_count(), 1);
-        state.event(EngineEvent::Resume);
-        let first = state.frame(HOME, 1, Some(expected), RuleDecision::Offer(spec.clone()));
-        assert_eq!(first, EngineStep::Wait(WaitReason::Confirming));
     }
-    assert_eq!(
-        state.frame(HOME, 1, Some(expected), RuleDecision::Offer(spec.clone())),
-        EngineStep::Collected(expected)
-    );
     assert_eq!(state.engine.active_receipt_count(), 0);
     assert!(!matches!(
         state.frame(HOME, 1, Some(expected), RuleDecision::Offer(spec)),
-        EngineStep::Act(_) | EngineStep::Collected(_)
+        EngineStep::Act(_) | EngineStep::Collected(_) | EngineStep::HoldForUser(_)
     ));
 }
 
@@ -210,7 +184,7 @@ fn a_fresh_transaction_id_cannot_retry_an_unverified_purchase_on_the_same_shelf(
         state.frame(HOME, 1, None, RuleDecision::Offer(other.clone())),
         EngineStep::Recover(RecoveryIntent { ticket: None, .. })
     ));
-    assert_eq!(state.engine.active_receipt_count(), 0);
+    assert_eq!(state.engine.active_receipt_count(), 1);
     assert!(matches!(
         state.frame(HOME, 1, None, RuleDecision::Offer(other)),
         EngineStep::Act(ActionIntent {
@@ -222,25 +196,27 @@ fn a_fresh_transaction_id_cannot_retry_an_unverified_purchase_on_the_same_shelf(
 }
 
 #[test]
-fn even_an_unacknowledged_debug_intent_keeps_receipt_until_cancel_or_proof() {
+fn unacknowledged_debug_input_releases_without_a_readback_or_manual_confirmation() {
     let mut state = Replay::new(RunMode::Debug);
     let tx = TransactionId(3);
     let spec = ActionSpec::transaction(ActionTag::CodexStore, POINT, tx).unwrap();
     let intent = state.issue(HOME, spec.clone());
     state.time += 3000;
+    assert!(matches!(
+        state.frame(HOME, 1, None, RuleDecision::Offer(spec.clone())),
+        EngineStep::Recover(RecoveryIntent { ticket: None, .. })
+    ));
+    assert_eq!(state.engine.pending_attempt(), None);
+    assert_eq!(state.engine.active_receipt_count(), 1);
+    state.time += 10_000;
     let receipt = ReceiptEvidence {
         transaction: tx,
         action: spec.tag(),
     };
     assert_eq!(
-        state.frame(HOME, 1, None, RuleDecision::Offer(spec.clone())),
-        EngineStep::HoldForUser(PauseReason::ReceiptUnverified(receipt))
+        state.frame(HOME, 1, Some(receipt), RuleDecision::Offer(spec)),
+        EngineStep::Wait(WaitReason::Idle)
     );
-    state.event(EngineEvent::VerifiedCancel(tx));
-    state.event(EngineEvent::Resume);
-    assert_eq!(state.engine.active_receipt_count(), 0);
-    let step = state.pair(HOME, 1, None, RuleDecision::Offer(spec));
-    assert_eq!(step, EngineStep::Wait(WaitReason::BlockedTransaction));
     state.event(EngineEvent::Delivery(intent.attempt, DeliveryReport::Sent));
     assert_eq!(state.engine.active_receipt_count(), 0);
 }
@@ -260,7 +236,7 @@ fn an_explicit_cancel_retires_a_rolled_back_transaction_id() {
     state.event(EngineEvent::Resume);
     assert_eq!(
         state.pair(HOME, 1, None, RuleDecision::Offer(spec)),
-        EngineStep::Wait(WaitReason::BlockedTransaction)
+        EngineStep::Wait(WaitReason::Idle)
     );
 }
 
@@ -383,6 +359,6 @@ fn unverified_nonpayment_receipt_retires_on_unexpected_business_page() {
     assert!(state.engine.pending_attempt().is_none());
     assert_eq!(
         state.frame(PageId::Route, 2, None, RuleDecision::Offer(spec)),
-        EngineStep::Wait(WaitReason::BlockedTransaction)
+        EngineStep::Wait(WaitReason::Idle)
     );
 }

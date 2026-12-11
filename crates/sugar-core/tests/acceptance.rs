@@ -25,7 +25,7 @@ fn act(step: EngineStep) -> ActionIntent {
 }
 
 #[test]
-fn payment_suspends_across_detail_and_keeps_its_single_receipt() {
+fn payment_releases_input_across_detail_and_keeps_its_single_receipt() {
     let mut engine = Engine::new(EngineConfig::default(), 0);
     let action =
         ActionSpec::transaction(ActionTag::PaidRewardConfirm, TARGET, TransactionId(42)).unwrap();
@@ -36,7 +36,8 @@ fn payment_suspends_across_detail_and_keeps_its_single_receipt() {
     );
     engine.on_frame(4, frame(3, PageId::CardDetail, 2), |_| RuleDecision::Idle);
     engine.on_frame(5, frame(4, PageId::CardDetail, 2), |_| RuleDecision::Idle);
-    assert_eq!(engine.suspended_count(), 1);
+    assert_eq!(engine.suspended_count(), 0);
+    assert_eq!(engine.pending_attempt(), None);
     assert_eq!(engine.active_receipt_count(), 1);
     assert_eq!(
         engine.step(6, EngineEvent::Pause),

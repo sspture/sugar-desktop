@@ -56,7 +56,6 @@ pub enum RetryPolicy {
 pub enum PausePolicy {
     Discard,
     Retain,
-    ReceiptOnly,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -125,7 +124,7 @@ impl ActionPolicy {
             effect: EffectKind::IrreversibleTx,
             timeout_ms,
             retry: RetryPolicy::Never,
-            pause: PausePolicy::ReceiptOnly,
+            pause: PausePolicy::Discard,
             interrupt: InterruptPolicy::Suspend,
             receipt: ReceiptPolicy::RequireVerifiedReceipt,
             lock_instance: true,
@@ -147,7 +146,7 @@ const fn dismiss(policy: ActionPolicy, pages: &'static [PageId]) -> ActionPolicy
 }
 const TRACKED: ActionPolicy = ActionPolicy {
     receipt: ReceiptPolicy::RetireOnUnexpectedPage,
-    pause: PausePolicy::ReceiptOnly,
+    pause: PausePolicy::Discard,
     ..STATE
 };
 const PROTECTED_DIALOG: ActionPolicy = ActionPolicy {
@@ -172,7 +171,7 @@ macro_rules! actions {
 // Business rules supply foreground/postcondition evidence when migrated.
 actions! {
     ClinicConfirm=>TX, CodexSynthesis=>TX, CodexStore=>TX, ExtraRewardOpen=>TX, ExtraRewardConfirm=>TX,
-    ShopRefreshConfirm=>TX, PaidRewardConfirm=>ActionPolicy::irreversible(5000), CodexReroll=>TX,
+    ShopRefreshConfirm=>TX, PaidRewardConfirm=>TX, CodexReroll=>TX,
     RemovalConfirm=>TX, RemovalPartialConfirm=>TX, SeasonObservation=>TX, RewardCodexProvisional=>TX,
     CodexGodConfirm=>TX,
 
@@ -194,13 +193,14 @@ actions! {
     SeasonSelectionReturn=>STATE_RETRY, BossSelect=>STATE_RETRY, EventTitleReveal=>STATE_RETRY,
     EventChoice=>STATE_RETRY, EventFallbackConfirm=>STATE_RETRY, EventBadge=>STATE_RETRY,
     SafetyShopProbe=>STATE, SafetyMeditation=>STATE_RETRY, SafetyGoldFlash=>STATE_RETRY,
-    MeditationConfirm=>STATE_RETRY, StorageContinue=>STATE, StorageDelete=>STATE, ClinicExitAfterPayment=>STATE_RETRY,
+    MeditationConfirm=>STATE_RETRY, StorageContinue=>STATE_RETRY, StorageDelete=>STATE, ClinicExitAfterPayment=>STATE_RETRY,
     ExtraRewardCancel=>dismiss(PROTECTED_DIALOG,&[PageId::Confirmation]), RemovalMemoryLimitCancel=>dismiss(PROTECTED_DIALOG,&[PageId::Confirmation]),
     RemovalSafeSkip=>STATE_RETRY, RemovalPreviewSelect=>STATE_RETRY,
     PresetListSelect=>ActionPolicy {interrupt:InterruptPolicy::RetireOnPreview,..STATE_RETRY},
     ShopOpen=>STATE_RETRY, EscapeMenu=>STATE_RETRY, EscapeConfirm=>STATE_RETRY,
     DiceCancel=>PROTECTED_DIALOG, DiceContinue=>STATE_RETRY, SimpleRewardConfirm=>STATE_RETRY,
-    FreeRewardConfirm=>ActionPolicy {timeout_ms:5000, retry:RetryPolicy::Limited(3), ..TRACKED},
+    CopyActorConfirm=>ActionPolicy::stateful(3000,3),
+    FreeRewardConfirm=>ActionPolicy {retry:RetryPolicy::Limited(3), ..TRACKED},
     MemoryConfirm=>ActionPolicy {timeout_ms:5000, retry:RetryPolicy::Navigation {fast_retries:3,backoff_ms:6000}, ..STATE},
     CodexRewardSelect=>STATE_RETRY, CodexOpen=>STATE_RETRY, CodexReplace=>STATE_RETRY,
     FlashPresetConfirm=>STATE_RETRY, CopyPresetConfirm=>ActionPolicy::stateful(3000,3),

@@ -8,7 +8,7 @@ use sugar_core::route_survey::SurveyPoint;
 use sugar_core::route_survey_runtime::{RouteChart, RouteDecision, RouteDecisionState};
 use sugar_core::{
     ActionTag, DeliveryReport, EngineStep, GearSlot, GoalKind, PageId, PauseReason,
-    ReceiptEvidence, Recovery, RunMode, WaitReason,
+    ReceiptEvidence, Recovery, WaitReason,
 };
 use sugar_driver::InstanceInfo;
 use sugar_runner::{Diagnosis, RunEvent, RunState, RunStatus};
@@ -57,8 +57,6 @@ pub enum ControlAction {
     Pause,
     Resume,
     Stop,
-    ConfirmResume,
-    VerifiedCancel,
 }
 
 impl ControlAction {
@@ -68,8 +66,6 @@ impl ControlAction {
             Self::Pause => "暂停运行",
             Self::Resume => "继续运行",
             Self::Stop => "停止运行",
-            Self::ConfirmResume => "人工核实后继续",
-            Self::VerifiedCancel => "人工取消待核交易",
         }
     }
 }
@@ -78,7 +74,6 @@ impl ControlAction {
 #[serde(rename_all = "camelCase")]
 pub struct ControlRequest {
     pub action: ControlAction,
-    pub transaction_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -200,6 +195,7 @@ fn action_label(action: ActionTag) -> &'static str {
         DiceCancel => "取消重掷",
         DiceContinue => "继续掷骰结果",
         SimpleRewardConfirm => "确认奖励",
+        CopyActorConfirm => "确认复制角色",
         FreeRewardConfirm => "领取免费奖励",
         MemoryConfirm => "确认记忆奖励",
         CodexRewardSelect => "选择法典",
@@ -275,6 +271,8 @@ pub struct RuntimeEventReview {
     options: Vec<Option<String>>,
     issue: Option<&'static str>,
     safe_exits: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fallback_ocr_lines: Option<Vec<Vec<String>>>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -289,9 +287,7 @@ impl From<&EventDecision> for RuntimeEventDecision {
     fn from(event: &EventDecision) -> Self {
         let status = match (event.identity, event.title) {
             (EventIdentity::Verified, _) => "事件选项已核实",
-            (EventIdentity::Ambiguous, EventTitle::Verified) if event.name.is_some() => {
-                "已核实固定选项"
-            }
+            (_, EventTitle::Verified) if event.name.is_some() => "事件标题已识别",
             (EventIdentity::Ambiguous, _) => "事件身份有歧义",
             (_, EventTitle::Collapsed) => "标题处于折叠状态",
             (EventIdentity::Pending, _) => "等待识别事件",
@@ -318,6 +314,7 @@ impl From<&EventDecision> for RuntimeEventDecision {
                     EventReviewIssue::UnverifiedBody => "选项正文未通过核实",
                 }),
                 safe_exits: event.safe_exits,
+                fallback_ocr_lines: event.fallback_ocr_lines.clone(),
             }),
         }
     }
@@ -551,7 +548,6 @@ pub struct RuntimeSnapshot {
     pub goals: Vec<GoalRow>,
     pub pause: Option<&'static str>,
     pub pending: Vec<PendingReceipt>,
-    pub receipt: Option<PendingReceipt>,
     pub ocr_available: bool,
     pub preview_sequence: Option<u64>,
     pub source_size: Option<[u32; 2]>,
@@ -591,7 +587,6 @@ impl Default for RuntimeSnapshot {
             goals: Vec::new(),
             pause: None,
             pending: Vec::new(),
-            receipt: None,
             ocr_available: false,
             preview_sequence: None,
             source_size: None,
@@ -685,21 +680,6 @@ impl RuntimeSnapshot {
         self.goals = goal_rows(status);
         self.pause = status.pause.map(pause_label);
         self.pending = status.pending.iter().copied().map(Into::into).collect();
-        self.receipt = if status.state == RunState::Paused && status.mode == RunMode::Debug {
-            let paused_on = match status.pause {
-                Some(PauseReason::ReceiptUnverified(receipt)) => Some(receipt.transaction),
-                _ => None,
-            };
-            status
-                .pending
-                .iter()
-                .find(|receipt| Some(receipt.transaction) == paused_on)
-                .or_else(|| status.pending.first())
-                .copied()
-                .map(Into::into)
-        } else {
-            None
-        };
         if let Some(diagnosis) = status.diagnosis.as_ref() {
             self.use_diagnosis(diagnosis, status.frame_ms);
         }
@@ -763,10 +743,11 @@ fn goal_rows(status: &RunStatus) -> Vec<GoalRow> {
 pub(super) fn pause_label(reason: PauseReason) -> &'static str {
     match reason {
         PauseReason::User => "手动暂停",
-        PauseReason::ReceiptUnverified(_) => "交易结果待核实",
-        PauseReason::CrystalSpendGuard => "水晶消费确认无法安全关闭，请人工取消后恢复",
+        PauseReason::CrystalSpendGuard => {
+            "骰子充能弹窗无法安全关闭，已暂停。继续后将重新核对并尝试取消。"
+        }
         PauseReason::CrystalSpendGuardBlocked => {
-            "水晶消费确认仍在，ADB 前台核验或发送持续受阻，请人工取消后恢复"
+            "骰子充能弹窗仍在，ADB 前台核验或发送持续受阻。继续后将重新尝试取消。"
         }
         PauseReason::UnknownInDebug => "调试画面未识别",
         PauseReason::StalledInDebug => "调试流程超时",
@@ -958,11 +939,6 @@ impl RuntimeEvent {
                 "receipt",
                 "交易已核实".into(),
                 json!(PendingReceipt::from(evidence)),
-            ),
-            RunEvent::Cancelled(id) => (
-                "cancelled",
-                "人工确认取消".into(),
-                json!({"transactionId": id.0.to_string()}),
             ),
             RunEvent::Decision(EngineStep::Recover(intent), event, _)
                 if matches!(intent.reason, Recovery::Watchdog | Recovery::StaticUnknown) =>

@@ -55,6 +55,7 @@ pub struct EntryEvidence {
     pub team_ready: bool,
     pub team_storage: Option<bool>,
     pub nightmare_checked: Option<bool>,
+    pub nightmare_confirm_ready: bool,
     /// Independently matched selected difficulty artwork, in logical-screen y coordinates.
     pub season_rows: [Option<Vec<u16>>; 11],
 }
@@ -461,7 +462,7 @@ impl EntryState {
                 {
                     self.nightmare_hidden = Some(ctx.visit);
                     tap(NightmareConfirm, [787, 659], Completion::SamePage)
-                } else if view.nightmare_checked.is_some() {
+                } else if view.nightmare_checked.is_some() || view.nightmare_confirm_ready {
                     tap(NightmareConfirm, [1160, 659], Completion::Departed)
                 } else {
                     RuleDecision::Idle

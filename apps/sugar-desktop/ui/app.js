@@ -46,12 +46,12 @@ const deliveryNames = {
 const eventNames = {
   action: "动作", decision: "决策", delivery: "送达回报", paused: "暂停", pause: "暂停",
   error: "错误", captureFailed: "采帧失败", observationFailed: "识别失败",
-  cancelled: "人工取消", recovery: "恢复", watchdog: "恢复", release: "释放触点", status: "状态",
+  recovery: "恢复", watchdog: "恢复", release: "释放触点", status: "状态",
   receipt: "回执", control: "控制", connection: "连接", diagnostic: "诊断",
 };
 const eventTones = {
   action: "info", decision: "info", delivery: "info", release: "info",
-  paused: "warn", pause: "warn", cancelled: "warn", watchdog: "warn", recovery: "good",
+  paused: "warn", pause: "warn", watchdog: "warn", recovery: "good",
   error: "error", captureFailed: "error", observationFailed: "error",
 };
 const fileKeys = ["detector", "recognizer", "dictionary", "runtime"];
@@ -149,7 +149,6 @@ function controls() {
   byId("adb-serial").disabled = disabled;
   const gameControls = inputConnected();
   const state = snapshot?.state || "idle";
-  const receipt = snapshot?.receipt || null;
   const hasFrame = snapshot?.previewSequence != null;
 
   const connect = byId("connect");
@@ -171,7 +170,7 @@ function controls() {
   byId("refresh-devices").disabled = busy || refreshingDevices || connection !== null;
   byId("refresh-devices").title = refreshingDevices ? "正在查找…" : "刷新实例";
   for (const [name, show] of Object.entries({
-    start: state === "idle", pause: state === "running", resume: state === "paused" && !receipt,
+    start: state === "idle", pause: state === "running", resume: state === "paused",
     stop: state === "running" || state === "paused",
   })) {
     const button = byId(`run-${name}`);
@@ -182,8 +181,6 @@ function controls() {
   byId("refresh-preview").disabled = !connection || !hasFrame || busy || pendingPreview;
   byId("save-diagnostics").hidden = !connection;
   byId("save-diagnostics").disabled = !connection || !hasFrame || busy;
-  byId("confirm-receipt").disabled = !(receipt && gameControls && !busy);
-  byId("cancel-receipt").disabled = !(receipt && gameControls && !busy);
   byId("route-navigation").disabled = busy;
   byId("save-resources").disabled = busy || !preferences;
   byId("reload-resources").disabled = busy;
@@ -495,15 +492,9 @@ function renderStatus(value) {
   byId("checkpoint").textContent = snapshot?.checkpoint > 0 ? snapshot.checkpoint + " 层" : "—";
   byId("remove-quota").textContent = snapshot?.quotas?.remove ?? "—";
   byId("copy-quota").textContent = snapshot?.quotas?.copy ?? "—";
-  const pause = byId("pause-reason");
-  pause.hidden = !snapshot?.pause;
-  pause.textContent = snapshot?.pause || "";
+  byId("runtime-alerts").hidden = !snapshot?.pause;
+  byId("pause-reason").textContent = snapshot?.pause || "";
   renderGoals(snapshot?.goals);
-  const receipt = snapshot?.receipt;
-  byId("runtime-alerts").hidden = !(snapshot?.pause || receipt);
-  byId("receipt-warning").hidden = !receipt;
-  const detail = byId("receipt-detail");
-  detail.textContent = receipt ? `${receipt.actionName || actionNames[receipt.action] || "待核交易"} #${receipt.id}。请先在模拟器核实当前画面，再选择下方操作。` : "";
   if (snapshot?.error && snapshot.error !== lastError) {
     announce(snapshot.error, true);
   }
@@ -540,18 +531,6 @@ async function refreshDevices() {
     refreshingDevices = false;
     controls();
   }
-}
-
-function confirmChoice(title, message, accept) {
-  const dialog = byId("confirm-dialog");
-  byId("confirm-title").textContent = title;
-  byId("confirm-text").textContent = message;
-  byId("confirm-accept").textContent = accept;
-  return new Promise((resolve) => {
-    dialog.returnValue = "";
-    dialog.addEventListener("close", () => resolve(dialog.returnValue === "accept"), { once: true });
-    dialog.showModal();
-  });
 }
 
 async function protectedAction(callback) {
@@ -651,8 +630,6 @@ async function refreshPreview() {
 
 async function control(action) {
   if (!inputConnected()) return;
-  const receipt = snapshot?.receipt;
-  let transactionId;
   if (action === "start") {
     const flushSettings = byId("settings-frame").contentWindow?.flushSugarSettings;
     if (flushSettings && !await flushSettings()) {
@@ -660,16 +637,10 @@ async function control(action) {
     }
     latestAction = null;
     renderDecision();
-  } else if (action === "confirmResume" || action === "verifiedCancel") {
-    if (!receipt) return;
-    transactionId = String(receipt.id);
-    if (action === "verifiedCancel" && !await confirmChoice("清除已取消的交易",
-      `请确认已在模拟器人工取消 #${transactionId}。确认后将清除该笔待核记录。`, "清除该笔交易")) return;
   }
-  const value = await invoke("runtime_control", { request: { action, transactionId } });
+  const value = await invoke("runtime_control", { request: { action } });
   if (value?.state) renderStatus(value);
   else await refreshSnapshot();
-  if (action === "verifiedCancel") announce(`已清除交易 #${transactionId}`);
 }
 
 function appendLog(event) {
@@ -708,7 +679,7 @@ function appendLog(event) {
   container.append(row);
   while (container.childElementCount > 240) container.firstElementChild.remove();
   if (followLog && scroll.clientHeight) scroll.scrollTop = scroll.scrollHeight;
-  if (["paused", "status", "cancelled", "recovery", "watchdog"].includes(event.kind)) void refreshSnapshot();
+  if (["paused", "status", "recovery", "watchdog"].includes(event.kind)) void refreshSnapshot();
 }
 
 function setTextControl(id, value) {
@@ -867,7 +838,6 @@ byId("save-diagnostics").addEventListener("click", () => void protectedAction(as
 }));
 const actions = {
   "run-start": "start", "run-pause": "pause", "run-resume": "resume", "run-stop": "stop",
-  "confirm-receipt": "confirmResume", "cancel-receipt": "verifiedCancel",
 };
 for (const [id, command] of Object.entries(actions)) {
   byId(id).addEventListener("click", () => void protectedAction(() => control(command)));

@@ -91,11 +91,8 @@ select option { background: var(--surface); color: var(--text); }
 .goal-done::before { content: ""; display: inline-block; margin: 0 5px 1px 0; }
 .plain { color: var(--muted); font-size: 14px; }
 .runtime-alerts { display: grid; grid-column: 1 / -1; gap: 8px; padding: 8px 16px; border-top: 1px solid var(--line); background: var(--control); border-radius: 0 0 var(--radius) var(--radius); overflow-wrap: anywhere; }
-.pause-status, .receipt-warning h3 { font-size: 14px; color: var(--warn-text); }
-.pause-status::before, .receipt-warning h3::before { content: ""; display: inline-block; width: 6px; height: 6px; margin: 0 6px 1px 0; border-radius: 50%; background: var(--warn); }
-.receipt-warning p { margin-top: 3px; color: var(--muted); font-size: 14px; }
-.receipt-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
-.receipt-actions .action { min-height: 32px; font-size: 14px; white-space: normal; }
+.pause-status { font-size: 14px; color: var(--warn-text); }
+.pause-status::before { content: ""; display: inline-block; width: 6px; height: 6px; margin: 0 6px 1px 0; border-radius: 50%; background: var(--warn); }
 .console-activity { gap: 12px; flex: 1 0 260px; min-height: 260px; }
 .route-and-goals { display: grid; min-height: 0; min-width: 0; gap: 12px; grid-template-rows: minmax(158px, 1fr) minmax(90px, 1fr); }
 .route-panel { display: flex; flex-direction: column; min-height: 0; padding: 9px 13px; }
@@ -206,7 +203,6 @@ dialog { width: min(480px, calc(100vw - 36px)); padding: 17px; border: 1px solid
 dialog::backdrop { background: var(--scrim); }
 dialog h2 { font-size: 16px; }
 dialog p { margin: 8px 0 0; color: var(--muted); overflow-wrap: anywhere; }
-.dialog-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 15px; }
 .frame-dialog { width: min(820px, calc(100vw - 42px)); }
 .frame-dialog h2 { margin-right: auto; }
 .frame-dialog img { display: block; width: 100%; max-height: 67vh; margin-top: 13px; object-fit: contain; }

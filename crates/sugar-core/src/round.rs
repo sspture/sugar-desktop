@@ -63,7 +63,7 @@ impl RoundConfig {
         })
     }
 
-    fn run_map(&self) -> Option<&str> {
+    pub fn run_map(&self) -> Option<&str> {
         match self.entered_codex {
             Some(actual) => actual
                 .map
@@ -283,12 +283,8 @@ impl Round {
         }
     }
 
-    /// Begin a new run on the same device without dropping unresolved receipts.
+    /// Start a new run and discard results belonging to the previous run.
     pub fn restart(&mut self, now_ms: u64, initial_goals: &GoalLedger) {
-        if self.engine.active_receipt_count() != 0 {
-            self.control(now_ms, EngineEvent::Resume);
-            return;
-        }
         self.reset_for_start(now_ms, None, self.config.clone(), initial_goals.clone());
     }
 
@@ -298,12 +294,8 @@ impl Round {
         engine: EngineConfig,
         config: RoundConfig,
         goals: GoalLedger,
-    ) -> bool {
-        if self.engine.active_receipt_count() != 0 {
-            return false;
-        }
+    ) {
         self.reset_for_start(now_ms, Some(engine), config, goals);
-        true
     }
 
     fn reset_for_start(
@@ -378,18 +370,8 @@ impl Round {
             .or_else(|| dice.crystal_spend(frame));
         frame.flags.blank_flash |= original.cards.flash_blank_candidate
             && matches!(frame.page, PageId::FlashEffect | PageId::FlashEffectNext);
-        let transaction_in_flight = self.engine.active_receipt_count() != 0;
         let last_exhausted = self.engine.last_exhausted();
-        if original.route.treasury_foreground
-            && matches!(frame.page, PageId::Unknown | PageId::Event)
-            && !frame.flags.network_retry
-            && !frame.flags.overlay_incomplete
-        {
-            frame.page = PageId::Event;
-            frame.quality = crate::FrameQuality::Known;
-            frame.rotation = original.route.treasury_rotation.or(frame.rotation);
-            frame.subtype = frame.subtype.or(Some(1));
-        }
+        original.route.normalize_treasury(&mut frame);
         if original.codex.modal == Some(CodexModal::Observation)
             && self.codex.observation_pending()
             && frame.page == PageId::Unknown
@@ -464,6 +446,7 @@ impl Round {
         let mut undo = None;
         let mut rewards_undo = None;
         let mut reward_commit = None;
+        let mut began_new_run = false;
         while let Some(next) = self.next_transaction
             && self.engine.transaction_spent(TransactionId(next))
         {
@@ -490,6 +473,7 @@ impl Round {
             .engine
             .awaiting_free_reward_confirmation(crate::ActionTag::RefineFreeEquipment);
         let memory_skip_pending = self.engine.awaiting_memory_skip_confirmation();
+        let memory_limit_origin = self.engine.memory_limit_confirmation_origin();
         let (step, facts) = self
             .engine
             .on_reward_frame(now_ms, frame, &readback, |context| {
@@ -523,6 +507,7 @@ impl Round {
                             | PageId::Safety
                     )
                 {
+                    began_new_run = true;
                     self.entry.begin_new_run(starting_sequence);
                     self.team_start = None;
                     self.goals = self.goals.restarted();
@@ -564,6 +549,7 @@ impl Round {
                 common.transaction = id;
                 if frame.page == PageId::StorageList {
                     common.storage.qualified |= self.goals.status() == GoalStatus::Collected;
+                    common.storage.resumed_without_entry = !self.entry.active_run();
                     common.storage.season_return |= self.config.entry.chapter
                         == crate::entry::Chapter::Season
                         && self.config.entry.track_full_flow
@@ -593,10 +579,9 @@ impl Round {
                 let linked = self.routes.last_frame.map(|anchor| anchor.page);
                 let shop_owns_confirmation = linked == Some(PageId::Shop)
                     && !self.routes.shop.removal_requested()
-                    && !self.cards.protect_modal()
+                    && !self.cards.removal_in_progress()
                     && readback.removal_modal.is_none()
                     && original.codex.modal.is_none()
-                    && !transaction_in_flight
                     && !context.has_suspended;
                 let owned_refresh = shop_owns_confirmation
                     && route.shop.refresh_dialog_candidate
@@ -608,8 +593,6 @@ impl Round {
                 if route.shop.refresh_confirmation.is_some() || owned_refresh {
                     route.shop.refresh_confirmation = id;
                 }
-                route.event.other_transaction_pending |=
-                    transaction_in_flight || context.has_suspended;
                 if frame.page == PageId::Event && !self.config.routes.event.collecting {
                     rank_event_cards(
                         &mut route.event,
@@ -655,7 +638,6 @@ impl Round {
                     || crate::GearSlot::ALL
                         .into_iter()
                         .any(|slot| self.goals.wants(crate::GoalKind::Gear(slot), None));
-                season.blocked_transaction |= transaction_in_flight || context.has_suspended;
                 season.escaping |= self.common.escape_requested;
                 self.season
                     .observe(&context, season_config.as_ref(), &season);
@@ -673,7 +655,6 @@ impl Round {
                     && self.routes.safety.meditation_attempted();
                 cards.escaping |= self.common.escape_requested;
                 cards.opening_card_expected |= self.common.expect_opening_card;
-                cards.other_transaction |= transaction_in_flight || context.has_suspended;
                 cards.removal_request = cards
                     .removal_request
                     .or_else(|| {
@@ -819,11 +800,15 @@ impl Round {
                 let before_season = self.season.clone();
                 if frame.page == PageId::ExpandedMap
                     && !season.blocked_transaction
-                    && let Some(decision) = self.route_survey.expanded(
-                        &context,
-                        original.route.survey_view.as_ref(),
-                        season.s1.expanded_controls_verified,
-                    )
+                    && let Some(decision) = if original.route.survey_node_details {
+                        self.route_survey.node_details(&context)
+                    } else {
+                        self.route_survey.expanded(
+                            &context,
+                            original.route.survey_view.as_ref(),
+                            season.s1.expanded_controls_verified,
+                        )
+                    }
                 {
                     prepared = Some((context, common));
                     return decision;
@@ -852,7 +837,6 @@ impl Round {
                 let prior_power = owns_power.then(|| self.power.clone());
                 let mut power = original.power.clone();
                 power.escaping |= self.common.escape_requested || self.common.expect_opening_card;
-                power.blocked |= transaction_in_flight || context.has_suspended;
                 if let Some(plan) =
                     self.power
                         .decide(&context, &self.config.power, &power, &self.goals, id)
@@ -897,7 +881,6 @@ impl Round {
                     recipient.escaping |= self.common.escape_requested;
                     gear.escaping |= recipient.escaping;
                     recipient.expect_opening_card |= self.common.expect_opening_card;
-                    recipient.payment_pending |= transaction_in_flight || context.has_suspended;
                     recipient.free_confirm_failed |= last_exhausted
                         == Some((crate::ActionTag::FreeRewardConfirm, context.visit));
                     recipient.route_removal_pending |= self.routes.shop.removal_requested();
@@ -1135,28 +1118,27 @@ impl Round {
                     prepared = Some((context, common));
                     return decision;
                 }
-                if frame.page == PageId::Confirmation
-                    && (self.routes.shop.payment_pending()
-                        || self.routes.events.removal().is_some()
-                        || self.cards.protect_modal()
-                        || self.routes.shop.removal_requested()
-                        || self.codex.blocks_generic_modal())
-                    || frame.page == PageId::NetworkDialog
-                        && self.routes.safety.meditation_pending()
-                {
-                    common.modal.protected = true;
-                }
-                if !free_card_skip_pending || transaction_in_flight {
+                common.modal.requires_business_owner |= route.shop.refresh_dialog_candidate
+                    || original.codex.modal.is_some()
+                    || readback.removal_modal.is_some()
+                    || original.cards.flash_unique_warning;
+                if !free_card_skip_pending {
                     common.modal.free_card_skip_confirm = None;
                 }
-                if !free_equipment_refine_pending || transaction_in_flight {
+                if !free_equipment_refine_pending {
                     common.modal.free_equipment_refine_confirm = None;
                 }
-                if !memory_skip_pending || transaction_in_flight {
+                if !memory_skip_pending {
                     common.modal.memory_skip_confirm = None;
                 }
-                if transaction_in_flight {
-                    common.modal.ocr_non_crystal_verified = false;
+                // Flash choices are interrupts and never replace the last route page.
+                let reward_owns_warning = match memory_limit_origin {
+                    Some(PageId::CopyList) => linked == memory_limit_origin,
+                    Some(PageId::FlashEffect | PageId::FlashEffectNext) => true,
+                    _ => false,
+                };
+                if !reward_owns_warning {
+                    common.modal.reward_memory_limit_confirm = None;
                 }
                 let decision = decide_common_after_priority(
                     &context,
@@ -1310,6 +1292,12 @@ impl Round {
                 }
             }
         }
+        if began_new_run {
+            self.engine.clear_results();
+        }
+        for (token, visit) in self.engine.take_released_inputs() {
+            self.release_receipt_input(token, visit);
+        }
         for (token, visit) in self.engine.take_expired_receipts() {
             self.clear_receipt_owner(token.transaction, Some((token, visit)), true);
         }
@@ -1345,6 +1333,23 @@ impl Round {
             .retain(|id, _| self.engine.owns_attempt(*id));
     }
 
+    fn release_receipt_input(&mut self, token: ReceiptEvidence, visit: crate::PageVisit) {
+        use crate::ActionTag::*;
+        self.common.cancel_transaction(token.transaction);
+        self.routes.shop.retire_refresh(token.transaction, true);
+        match token.action {
+            PaidRewardConfirm | FreeRewardConfirm => self
+                .recipient
+                .verified_cancel(visit, token.action == PaidRewardConfirm),
+            RemovalConfirm | RemovalPartialConfirm => {
+                self.cards.expire_transaction(token.action);
+                self.routes.events.clear_removal();
+                self.routes.shop.clear_removal_request();
+            }
+            _ => self.codex.expire_transaction(token.action),
+        }
+    }
+
     fn clear_receipt_owner(
         &mut self,
         id: TransactionId,
@@ -1356,19 +1361,10 @@ impl Round {
         if let Some((token, visit)) = owned {
             self.power.ack(token);
             if expired {
-                self.cards.expire_transaction(token.action);
-                self.codex.expire_transaction(token.action);
-                if matches!(
-                    token.action,
-                    crate::ActionTag::RemovalConfirm | crate::ActionTag::RemovalPartialConfirm
-                ) {
-                    self.routes.events.clear_removal();
-                    self.routes.shop.clear_removal_request();
-                }
-            } else {
-                self.cards.verified_cancel(token.action);
-                self.codex.verified_cancel(token.action);
+                return;
             }
+            self.cards.verified_cancel(token.action);
+            self.codex.verified_cancel(token.action);
             match token.action {
                 crate::ActionTag::PaidRewardConfirm | crate::ActionTag::FreeRewardConfirm => {
                     self.recipient.verified_cancel(
@@ -1400,8 +1396,7 @@ impl Round {
 
     /// Mark a host-verified app reopen; device access belongs to the driver.
     pub fn prepare_reopen_on_route(&mut self) {
-        let protected = self.engine.active_receipt_count() != 0
-            || self.cards.protect_modal()
+        let protected = self.cards.removal_in_progress()
             || self.routes.shop.removal_requested()
             || self.routes.events.removal().is_some();
         self.entry.prepare_recovery(
@@ -1472,6 +1467,9 @@ impl Round {
             if let Some(commit) = self.reward_commit.remove(&id)
                 && report != DeliveryReport::NotSent
             {
+                if commit.shop_purchase {
+                    self.routes.shop.record_purchase_attempt();
+                }
                 if commit.reject_wrong_shop_engraving
                     && let Some(choice) = self.routes.shop.choice()
                 {
@@ -1551,14 +1549,8 @@ fn rank_event_cards(
                 .any(|target| target.options.contains_key(stage.as_str()))
         })
     });
-    let Some(stage) = view
-        .stage
-        .as_ref()
-        .filter(|_| view.identity == EventIdentity::Verified)
-    else {
-        return;
-    };
-    for option in &mut view.options {
+    let rank = |stage: &crate::route_events::EventStageId,
+                option: &mut crate::route_events::EventOption| {
         let is_direct = |card: &crate::opening_neutral::EventCardMetadata| {
             card.direct_options
                 .iter()
@@ -1575,6 +1567,18 @@ fn rank_event_cards(
                 .is_some_and(|options| options.iter().any(|id| id == option.key.as_str()))
                 .then_some((rank, !is_direct(card)))
         });
+    };
+    if view.identity == EventIdentity::Verified
+        && let Some(stage) = &view.stage
+    {
+        for option in &mut view.options {
+            rank(stage, option);
+        }
+    }
+    for candidate in &mut view.catalog_candidates {
+        for option in &mut candidate.options {
+            rank(&candidate.stage, option);
+        }
     }
 }
 

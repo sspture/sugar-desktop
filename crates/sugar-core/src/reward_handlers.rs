@@ -664,7 +664,7 @@ impl RecipientState {
         let proof = if desire {
             RewardProof::PaidDesire
         } else if paid {
-            RewardProof::ShopReturn { intermediary: None }
+            RewardProof::PaidPurchase
         } else if gear {
             RewardProof::Pages(FREE_GEAR_NEXT)
         } else if facts.iter().any(|fact| matches!(fact, GoalFact::Card(_))) {
@@ -691,6 +691,7 @@ impl RecipientState {
         }
         plan.commit.clear_queued_event_removal = view.permits_queued_removal(gear, paid);
         plan.commit.desire_purchase = desire;
+        plan.commit.shop_purchase = paid;
         plan
     }
 }

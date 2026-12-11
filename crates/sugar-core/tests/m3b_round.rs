@@ -44,6 +44,70 @@ fn sent(round: &mut Round, now: u64, intent: &ActionIntent) {
 }
 
 #[test]
+fn copy_actor_fallback_confirms_after_two_unanswered_confirmations() {
+    let mut cfg = RoundConfig::default();
+    cfg.cards.actor = Some(GoalActor::Middle);
+    let mut round = run(cfg, Vec::new());
+    let mut view = RoundObservation::default();
+    view.cards.confirm_ready = Some(true);
+    let mut selected = Vec::new();
+    let mut confirms = 0;
+    for (index, now) in (0..18_000).step_by(250).enumerate() {
+        let frame = frame(index as u64 + 1, PageId::CharacterCopy, None);
+        if let EngineStep::Act(intent) = round.on_frame(now, frame, &view).engine {
+            let InputCommand::Tap(point) = intent.input else {
+                panic!("unexpected copy action: {intent:?}");
+            };
+            if intent.action == ActionTag::SelectCard {
+                selected.push(point.0[0]);
+            } else {
+                assert_eq!(intent.action, ActionTag::CopyActorConfirm);
+                assert_eq!(point, LogicalPoint::new(1130, 669));
+                assert!(intent.transaction.is_none());
+                confirms += 1;
+            }
+            sent(&mut round, now + 1, &intent);
+            if confirms == 3 {
+                break;
+            }
+        }
+    }
+    assert_eq!(selected, [640, 640, 967]);
+    assert_eq!(confirms, 3, "the alternate actor must have a confirmation");
+}
+
+#[test]
+fn storage_retries_next_when_the_first_tap_does_not_change_the_page() {
+    let mut round = run(RoundConfig::default(), Vec::new());
+    let mut view = RoundObservation::default();
+    view.common.storage.qualified = true;
+    view.common.storage.cultivation_slot = 1;
+    view.common.storage.removable = [Some(false), Some(true), Some(false)];
+    let storage = |sequence| frame(sequence, PageId::StorageList, None);
+    round.on_frame(100, storage(1), &view);
+    let first = tap(
+        round.on_frame(200, storage(2), &view).engine,
+        ActionTag::StorageContinue,
+    );
+    sent(&mut round, 255, &first);
+    assert!(matches!(
+        round.on_frame(1000, storage(3), &view).engine,
+        EngineStep::Wait(WaitReason::AwaitingEvidence)
+    ));
+    let retry = tap(
+        round.on_frame(3300, storage(4), &view).engine,
+        ActionTag::StorageContinue,
+    );
+    assert_eq!(retry.input, first.input);
+    assert_ne!(retry.attempt, first.attempt);
+    sent(&mut round, 3355, &retry);
+    assert!(matches!(
+        round.on_frame(6500, storage(5), &view).engine,
+        EngineStep::Wait(_)
+    ));
+}
+
+#[test]
 fn storage_checks_unwanted_slots_before_continuing() {
     let mut round = run(RoundConfig::default(), Vec::new());
     let mut view = RoundObservation::default();
@@ -210,7 +274,7 @@ fn storage_delete_has_a_bounded_fallback_for_an_unread_slot() {
 }
 
 #[test]
-fn paid_card_credits_only_after_verified_return_to_shop() {
+fn paid_card_cancelled_at_shop_needs_a_later_named_receipt_to_credit() {
     let mut cfg = RoundConfig::default();
     cfg.recipient.enabled = true;
     let target =
@@ -237,28 +301,98 @@ fn paid_card_credits_only_after_verified_return_to_shop() {
     );
     assert_eq!(buy.input, InputCommand::Tap(LogicalPoint::new(730, 669)));
     sent(&mut round, 1110, &buy);
-    view.recipient.readback.notice_name = Some("环绕之光".into());
-    for seq in [4, 5] {
-        assert!(
-            round
-                .on_frame(1200 + seq, frame(seq, PageId::Notice, None), &view)
-                .grants
-                .is_empty()
-        );
+    let expired_input = round.on_frame(4_200, recipient(4), &view);
+    assert!(expired_input.grants.is_empty());
+    assert_eq!(round.engine.pending_attempt(), None);
+    for seq in [5, 6] {
+        let cancelled = round.on_frame(4_300 + seq, frame(seq, PageId::Shop, None), &view);
+        assert!(cancelled.grants.is_empty());
     }
     assert_eq!(round.goals.item(GoalKind::Card).unwrap().remaining(), 1);
-    assert!(
-        round
-            .on_frame(1400, frame(6, PageId::Shop, None), &view)
-            .grants
-            .is_empty()
-    );
-    let confirmed = round.on_frame(1500, frame(7, PageId::Shop, None), &view);
-    assert!(
-        matches!(confirmed.engine,EngineStep::Collected(receipt) if receipt.action==ActionTag::PaidRewardConfirm && Some(receipt.transaction)==buy.transaction)
-    );
+    assert_eq!(round.engine.pending_attempt(), None);
+    assert_eq!(round.engine.active_receipt_count(), 1);
+
+    view.recipient.readback.notice_name = Some("环绕之光".into());
+    let notice = |seq| frame(seq, PageId::Notice, None);
+    assert!(round.on_frame(4500, notice(7), &view).grants.is_empty());
+    let confirmed = round.on_frame(4600, notice(8), &view);
+    assert!(matches!(confirmed.engine, EngineStep::Collected(receipt) if
+            receipt.action == ActionTag::PaidRewardConfirm
+                && Some(receipt.transaction) == buy.transaction));
     assert_eq!(confirmed.grants, vec![Ok(true)]);
     assert_eq!(round.goals.item(GoalKind::Card).unwrap().remaining(), 0);
+    assert!(round.on_frame(4700, notice(9), &view).grants.is_empty());
+}
+
+#[test]
+fn concurrent_same_name_purchases_require_attribution_and_round_restart_clears_old_results() {
+    use sugar_core::ReceiptEvidence;
+    let target =
+        GoalTarget::collection(GoalKind::Card, "环绕之光", vec!["环绕之光".into()], 2, true);
+    let mut cfg = RoundConfig::default();
+    cfg.recipient.enabled = true;
+    let mut round = run(cfg.clone(), vec![target]);
+    let initial = round.goals.clone();
+    let mut view = RoundObservation::default();
+    view.recipient.prior_page = Some(PageId::Shop);
+    view.recipient.shop = Some(RecipientShop::Card {
+        planned: Some("环绕之光".into()),
+    });
+    view.recipient.card_title = Some("环绕之光".into());
+    view.recipient.paid_ready = Some(true);
+    let buy = |round: &mut Round, view: &mut RoundObservation, at, seq| {
+        let detail = |sequence| frame(sequence, PageId::CardRecipient, Some(2));
+        view.recipient.selected = [None; 3];
+        round.on_frame(at, detail(seq), view);
+        let select = tap(
+            round.on_frame(at + 100, detail(seq + 1), view).engine,
+            ActionTag::SelectCard,
+        );
+        sent(round, at + 110, &select);
+        view.recipient.selected = [Some(true), Some(false), Some(false)];
+        let paid = tap(
+            round.on_frame(at + 1000, detail(seq + 2), view).engine,
+            ActionTag::PaidRewardConfirm,
+        );
+        round.control(
+            at + 1010,
+            EngineEvent::Delivery(paid.attempt, DeliveryReport::DeliveryUnknown),
+        );
+        ReceiptEvidence {
+            transaction: paid.transaction.unwrap(),
+            action: paid.action,
+        }
+    };
+    let first = buy(&mut round, &mut view, 100, 1);
+    for seq in 4..=5 {
+        round.on_frame(
+            1_200 + seq,
+            frame(seq, PageId::Shop, None),
+            &RoundObservation::default(),
+        );
+    }
+    let second = buy(&mut round, &mut view, 2_000, 6);
+    assert_ne!(first, second);
+    view.recipient.readback.notice_name = Some("环绕之光".into());
+    let notice = |seq| frame(seq, PageId::Notice, None);
+    for seq in 9..=10 {
+        let ambiguous = round.on_frame(3_500 + seq, notice(seq), &view);
+        assert!(ambiguous.grants.is_empty());
+    }
+    assert_eq!(round.goals.item(GoalKind::Card).unwrap().remaining(), 2);
+    let verified = round.on_frame(4_000, notice(11).with_receipt(first), &view);
+    assert_eq!(verified.engine, EngineStep::Collected(first));
+    assert_eq!(verified.grants, [Ok(true)]);
+    assert!(round.on_frame(4_100, notice(12), &view).grants.is_empty());
+    assert_eq!(round.goals.item(GoalKind::Card).unwrap().remaining(), 1);
+
+    round.restart_with_config(4_200, EngineConfig::default(), cfg, initial);
+    for seq in 13..=14 {
+        let old = round.on_frame(4_300 + seq, notice(seq).with_receipt(second), &view);
+        assert!(old.grants.is_empty());
+    }
+    assert_eq!(round.engine.active_receipt_count(), 0);
+    assert_eq!(round.goals.item(GoalKind::Card).unwrap().remaining(), 2);
 }
 
 #[test]
@@ -364,6 +498,48 @@ fn dice_hourglass_never_passes_to_generic_confirmation() {
 }
 
 #[test]
+fn restarting_with_settings_cannot_clear_a_present_charge_dialog() {
+    let mut round = run(RoundConfig::default(), Vec::new());
+    let initial = round.goals.clone();
+    let panel = |seq| frame(seq, PageId::Confirmation, Some(0));
+    let mut evidence = RoundObservation {
+        crystal_spend: Some(CrystalSpend::Cancel(LogicalPoint::new(448, 570))),
+        ..RoundObservation::default()
+    };
+    round.on_frame(100, panel(1), &evidence);
+    let cancel = tap(
+        round.on_frame(200, panel(2), &evidence).engine,
+        ActionTag::CrystalCancel,
+    );
+    round.control(
+        220,
+        EngineEvent::Delivery(cancel.attempt, DeliveryReport::NotSent),
+    );
+
+    round.restart_with_config(
+        250,
+        EngineConfig::default(),
+        RoundConfig::default(),
+        initial,
+    );
+    // The same fleeting dialog can lose its title OCR but still show the ordinary footer.
+    evidence.crystal_spend = None;
+    evidence.common.modal.ocr_confirm = Some(LogicalPoint::new(842, 570));
+    for seq in 3..=5 {
+        assert!(matches!(
+            round
+                .on_frame(1_000 * seq - 2_000, panel(seq), &evidence)
+                .engine,
+            EngineStep::Wait(_)
+        ));
+    }
+    assert_eq!(
+        round.on_frame(6_000, panel(6), &evidence).engine,
+        EngineStep::HoldForUser(PauseReason::CrystalSpendGuard)
+    );
+}
+
+#[test]
 fn only_an_owned_free_card_skip_can_confirm_on_the_second_page() {
     for (source, report, expected_x) in [
         (None, DeliveryReport::Sent, 445),
@@ -457,24 +633,28 @@ fn desire_purchase_waits_for_a_named_page_59_receipt_and_shop_return() {
         ActionTag::PaidRewardConfirm,
     );
     sent(&mut round, 1110, &buy);
+    let released = round.on_frame(4_200, card(4), &view);
+    assert!(released.grants.is_empty());
+    assert_eq!(round.engine.pending_attempt(), None);
+    assert_eq!(round.engine.active_receipt_count(), 1);
     view.desire_shop.stage = Some(DesireShopStage::Receipt);
     view.desire_shop.receipt_name = Some("自恋".into());
     view.desire_shop.close_ready = true;
-    round.on_frame(1200, frame(4, PageId::DesireReward, None), &view);
-    let at_receipt = round.on_frame(1300, frame(5, PageId::DesireReward, None), &view);
+    round.on_frame(4_300, frame(5, PageId::DesireReward, None), &view);
+    let at_receipt = round.on_frame(4_400, frame(6, PageId::DesireReward, None), &view);
     assert!(
         matches!(at_receipt.engine,EngineStep::Collected(receipt) if receipt.action==ActionTag::PaidRewardConfirm)
     );
     assert!(at_receipt.grants.is_empty());
     let close = tap(
         round
-            .on_frame(1450, frame(6, PageId::DesireReward, None), &view)
+            .on_frame(4_500, frame(7, PageId::DesireReward, None), &view)
             .engine,
         ActionTag::DesireReceiptClose,
     );
-    sent(&mut round, 1470, &close);
-    round.on_frame(1500, frame(7, PageId::Shop, None), &view);
-    let claimed = round.on_frame(1600, frame(8, PageId::Shop, None), &view);
+    sent(&mut round, 4_520, &close);
+    round.on_frame(4_600, frame(8, PageId::Shop, None), &view);
+    let claimed = round.on_frame(4_700, frame(9, PageId::Shop, None), &view);
     assert_eq!(claimed.grants, vec![Ok(true)]);
     assert_eq!(round.goals.item(GoalKind::Desire).unwrap().remaining(), 0);
 }
@@ -509,6 +689,54 @@ fn verified_meditation_modal_only_dispatches_the_owned_safety_action() {
     round.on_frame(1500, frame(6, PageId::FlashList, Some(1)), &view);
     round.on_frame(1600, frame(7, PageId::FlashList, Some(1)), &view);
     assert!(!round.engine.owns_attempt(confirm.attempt));
+}
+
+#[test]
+fn returning_from_meditation_keeps_the_current_safety_stage() {
+    let mut cfg = RoundConfig::default();
+    cfg.routes.safety.enabled = true;
+    cfg.routes.safety.prefer_meditation = true;
+    let mut round = run(cfg, Vec::new());
+    let mut view = RoundObservation::default();
+    view.route.safety.shop_present = Some(false);
+    view.route.safety.meditation_allowed = true;
+    view.route.safety.hp_at_or_below_half = Some(false);
+    view.route.safety.rest_unavailable = Some(true);
+
+    round.on_frame(100, frame(1, PageId::Safety, None), &view);
+    round.on_frame(200, frame(2, PageId::Safety, None), &view);
+    let start = tap(
+        round
+            .on_frame(1100, frame(3, PageId::Safety, None), &view)
+            .engine,
+        ActionTag::SafetyMeditation,
+    );
+    sent(&mut round, 1110, &start);
+    view.route.safety.meditation_dialog_verified = true;
+    round.on_frame(1250, frame(4, PageId::NetworkDialog, Some(0)), &view);
+    let confirm = tap(
+        round
+            .on_frame(1350, frame(5, PageId::NetworkDialog, Some(0)), &view)
+            .engine,
+        ActionTag::MeditationConfirm,
+    );
+    sent(&mut round, 1360, &confirm);
+    round.on_frame(1500, frame(6, PageId::FlashList, Some(1)), &view);
+    round.on_frame(1600, frame(7, PageId::FlashList, Some(1)), &view);
+    view.route.safety.shop_present = Some(true);
+    round.on_frame(4500, frame(8, PageId::Safety, None), &view);
+    let mut exit = false;
+    for (sequence, at) in (9..15).zip((4600..6100).step_by(250)) {
+        if let EngineStep::Act(intent) = round
+            .on_frame(at, frame(sequence, PageId::Safety, None), &view)
+            .engine
+        {
+            assert_eq!(intent.action, ActionTag::SafetySkip);
+            exit = true;
+            break;
+        }
+    }
+    assert!(exit, "the same safety encounter should proceed to exit");
 }
 
 #[test]
@@ -642,7 +870,7 @@ fn sent_free_reward_can_retry_and_then_leave_without_a_receipt() {
 }
 
 #[test]
-fn shop_removal_never_uses_the_generic_modal_confirmation() {
+fn stale_shop_removal_request_does_not_block_a_usable_ordinary_modal() {
     use sugar_core::{PageVisit, RuleContext, RuleDecision};
     let mut cfg = RoundConfig::default();
     cfg.routes.shop.enabled = true;
@@ -665,13 +893,35 @@ fn shop_removal_never_uses_the_generic_modal_confirmation() {
     ));
     assert!(round.routes.shop.removal_requested());
     round.on_frame(200, frame(2, PageId::Confirmation, Some(0)), &observed);
-    let cancel = tap(
+    let confirm = tap(
         round
             .on_frame(300, frame(3, PageId::Confirmation, Some(0)), &observed)
             .engine,
-        ActionTag::RecoveryBack,
+        ActionTag::DismissModal,
     );
-    assert_eq!(cancel.input, InputCommand::Back);
+    assert_eq!(
+        confirm.input,
+        InputCommand::Tap(LogicalPoint::new(843, 454))
+    );
+}
+
+#[test]
+fn a_recognized_removal_modal_still_requires_an_owner() {
+    use sugar_core::reward_flow::RemovalModal;
+
+    let mut round = run(RoundConfig::default(), Vec::new());
+    let mut view = RoundObservation::default();
+    view.common.modal.hide_checked = Some(true);
+    view.common.modal.safe_cancel = Some(LogicalPoint::new(435, 454));
+    view.cards.readback.removal_modal = Some(RemovalModal::Partial);
+    round.on_frame(100, frame(1, PageId::Confirmation, Some(0)), &view);
+    let cancel = tap(
+        round
+            .on_frame(200, frame(2, PageId::Confirmation, Some(0)), &view)
+            .engine,
+        ActionTag::DismissModal,
+    );
+    assert_eq!(cancel.input, InputCommand::Tap(LogicalPoint::new(435, 454)));
 }
 
 #[test]

@@ -83,7 +83,7 @@ struct Coverage {
     cases: Cell<u32>,
     events: Cell<u64>,
     unknown_delivery: Cell<u64>,
-    suspensions: Cell<u64>,
+    free_input_with_receipts: Cell<u64>,
     collected: Cell<u64>,
     holds: Cell<u64>,
     crystal_frames: Cell<u64>,
@@ -238,8 +238,10 @@ fn drive(mode: RunMode, flow: Vec<Input>, coverage: &Coverage) -> TestCaseResult
                         "potentially delivered transaction emitted twice"
                     );
                 }
-                if intent.action == ActionTag::UnknownSafeTap {
-                    prop_assert_eq!(engine.active_receipt_count(), 0);
+                if intent.transaction.is_none() && engine.active_receipt_count() > 0 {
+                    coverage
+                        .free_input_with_receipts
+                        .set(coverage.free_input_with_receipts.get() + 1);
                 }
             }
             EngineStep::Collected(proof) => {
@@ -273,9 +275,6 @@ fn drive(mode: RunMode, flow: Vec<Input>, coverage: &Coverage) -> TestCaseResult
             }
             _ => {}
         }
-        if engine.suspended_count() > 0 {
-            coverage.suspensions.set(coverage.suspensions.get() + 1);
-        }
         let mut ids = BTreeSet::new();
         for receipt in engine.active_receipts() {
             prop_assert!(
@@ -293,7 +292,7 @@ fn drive(mode: RunMode, flow: Vec<Input>, coverage: &Coverage) -> TestCaseResult
         }
     }
 
-    if engine.active_receipt_count() == 0 {
+    {
         // Finish an outstanding host recovery, restore a fresh business page and stop all progress.
         coverage
             .progress_checks
@@ -315,6 +314,7 @@ fn drive(mode: RunMode, flow: Vec<Input>, coverage: &Coverage) -> TestCaseResult
             FrameSnapshot::known(sequence + 5, PageId::Route),
             |_| RuleDecision::Idle,
         );
+        prop_assert_eq!(engine.active_receipt_count(), 0);
         prop_assert!(
             matches!(
                 last,
@@ -357,18 +357,18 @@ fn five_thousand_shrinkable_state_machine_sequences() {
     assert_eq!(coverage.cases.get(), CASES);
     assert!(
         coverage.unknown_delivery.get() > 0
-            && coverage.suspensions.get() > 0
+            && coverage.free_input_with_receipts.get() > 0
             && coverage.collected.get() > 0
             && coverage.holds.get() > 0
             && coverage.crystal_frames.get() > 0
             && coverage.progress_checks.get() > 0
     );
     println!(
-        "proptest: cases={}, events={}, unknown/timeout reports={}, suspended observations={}, collections={}, holds={}, crystal observations={}, soft liveness checks={}",
+        "proptest: cases={}, events={}, unknown/timeout reports={}, independent actions with pending results={}, collections={}, holds={}, crystal observations={}, soft liveness checks={}",
         coverage.cases.get(),
         coverage.events.get(),
         coverage.unknown_delivery.get(),
-        coverage.suspensions.get(),
+        coverage.free_input_with_receipts.get(),
         coverage.collected.get(),
         coverage.holds.get(),
         coverage.crystal_frames.get(),

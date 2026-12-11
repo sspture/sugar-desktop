@@ -41,6 +41,7 @@ fn dispatch(
             .observe(IncidentObservation {
                 now_ms: sequence * 1_000,
                 season: Season::S4,
+                visit: PageVisit(1),
                 confirmed: true,
                 postcondition: true,
                 step: &step,
@@ -115,6 +116,7 @@ fn waiting_for_battle_loading_or_normal_event_never_archives() {
                     .observe(IncidentObservation {
                         now_ms: tick * 1_000,
                         season: Season::S4,
+                        visit: PageVisit(1),
                         confirmed: true,
                         postcondition: false,
                         step: &EngineStep::Wait(WaitReason::Idle),
@@ -145,6 +147,7 @@ fn blocked_event_has_bounded_recheck_windows_and_resets_on_recognition() {
         trace.observe(IncidentObservation {
             now_ms,
             season: Season::S4,
+            visit: PageVisit(1),
             confirmed: true,
             postcondition: false,
             step: &EngineStep::Wait(WaitReason::Idle),
@@ -171,6 +174,132 @@ fn blocked_event_has_bounded_recheck_windows_and_resets_on_recognition() {
 }
 
 #[test]
+fn event_training_samples_classify_and_deduplicate_confirmed_boards() {
+    use sugar_core::route_events::{EventReviewIssue, EventTextReview, SelectionProof};
+
+    for (title, issue, options, selected, kind) in [
+        (
+            EventTitle::OcrAttempted,
+            Some(EventReviewIssue::IncompleteOptions),
+            vec![None],
+            None,
+            "missedText",
+        ),
+        (
+            EventTitle::OcrAttempted,
+            Some(EventReviewIssue::ContradictingOrder),
+            vec![Some("观察".into())],
+            None,
+            "conflictingRecognition",
+        ),
+        (EventTitle::Collapsed, None, vec![], None, "foldedTitle"),
+        (
+            EventTitle::OcrAttempted,
+            Some(EventReviewIssue::UnknownOrder),
+            vec![Some("观察".into()), Some("离开".into())],
+            None,
+            "optionVariant",
+        ),
+        (
+            EventTitle::Verified,
+            None,
+            vec![Some("观察".into())],
+            Some(1),
+            "confirmation",
+        ),
+    ] {
+        let mut trace = IncidentTrace::default();
+        let mut rules = RoundObservation::default();
+        let event = &mut rules.route.event;
+        event.title = title;
+        event.require_verified_options = true;
+        event.identity = if selected.is_some() {
+            EventIdentity::Verified
+        } else {
+            EventIdentity::Unknown
+        };
+        event.text_review = Some(EventTextReview {
+            title: Some("试验事件".into()),
+            options,
+            issue,
+        });
+        event.selected_ordinal = selected;
+        if selected.is_some() {
+            event.selected = SelectionProof::Selected;
+        }
+        let mut observe = |sequence, visit, now_ms, confirmed, step: EngineStep| {
+            let frame = shot(sequence, PageId::Event);
+            trace.observe(IncidentObservation {
+                now_ms,
+                season: Season::S4,
+                visit: PageVisit(visit),
+                confirmed,
+                postcondition: selected.is_some(),
+                step: &step,
+                image: &frame.image,
+                diagnosis: &frame.diagnosis,
+                rules: &rules,
+            })
+        };
+        let step = |seq| {
+            if selected.is_some() {
+                click(seq, ActionTag::EventChoice, 290, 683)
+            } else {
+                EngineStep::Wait(WaitReason::Idle)
+            }
+        };
+        assert!(observe(1, 1, 0, false, step(1)).is_none());
+        let first = observe(2, 1, 100, true, step(2));
+        let second = observe(3, 1, 500, true, step(3));
+        let sample = match (first, second) {
+            (Some(sample), None) | (None, Some(sample)) => sample,
+            other => panic!("{kind} expected one sample, got {other:?}"),
+        };
+        assert_eq!(sample.details["sample"], kind);
+        assert_eq!(sample.frames.len(), 1);
+        assert!(observe(4, 1, 900, true, step(4)).is_none());
+        let repeat = observe(5, 2, 1_100, true, step(5))
+            .or_else(|| observe(6, 2, 1_500, true, step(6)))
+            .unwrap();
+        assert_eq!(repeat.key, sample.key);
+    }
+}
+
+#[test]
+fn event_confirmation_sampling_ignores_ocr_flicker_within_the_same_visit() {
+    use sugar_core::route_events::{EventReviewIssue, EventTextReview, SelectionProof};
+
+    let mut trace = IncidentTrace::default();
+    let mut observe = |sequence, visit, selected_ordinal, left: &str| {
+        let frame = shot(sequence, PageId::Event);
+        let mut rules = RoundObservation::default();
+        let event = &mut rules.route.event;
+        event.selected = SelectionProof::Selected;
+        event.selected_ordinal = Some(selected_ordinal);
+        event.text_review = Some(EventTextReview {
+            title: Some("蜕皮的痕迹".into()),
+            options: vec![Some(left.into()), None, Some("凝视碎片".into())],
+            issue: Some(EventReviewIssue::IncompleteOptions),
+        });
+        trace.observe(IncidentObservation {
+            now_ms: sequence * 100,
+            season: Season::S4,
+            visit: PageVisit(visit),
+            confirmed: true,
+            postcondition: false,
+            step: &EngineStep::Wait(WaitReason::Idle),
+            image: &frame.image,
+            diagnosis: &frame.diagnosis,
+            rules: &rules,
+        })
+    };
+    assert!(observe(1, 1, 2, "观察皮奥").is_some());
+    assert!(observe(2, 1, 2, "观察皮奧").is_none());
+    assert!(observe(3, 1, 3, "观察皮奥").is_some());
+    assert!(observe(4, 2, 2, "观察皮奥").is_some());
+}
+
+#[test]
 fn same_unadvanced_delivered_action_and_actual_driver_failure_have_distinct_keys() {
     let mut trace = IncidentTrace::default();
     for n in 1..=4 {
@@ -192,6 +321,7 @@ fn same_unadvanced_delivered_action_and_actual_driver_failure_have_distinct_keys
         trace.observe(IncidentObservation {
             now_ms: seq * 1000,
             season: Season::S4,
+            visit: PageVisit(1),
             confirmed: true,
             postcondition: true,
             step: &step,

@@ -537,6 +537,12 @@ mod tests {
             site_result(OcrSite::MemoryRefreshCount, carried_lines(&["0 / 8"])),
             Some(OcrResult::Number(0))
         );
+        for (ratio, expected) in [("5/5", 5), ("6/6", 6)] {
+            assert_eq!(
+                site_result(OcrSite::MemoryRefreshCount, carried_lines(&[ratio])),
+                Some(OcrResult::Number(expected))
+            );
+        }
         for invalid in [
             "9 / 8", "1/0", "1/001", "1/03", "1/100", "１/２", "1/2/3", "PT 1/2", "1 2/3",
         ] {

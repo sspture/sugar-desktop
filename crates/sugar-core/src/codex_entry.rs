@@ -284,15 +284,6 @@ pub struct CodexState {
 }
 
 impl CodexState {
-    pub fn blocks_generic_modal(&self) -> bool {
-        self.payment.is_some()
-            || self.store.is_some()
-            || self.replacement.is_some()
-            || self.reroll.is_some()
-            || self.season.is_some()
-            || self.manual_block.is_some()
-    }
-
     pub fn verified_slot(&self) -> Option<u8> {
         self.verified_slot
     }
@@ -505,7 +496,6 @@ impl CodexState {
             }
             PageId::CodexSlot if !zero => tap(ActionTag::CodexReturn, BACK, Completion::Advanced),
             PageId::CodexSlot => self.zero(ctx, cfg, ev),
-            PageId::CodexSynthesis if !zero && self.blocks_generic_modal() => idle(),
             PageId::CodexSynthesis if !zero => tap(
                 ActionTag::HomeOpen,
                 LogicalPoint::new(1150, 34),
@@ -1487,7 +1477,7 @@ impl CodexState {
         ev: &CodexEvidence,
         tx: Option<TransactionId>,
     ) -> Option<RewardPlan> {
-        if !cfg.debug && self.expired.is_some() && ev.modal.is_some() {
+        if self.expired.is_some() && ev.modal.is_some() {
             return Some(back());
         }
         match ev.modal {
@@ -1510,13 +1500,9 @@ impl CodexState {
                 };
                 if obs.phase == ObservationPhase::Confirmed || tx.is_none() {
                     return Some(
-                        if tx.is_none() || ctx.now_ms.saturating_sub(obs.at) >= 6000 {
-                            if cfg.debug {
-                                hold()
-                            } else {
-                                self.expire_transaction(tag);
-                                back()
-                            }
+                        if tx.is_none() || ctx.now_ms.saturating_sub(obs.at) >= 3000 {
+                            self.expire_transaction(tag);
+                            back()
                         } else {
                             idle()
                         },
@@ -1551,7 +1537,7 @@ impl CodexState {
                     return Some(hold());
                 };
                 if store.god_confirmed {
-                    if cfg.debug || ctx.now_ms.saturating_sub(store.at) < 3000 {
+                    if ctx.now_ms.saturating_sub(store.at) < 3000 {
                         return Some(idle());
                     }
                     let tag = if store.free && self.replacement.is_some() {
@@ -1583,23 +1569,7 @@ impl CodexState {
             }
             None => {}
         }
-        if let Some(store) = self.store.filter(|store| store.free)
-            && self
-                .replacement
-                .is_some_and(|replacement| replacement.phase == ReplacementPhase::Claim)
-        {
-            return Some(if ctx.now_ms.saturating_sub(store.at) >= 3000 {
-                if cfg.debug {
-                    hold()
-                } else {
-                    self.expire_transaction(ActionTag::RewardCodexProvisional);
-                    back()
-                }
-            } else {
-                idle()
-            });
-        }
-        self.blocks_generic_modal().then(hold)
+        None
     }
 
     fn season(

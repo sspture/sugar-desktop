@@ -138,13 +138,14 @@ impl RouteSafety {
             return RuleDecision::Idle;
         }
         if self.visit != Some(ctx.visit) {
-            if view.returned_from_shop {
+            // A shop, meditation, or training subpage can advance the page
+            // visit without leaving this safety node. Routes clears the
+            // encounter when a new route, battle, or other exit is confirmed.
+            if view.returned_from_shop && self.stage == Stage::Shop {
                 self.stage = Stage::Services;
                 self.shop_probe = None;
                 self.probe_recheck_after = None;
                 self.unread_service_at = None;
-            } else {
-                self.forget_visit();
             }
             self.visit = Some(ctx.visit);
             self.entered_ms = ctx.now_ms;

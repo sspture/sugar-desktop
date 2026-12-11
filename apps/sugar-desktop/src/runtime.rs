@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sugar_assets::Assets;
 use sugar_core::{
-    GoalLedger, RunMode, TransactionId, Watchdog,
+    GoalLedger, RunMode, Watchdog,
     round::{Round, RoundConfig},
     settings::{SettingsCatalog, SugarSettings},
 };
@@ -490,7 +490,7 @@ impl RuntimeManager {
             let assets = Arc::clone(&saved.assets);
             let old = saved.active.clone();
             let complete_rounds = saved.complete_rounds;
-            let changed = tokio::task::spawn_blocking(move || {
+            applied_settings = tokio::task::spawn_blocking(move || {
                 let latest = local.active(&assets)?;
                 if latest == old {
                     return Ok(None);
@@ -500,17 +500,6 @@ impl RuntimeManager {
             })
             .await
             .map_err(|error| error.to_string())??;
-            if let Some((settings, config)) = changed {
-                if status.borrow().pending.is_empty() {
-                    applied_settings = Some((settings, config));
-                } else {
-                    session.events.emit(RuntimeEvent::new(
-                        "control",
-                        "先按原参数处理待核交易，新参数将在下一次开始时载入",
-                        Value::Null,
-                    ));
-                }
-            }
         }
         if matches!(command, Control::StopRun) {
             stop_runner(control, status, true).await?;
@@ -523,7 +512,6 @@ impl RuntimeManager {
                     StartError::TimedOut => "等待开始运行超时，启动请求已取消。",
                     StartError::Unavailable => "运行会话当前不可用。",
                     StartError::NotIdle => "当前状态不允许开始运行。",
-                    StartError::PendingReceipt => "待核实交易须先人工确认。",
                 })?;
             if let Some(saved) = session.start_settings.as_mut() {
                 saved.active = settings;
@@ -539,27 +527,16 @@ impl RuntimeManager {
                 "season": config.vision.season,
             });
         } else {
-            let cancel_id = match &command {
-                Control::VerifiedCancel(id) => Some(*id),
-                _ => None,
-            };
             control
                 .send(command)
                 .await
                 .map_err(|_| "运行会话已结束。")?;
-            if let Some(id) = cancel_id {
-                await_status(status, |view| {
-                    !view.pending.iter().any(|pending| pending.transaction == id)
-                })
-                .await?;
-            }
         }
         let event = RuntimeEvent::new(
             "control",
             request.action.label(),
             json!({
                 "command": format!("{:?}", request.action),
-                "transactionId": request.transaction_id,
                 "appliedRunSettings": applied_run,
             }),
         );
@@ -951,39 +928,11 @@ fn plan_control(view: &RunStatus, request: &ControlRequest) -> Result<Control, S
     match request.action {
         ControlAction::Start if view.state == RunState::Idle => Ok(Control::Start),
         ControlAction::Pause if view.state == RunState::Running => Ok(Control::Pause),
-        ControlAction::Resume
-            if view.state == RunState::Paused
-                && (view.mode == RunMode::Formal || view.pending.is_empty()) =>
-        {
-            Ok(Control::Resume)
-        }
-        ControlAction::ConfirmResume
-            if view.state == RunState::Paused && !view.pending.is_empty() =>
-        {
-            reviewed_receipt(view, request)?;
-            Ok(Control::Resume)
-        }
-        ControlAction::VerifiedCancel if view.state == RunState::Paused => {
-            reviewed_receipt(view, request).map(Control::VerifiedCancel)
-        }
+        ControlAction::Resume if view.state == RunState::Paused => Ok(Control::Resume),
         ControlAction::Stop if matches!(view.state, RunState::Running | RunState::Paused) => {
             Ok(Control::StopRun)
         }
-        _ => Err("当前状态不允许此操作。待核实交易须先人工确认。".into()),
-    }
-}
-
-fn reviewed_receipt(view: &RunStatus, request: &ControlRequest) -> Result<TransactionId, String> {
-    let id = request
-        .transaction_id
-        .as_deref()
-        .and_then(|id| id.parse::<u64>().ok())
-        .map(TransactionId)
-        .ok_or("缺少有效的交易编号。")?;
-    if view.pending.iter().any(|receipt| receipt.transaction == id) {
-        Ok(id)
-    } else {
-        Err("该交易已变化或已经处理。".into())
+        _ => Err("当前状态不允许此操作。".into()),
     }
 }
 
@@ -1003,24 +952,12 @@ async fn stop_runner(
     status: &mut watch::Receiver<RunStatus>,
     keep_connected: bool,
 ) -> Result<(), String> {
-    let preserve = status.borrow().mode == RunMode::Debug;
-    if preserve && status.borrow().state == RunState::Running {
-        control
-            .send(Control::Pause)
-            .await
-            .map_err(|_| "运行会话已关闭。")?;
-        await_status(status, |view| view.state != RunState::Running).await?;
-    }
-    let view = status.borrow().clone();
-    if preserve && !view.pending.is_empty() {
-        return Err("已暂停并保留待核交易。请先确认画面，再停止或断开。".into());
-    }
     let (command, target) = if keep_connected {
         (Control::StopRun, RunState::Idle)
     } else {
         (Control::Stop, RunState::Stopped)
     };
-    if view.state != target {
+    if status.borrow().state != target {
         control
             .send(command)
             .await

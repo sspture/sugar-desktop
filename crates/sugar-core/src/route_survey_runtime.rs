@@ -54,6 +54,7 @@ pub(crate) struct SurveyRuntime {
     proposed: Option<(SurveyPoint, RoutePick)>,
     decision: Option<RouteDecision>,
     verified_prefix: Option<Arc<MapView>>,
+    detail_dismiss: Option<(u64, bool)>,
 }
 
 struct Scan {
@@ -184,6 +185,7 @@ impl SurveyRuntime {
         });
         *self = Self {
             scan,
+            detail_dismiss: self.detail_dismiss,
             ..Self::default()
         };
     }
@@ -236,6 +238,9 @@ impl SurveyRuntime {
     }
 
     pub fn observe(&mut self, page: PageId) {
+        if page == PageId::Route {
+            self.detail_dismiss = None;
+        }
         if matches!(
             page,
             PageId::Formation
@@ -566,12 +571,49 @@ impl SurveyRuntime {
         None
     }
 
+    pub(super) fn node_details(&mut self, ctx: &RuleContext) -> Option<RuleDecision> {
+        if let Some(scan) = &mut self.scan {
+            scan.opened = true;
+            scan.stable = None;
+            if ctx.now_ms.saturating_sub(scan.started) >= SCAN_LIMIT_MS {
+                return self.expanded(ctx, None, false);
+            }
+        }
+        let (input, action, reason) = match self.detail_dismiss {
+            None => {
+                self.detail_dismiss = Some((ctx.now_ms, false));
+                (
+                    InputCommand::Tap(LogicalPoint::new(1210, 665)),
+                    ActionTag::Navigate,
+                    "发现地图节点详情，点击右下空白处收起",
+                )
+            }
+            Some((at, false)) if ctx.now_ms.saturating_sub(at) >= 1_200 => {
+                self.detail_dismiss = Some((ctx.now_ms, true));
+                (
+                    InputCommand::Back,
+                    ActionTag::RecoveryBack,
+                    "节点详情未收起，核实游戏前台后尝试返回",
+                )
+            }
+            _ => return Some(RuleDecision::Idle),
+        };
+        self.status(RouteDecisionState::Scanning, reason);
+        Some(RuleDecision::Offer(
+            ActionSpec::with_input(action, input, Completion::SamePage)
+                .expect("verified map details dismissal"),
+        ))
+    }
+
     pub fn expanded(
         &mut self,
         ctx: &RuleContext,
         view: Option<&MapView>,
         close_verified: bool,
     ) -> Option<RuleDecision> {
+        if close_verified {
+            self.detail_dismiss = None;
+        }
         let scan = self.scan.as_mut()?;
         scan.opened = true;
         let expired = ctx.now_ms.saturating_sub(scan.started) >= SCAN_LIMIT_MS;

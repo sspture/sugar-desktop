@@ -265,9 +265,12 @@ impl Recognizer<'_> {
                         OPENING_TITLES
                     };
                     out.offered = areas.map(|area| {
-                        items
-                            .card(pixels, area)
-                            .map_or(CardIdentity::Unread, CardIdentity::Named)
+                        let title = if page == CardOffer {
+                            items.opening_card(pixels, area)
+                        } else {
+                            items.card(pixels, area)
+                        };
+                        title.map_or(CardIdentity::Unread, CardIdentity::Named)
                     });
                 } else {
                     out.offered = positions.map(|position| {

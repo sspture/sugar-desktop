@@ -20,6 +20,8 @@ use super::{
 
 const MAX_RECORDS: usize = 20;
 const MAX_BYTES: u64 = 120 * 1024 * 1024;
+const MAX_EVENT_SAMPLES: usize = 60;
+const MAX_EVENT_SAMPLE_BYTES: u64 = 90 * 1024 * 1024;
 const MANIFEST: &str = "manifest.json";
 
 pub(crate) struct Store {
@@ -119,6 +121,12 @@ pub(super) struct Record {
     last_details: Value,
 }
 
+impl Record {
+    fn event_sample(&self) -> bool {
+        self.first_details.get("kind").and_then(Value::as_str) == Some("eventSample")
+    }
+}
+
 impl Store {
     pub(crate) fn new(diagnostics: PathBuf) -> Self {
         Self {
@@ -172,7 +180,7 @@ impl Store {
         };
         write_json(&staged.path().join(MANIFEST), &record)?;
         fs::rename(staged.path(), destination)?;
-        self.trim(&record.id)?;
+        self.trim(&record)?;
         Ok(record)
     }
 
@@ -272,11 +280,18 @@ impl Store {
         Ok(records)
     }
 
-    fn trim(&self, current: &str) -> Result<()> {
+    fn trim(&self, current: &Record) -> Result<()> {
         let mut records = self.records()?;
+        let training = current.event_sample();
+        records.retain(|record| record.event_sample() == training);
+        let (max_records, max_bytes) = if training {
+            (MAX_EVENT_SAMPLES, MAX_EVENT_SAMPLE_BYTES)
+        } else {
+            (MAX_RECORDS, MAX_BYTES)
+        };
         let mut bytes: u64 = records.iter().map(|record| record.bytes).sum();
-        while records.len() > MAX_RECORDS || bytes > MAX_BYTES {
-            let Some(oldest) = records.iter().rposition(|record| record.id != current) else {
+        while records.len() > max_records || bytes > max_bytes {
+            let Some(oldest) = records.iter().rposition(|record| record.id != current.id) else {
                 break;
             };
             let outdated = records.remove(oldest);
@@ -324,6 +339,45 @@ fn frame_name(index: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn event_samples_have_a_separate_retention_budget_from_failures() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::new(temp.path().into());
+        let failure = store
+            .record("failure", "卡点", 0, json!({}), |_| Ok(0))
+            .unwrap();
+        for index in 0..=MAX_EVENT_SAMPLES {
+            store
+                .record(
+                    &format!("sample-{index}"),
+                    "事件样本",
+                    index as u64 + 1,
+                    json!({"kind":"eventSample"}),
+                    |_| Ok(0),
+                )
+                .unwrap();
+        }
+        let entries = store.records().unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|record| record.event_sample())
+                .count(),
+            MAX_EVENT_SAMPLES
+        );
+        assert!(entries.iter().any(|record| record.id == failure.id));
+        let repeated = store
+            .record(
+                "sample-1",
+                "事件样本",
+                MAX_EVENT_SAMPLES as u64 + 2,
+                json!({"kind":"eventSample"}),
+                |_| panic!("repeated event samples only update the manifest"),
+            )
+            .unwrap();
+        assert_eq!(repeated.count, 2);
+    }
 
     #[test]
     fn repeats_update_one_record_and_export_original_evidence_with_current_count() {

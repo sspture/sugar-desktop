@@ -291,7 +291,7 @@ impl Recognizer<'_> {
                 context.goals.actor(),
                 engraving.map_or(&[], |item| item.accepted()),
             ),
-            (event_ocr, items),
+            (event_ocr.map(|ocr| (ocr, context.config)), items),
         );
         let modal_page = match PageId::from_raw(result.frame.page_id) {
             Some(PageId::Confirmation | PageId::Notice) => true,
@@ -314,8 +314,9 @@ impl Recognizer<'_> {
             .take(20)
             .map(|line| line.text.clone())
             .collect();
-        out.crystal_spend = text.crystal;
+        out.crystal_spend = result.crystal_spend.or(text.crystal);
         out.common.extra_reward.existing_card_text = text.crystal.is_none()
+            && !text.mentions_premium_currency
             && out.dialog_ocr_lines.iter().any(|line| {
                 let line: String = line.chars().filter(|ch| !ch.is_whitespace()).collect();
                 line.contains("验证卡")
@@ -328,9 +329,11 @@ impl Recognizer<'_> {
         out.common.modal.safe_cancel = text.cancel;
         out.common.modal.ocr_confirm = text.confirm;
         out.common.modal.ocr_non_crystal_verified = text.ocr_non_crystal_verified;
+        out.common.modal.requires_business_owner = text.credit_refresh;
         out.common.modal.free_card_skip_confirm = text.free_card_skip_confirm;
         out.common.modal.free_equipment_refine_confirm = text.free_equipment_refine_confirm;
         out.common.modal.memory_skip_confirm = text.memory_skip_confirm;
+        out.common.modal.reward_memory_limit_confirm = text.reward_memory_limit_confirm;
         out.common.modal.settlement_skip_validation_confirm =
             text.settlement_skip_validation_confirm;
         out.route.shop.refresh_dialog_candidate &= text.credit_refresh;
@@ -519,7 +522,10 @@ impl Recognizer<'_> {
         result: &Recognition,
         generation: u64,
         (actor, engraving_targets): (GoalActor, &[GoalName]),
-        (event_ocr, items): (Option<&dyn OcrProvider>, Option<ItemReader<'_>>),
+        (event_ocr, items): (
+            Option<(&dyn OcrProvider, &RoundConfig)>,
+            Option<ItemReader<'_>>,
+        ),
     ) -> RoundObservation {
         let mut out = RoundObservation::default();
         let observation = &result.frame;
@@ -548,11 +554,6 @@ impl Recognizer<'_> {
                     == Some(true),
             );
             out.dice.linked_dice = false;
-            if result.proof.as_deref() == Some("crystal-recharge-fixed-icons")
-                && !crate::dice_evidence::recharge_cancel_visible(pixels)
-            {
-                out.dice.point = None;
-            }
         }
         if !observation.incomplete
             && matches!(
@@ -1555,7 +1556,7 @@ impl Recognizer<'_> {
         config: &Config,
         layout: u16,
         event: &mut EventEvidence,
-        ocr: Option<&dyn OcrProvider>,
+        ocr: Option<(&dyn OcrProvider, &RoundConfig)>,
     ) {
         let assets = self.rule_assets();
         let (Some(Asset::Objects(objects)), Some(Asset::Events(catalog))) = (
@@ -1624,7 +1625,15 @@ impl Recognizer<'_> {
         }
         // Fallback stays availability-gated. A catalog choice additionally needs a unique full-board binding.
         event.identity = EventIdentity::Unknown;
-        if let Some(provider) = ocr {
+        if let Some((provider, round)) = ocr {
+            event.panel_boards = full
+                .iter()
+                .map(|glyph| {
+                    glyph
+                        .as_ref()
+                        .map(|glyph| fingerprint(event_digest([glyph])))
+                })
+                .collect();
             self.event_ocr_catalog().bind(
                 catalog,
                 objects,
@@ -1633,6 +1642,8 @@ impl Recognizer<'_> {
                     pixels,
                     columns,
                     full: &full,
+                    map: round.entered_codex.and_then(|_| round.run_map()),
+                    element: round.entered_codex.and_then(|details| details.element),
                 },
                 event,
             );

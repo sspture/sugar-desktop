@@ -959,8 +959,22 @@ impl PowerState {
         }
         let name = mark.mark_name.as_ref();
         if name.is_none() && self.mask_refresh.is_none() {
-            return self.mask_wait(ctx, cfg, Wait::MaskName);
+            if !self.wait(ctx, Wait::MaskName, true, 2_500, cfg.debug) {
+                return idle();
+            }
+            // Refresh is independent of the candidate's identity. Require both
+            // the enabled control and its counter when the name stays unread.
+            if cfg.collect_masks
+                || mark.refresh_available != Some(true)
+                || !matches!(
+                    mark.refresh_counter,
+                    Some(MaskCounter::Count(1..=3) | MaskCounter::Shape(_))
+                )
+            {
+                return skip(SKIP);
+            }
         }
+        self.waits.remove(&Wait::MaskName);
         if name.is_some_and(|name| matches!(name.as_str(), "光刻" | "暗刻")) {
             let (sequence, started) = *self
                 .unread_mark

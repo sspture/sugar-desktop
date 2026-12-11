@@ -198,6 +198,8 @@ impl<P: OcrProvider + Send + 'static> Observer for LiveObserver<P> {
                 self.recognizer
                     .route_survey_view(image, &result, vision.season);
         }
+        rules.route.survey_node_details =
+            self.route_survey && self.recognizer.route_node_details(image, &result);
         if let Some(point) = self.gold_focus {
             rules.route.safety.focused_gold =
                 self.recognizer.focused_safety_gold(image, &result, point);
@@ -219,13 +221,17 @@ impl<P: OcrProvider + Send + 'static> Observer for LiveObserver<P> {
             .flags
             .crystal_spend
             .or_else(|| rules.dice.crystal_spend(frame));
-        let orientation = if rules.route.treasury_foreground {
-            rules.route.treasury_rotation.or(frame.rotation)
-        } else {
-            frame.rotation
-        };
+        if rules.route.survey_node_details
+            && !frame.flags.network_retry
+            && frame.flags.crystal_spend.is_none()
+        {
+            frame.page = PageId::ExpandedMap;
+            frame.subtype = None;
+            frame.quality = sugar_core::FrameQuality::Known;
+        }
+        let treasury = rules.route.normalize_treasury(&mut frame);
         let input_rotation =
-            orientation.or(self
+            frame.rotation.or(self
                 .session
                 .confirmed_rotation()
                 .map(|rotation| match rotation {
@@ -236,7 +242,13 @@ impl<P: OcrProvider + Send + 'static> Observer for LiveObserver<P> {
             diagnosis: Diagnosis {
                 frame,
                 source_size: image.source_size(),
-                proof: result.proof,
+                proof: if rules.route.survey_node_details && frame.page == PageId::ExpandedMap {
+                    Some("route-map-node-details".into())
+                } else if treasury {
+                    Some("treasury-chest-foreground".into())
+                } else {
+                    result.proof
+                },
                 missing: result.missing.into_iter().collect(),
                 input_rotation,
                 ocr_available: self.provider.available(),
@@ -334,6 +346,8 @@ fn diagnostic_evidence(
                         "position": index + 1,
                         "available": panel.available,
                         "ocrText": review.and_then(|text| text.options.get(index)?.as_deref()),
+                        "ocrLines": event.panel_text.get(index).map(|text| &text.lines),
+                        "textSafety": event.panel_text.get(index).map(|text| format!("{:?}", text.safety)),
                         "catalogLabel": panel.label,
                         "optionId": (!panel.key.as_str().is_empty()).then(|| panel.key.as_str()),
                         "selectionPoint": panel.target.map(|point| point.0),
@@ -345,6 +359,8 @@ fn diagnostic_evidence(
                 "kind": "event",
                 "identity": format!("{:?}", event.identity),
                 "titleState": format!("{:?}", event.title),
+                "titleFolded": event.title_folded,
+                "optionVariant": event.option_variant,
                 "ocrTitle": review.and_then(|text| text.title.as_deref()),
                 "catalogName": event.name,
                 "stage": event.stage.as_ref().map(|stage| stage.as_str()),
@@ -365,6 +381,7 @@ fn diagnostic_evidence(
                 "ocrConfirmPoint": modal.ocr_confirm.map(|point| point.0),
                 "shopPaidRefreshText": rules.route.shop.refresh_dialog_candidate,
                 "memorySkipText": modal.memory_skip_confirm.is_some(),
+                "rewardMemoryLimitText": modal.reward_memory_limit_confirm.is_some(),
                 "codexModal": rules.codex.modal.map(|modal| format!("{modal:?}")),
                 "diceStage": rules.dice.stage.map(|stage| format!("{stage:?}")),
             }))
