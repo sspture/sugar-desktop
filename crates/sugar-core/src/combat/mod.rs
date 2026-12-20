@@ -22,6 +22,8 @@ impl CardKind {
 
 use serde::{Deserialize, Serialize};
 
+pub const GAME_AUTO_UNAVAILABLE: &str = "本场无法使用游戏自律，请手动完成战斗";
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum TaskMode {

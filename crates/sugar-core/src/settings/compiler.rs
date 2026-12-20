@@ -7,7 +7,9 @@ use crate::{
     MemoryIdentity, Performance, RunMode, Watchdog,
     codex_affixes::{AffixExclusions, AffixFamily as RuntimeAffix},
     codex_entry::{CodexConfig, CodexCurrency, CodexMap, CodexSlot, CodexTarget},
-    entry::{Chapter, EntryConfig, ReconnectPolicy, SeasonDifficulty, TeamMode},
+    entry::{
+        Chapter, EntryConfig, ReconnectPolicy, RegisteredFormation, SeasonDifficulty, TeamMode,
+    },
     power_handlers::PowerConfig,
     reward_cards::CardsConfig,
     reward_equipment::EquipmentConfig,
@@ -66,8 +68,20 @@ impl SugarSettings {
         let controls = self.controls();
         let run = self.run();
         let chapter = self.chapter(catalog);
-        let actor = actor(controls);
+        let (mode, minimum) = if chapter.season_chapter {
+            ("赛季", run.season_entry_minimum_pt)
+        } else {
+            ("零式法典", run.codex_entry_minimum_pt)
+        };
+        if !matches!(minimum, 0 | 130 | 140 | 150 | 160 | 170) {
+            return Err(SettingsError::MinimumPt(mode, minimum));
+        }
         let collecting = allow_collection && run.collection_mode;
+        let auto_character = run.auto_character.filter(|_| !collecting);
+        let registered_formation = auto_character
+            .and_then(|target| RegisteredFormation::new(run.formation_members, target));
+        let actor =
+            registered_formation.map_or_else(|| actor(controls), RegisteredFormation::actor);
         let collect_events =
             collecting && run.collection_targets.contains(&CollectionTarget::Events);
         let collect_equipment = collecting
@@ -160,6 +174,9 @@ impl SugarSettings {
             ..Default::default()
         };
         let entry = EntryConfig {
+            auto_character,
+            formation_slot: run.cultivation_slot(),
+            registered_formation,
             enabled: true,
             chapter: if chapter.season_chapter {
                 Chapter::Season
@@ -509,7 +526,10 @@ impl SugarSettings {
             .and_then(|point| floor_from_tenths((point * 10.0).round() as u8));
         Ok(SeasonRunCohort {
             season: element.map_or(Season::Unspecified, Season::from_element),
-            filter_free_map: full_s3 && !run.codex_affix_exclusions.is_empty(),
+            filter_free_map: full_s3
+                && (!run.codex_affix_exclusions.is_empty()
+                    || !run.codex_affix_requirements.is_empty()
+                    || run.codex_entry_minimum_pt != 0),
             section: end,
             targets,
             s3_linked: linked_s3,
@@ -543,7 +563,7 @@ impl SugarSettings {
             },
             route_end,
             requires_storage: end == GoalSection::FullFlow
-                && controls.index(26) == 0
+                && (controls.index(26) == 0 || run.auto_character.is_some())
                 && !collecting,
         })
     }
@@ -605,13 +625,13 @@ impl SugarSettings {
             .collect();
         let zero_chapter = !chapter.season_chapter;
         let target = match values.index(40) {
-            0 => CodexTarget::Existing,
+            0 => CodexTarget::Unconfigured,
             10 => CodexTarget::Remembered {
                 element: (!self.season.use_remembered_attribute).then(|| values.index(42)),
             },
             index => CodexTarget::Map(index),
         };
-        let exclusions = |values: &std::collections::BTreeMap<AffixFamily, u8>| {
+        let affix_thresholds = |values: &std::collections::BTreeMap<AffixFamily, u8>| {
             AffixExclusions::new(values.iter().map(|(&family, &level)| {
                 let kind = match family {
                     AffixFamily::Tyrant => RuntimeAffix::Tyrant,
@@ -644,10 +664,13 @@ impl SugarSettings {
             target,
             regular_element: values.index(42),
             maps,
-            allow_god: run.allow_god_codex,
             filter_free_map: false, // Applied with the active season cohort.
-            codex_exclusions: exclusions(&run.codex_affix_exclusions),
-            season_exclusions: exclusions(&run.season_affix_exclusions),
+            codex_exclusions: affix_thresholds(&run.codex_affix_exclusions),
+            codex_minimum_pt: run.codex_entry_minimum_pt,
+            season_minimum_pt: run.season_entry_minimum_pt,
+            codex_requirements: affix_thresholds(&run.codex_affix_requirements),
+            season_exclusions: affix_thresholds(&run.season_affix_exclusions),
+            season_requirements: affix_thresholds(&run.season_affix_requirements),
         }
     }
 
@@ -798,8 +821,6 @@ impl SugarSettings {
                     SavedBoss::JudgmentSeraph => BossPreference::Named(BossId::JudgmentSeraph),
                     SavedBoss::Valteloti => BossPreference::Named(BossId::Valteloti),
                 },
-                child_reflash_first: !collecting
-                    && self.event_reward_priority[0] == EventPriority::Reflash,
             },
         }
     }

@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod battle_preview;
+#[cfg(windows)]
+mod folder_picker;
 mod platform;
 mod runtime;
 mod settings;
@@ -18,6 +20,7 @@ use settings::LocalSettings;
 use tauri::{Emitter, Manager, State, WindowEvent};
 
 struct DesktopState {
+    push: Arc<runtime::push::PushPlus>,
     platform: Arc<PlatformStore>,
     settings: Arc<LocalSettings>,
     runtime: Arc<RuntimeManager>,
@@ -43,7 +46,8 @@ async fn read_local<T: Send + 'static>(
 #[tauri::command]
 async fn desktop_preferences(state: State<'_, DesktopState>) -> Result<PreferencesView, String> {
     let store = Arc::clone(&state.platform);
-    read_local(move || store.view()).await
+    let settings = Arc::clone(&state.settings);
+    read_local(move || settings.preferences_view(&store)).await
 }
 
 #[tauri::command]
@@ -59,7 +63,8 @@ async fn save_desktop_preferences(
     preferences: DesktopPreferences,
 ) -> Result<PreferencesView, String> {
     let store = Arc::clone(&state.platform);
-    read_local(move || store.save(preferences)).await
+    let settings = Arc::clone(&state.settings);
+    read_local(move || settings.save_preferences(&store, preferences)).await
 }
 
 #[tauri::command]
@@ -82,8 +87,16 @@ async fn settings_action(
     let store = Arc::clone(&state.platform);
     let settings = Arc::clone(&state.settings);
     read_local(move || {
-        let (_, assets) = store.assets(&store.preferences()?)?;
-        settings.action(&assets, &action, payload)
+        if action == "ui_preview_icons" {
+            return Ok(settings.preview_icons(&payload));
+        }
+        let prefs = store.preferences()?;
+        let (_, assets) = store.assets(&prefs)?;
+        let mut result = settings.action(&assets, &action, payload)?;
+        if action == "profile_load" {
+            result["limit"] = serde_json::json!(prefs.run_limit());
+        }
+        Ok(result)
     })
     .await
 }
@@ -164,7 +177,65 @@ async fn runtime_list_instances(state: State<'_, DesktopState>) -> Result<Value,
     if state.offline_review {
         return Ok(Value::Array(Vec::new()));
     }
-    serialize(state.runtime.list_instances().await?)
+    let home = state.platform.preferences()?.mumu_home;
+    serialize(state.runtime.list_instances(home).await?)
+}
+
+#[tauri::command]
+async fn runtime_list_ld_instances(state: State<'_, DesktopState>) -> Result<Value, String> {
+    if state.offline_review {
+        return Ok(Value::Array(Vec::new()));
+    }
+    let home = state.platform.preferences()?.ld_home;
+    serialize(state.runtime.list_ld_instances(home).await?)
+}
+
+#[tauri::command]
+async fn save_mumu_directory(
+    state: State<'_, DesktopState>,
+    path: Option<PathBuf>,
+) -> Result<Option<PathBuf>, String> {
+    let store = Arc::clone(&state.platform);
+    let saved = read_local(move || store.set_mumu_home(path)).await?;
+    state.runtime.invalidate_mumu_listing().await;
+    Ok(saved)
+}
+
+#[tauri::command]
+async fn save_ld_directory(
+    state: State<'_, DesktopState>,
+    path: Option<PathBuf>,
+) -> Result<Option<PathBuf>, String> {
+    let store = Arc::clone(&state.platform);
+    let saved = read_local(move || store.set_ld_home(path)).await?;
+    state.runtime.invalidate_ld_listing().await;
+    Ok(saved)
+}
+
+#[tauri::command]
+async fn choose_mumu_directory(window: tauri::WebviewWindow) -> Result<Option<PathBuf>, String> {
+    choose_emulator_directory(window, false).await
+}
+
+#[tauri::command]
+async fn choose_ld_directory(window: tauri::WebviewWindow) -> Result<Option<PathBuf>, String> {
+    choose_emulator_directory(window, true).await
+}
+
+async fn choose_emulator_directory(
+    window: tauri::WebviewWindow,
+    ldplayer: bool,
+) -> Result<Option<PathBuf>, String> {
+    #[cfg(windows)]
+    {
+        let owner = window.hwnd().map_err(|_| "无法打开目录选择器")?.0 as isize;
+        read_local(move || folder_picker::choose_directory(owner, ldplayer)).await
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, ldplayer);
+        Err("目录选择器仅支持 Windows。".into())
+    }
 }
 
 #[tauri::command]
@@ -177,14 +248,16 @@ async fn runtime_connect(
     }
     let store = Arc::clone(&state.platform);
     let settings = Arc::clone(&state.settings);
-    let (path, preferences, active) = read_local(move || {
+    let (path, preferences, active, limit) = read_local(move || {
         let preferences = store.preferences()?;
         let (path, assets) = store.assets(&preferences)?;
-        let active = settings.active(&assets)?;
-        Ok((path, preferences, active))
+        let (active, limit) = settings.active_for_start(&assets, preferences.run_limit())?;
+        Ok((path, preferences, active, limit))
     })
     .await?;
     request.adb_path.get_or_insert(preferences.adb_path.clone());
+    request.mumu_home = preferences.mumu_home.clone();
+    request.ld_home = preferences.ld_home.clone();
     let watchdog = match preferences.watchdog {
         DesktopWatchdog::Pause => WatchdogPolicy::Pause,
         DesktopWatchdog::RestartRound => WatchdogPolicy::RestartRound {
@@ -201,7 +274,7 @@ async fn runtime_connect(
                 active,
                 preferences.models().unwrap_or(None),
                 watchdog,
-                preferences.run_limit(),
+                limit,
             )
             .await?,
     )
@@ -210,6 +283,11 @@ async fn runtime_connect(
 #[tauri::command]
 async fn runtime_snapshot(state: State<'_, DesktopState>) -> Result<Value, String> {
     serialize(state.runtime.snapshot().await)
+}
+
+#[tauri::command]
+async fn runtime_statistics_clear(state: State<'_, DesktopState>) -> Result<(), String> {
+    state.runtime.clear_statistics().await
 }
 
 #[tauri::command]
@@ -347,9 +425,12 @@ async fn runtime_diagnostic_run_export(
 }
 
 #[tauri::command]
-async fn runtime_log_clear(state: State<'_, DesktopState>) -> Result<Value, String> {
-    let removed = state.runtime.clear_logs().await?;
-    Ok(serde_json::json!({"removedFiles": removed}))
+async fn runtime_log_clear(
+    state: State<'_, DesktopState>,
+    scope: runtime::Cleanup,
+) -> Result<runtime::CleanupResult, String> {
+    let store = IncidentStore::new(state.platform.preferences()?.diagnostic_path());
+    Ok(state.runtime.clear_records(store, scope).await)
 }
 
 #[tauri::command]
@@ -420,10 +501,15 @@ fn main() {
                     .unwrap_or(&data_root)
                     .join("statistics.json")
             };
+            let push = Arc::new(runtime::push::PushPlus::open(
+                data_root.join("pushplus.json"),
+                acceptance_read_only,
+            ));
             let runtime = Arc::new(RuntimeManager::new(
                 data_root.join("logs"),
                 Arc::clone(&platform),
                 statistics_path,
+                push.clone(),
             ));
             let mut events = runtime.subscribe();
             let app_handle = app.handle().clone();
@@ -445,6 +531,7 @@ fn main() {
                 }
             });
             app.manage(DesktopState {
+                push,
                 platform,
                 settings: Arc::new(LocalSettings::new(data_root)),
                 runtime,
@@ -493,9 +580,18 @@ fn main() {
             battle_preview,
             battle_replay,
             runtime_list_instances,
+            runtime_list_ld_instances,
+            save_mumu_directory,
+            choose_mumu_directory,
+            save_ld_directory,
+            choose_ld_directory,
             runtime_connect,
             runtime_snapshot,
             runtime_round_statistics,
+            runtime_statistics_clear,
+            runtime::push::push_settings,
+            runtime::push::push_save,
+            runtime::push::push_test,
             runtime_preview,
             runtime_control,
             runtime_route_navigation,

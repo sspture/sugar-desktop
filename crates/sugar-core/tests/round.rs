@@ -1307,6 +1307,76 @@ fn safety_route_exit_confirms_only_after_the_escape_menu_input_is_dispatched() {
     }
 }
 
+fn request_owned_clinic(round: &mut Round) {
+    round.entry.begin_new_run(0);
+    let mut view = RoundObservation::default();
+    view.common.clinic.patient_present = Some(true);
+    view.common.clinic.patient_focused = Some(true);
+    for (i, (page, expected)) in [
+        (PageId::CollapseNotice, ActionTag::CollapseTreat),
+        (PageId::Waypoint50, ActionTag::ClinicOpen),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let seq = (i as u64) * 2 + 1;
+        let at = seq * 10;
+        round.on_frame(at, FrameSnapshot::known(seq, page), &view);
+        let EngineStep::Act(action) = round
+            .on_frame(at + 10, FrameSnapshot::known(seq + 1, page), &view)
+            .engine
+        else {
+            panic!("missing {expected:?}")
+        };
+        assert_eq!(action.action, expected);
+        round.control(
+            at + 11,
+            EngineEvent::Delivery(action.attempt, DeliveryReport::Sent),
+        );
+    }
+}
+
+#[test]
+fn unowned_clinic_leaves_the_room_and_respects_the_setting_at_the_fee() {
+    use sugar_core::rules_common::ClinicMode;
+    for (page, mode, expected) in [
+        (
+            PageId::Waypoint50,
+            ClinicMode::Gold,
+            ActionTag::WaypointReturn,
+        ),
+        (PageId::Clinic, ClinicMode::Gold, ActionTag::ClinicConfirm),
+        (
+            PageId::Clinic,
+            ClinicMode::Disabled,
+            ActionTag::ClinicCancel,
+        ),
+        (
+            PageId::Clinic,
+            ClinicMode::Consultation,
+            ActionTag::ClinicCancel,
+        ),
+    ] {
+        let mut run = round();
+        run.config.common.clinic = mode;
+        let mut view = RoundObservation::default();
+        view.common.clinic.patient_present = Some(true);
+        view.common.clinic.patient_focused = Some(false);
+        run.on_frame(100, FrameSnapshot::known(1, page), &view);
+        let EngineStep::Act(action) = run
+            .on_frame(250, FrameSnapshot::known(2, page), &view)
+            .engine
+        else {
+            panic!("missing {expected:?}")
+        };
+        assert_eq!(action.action, expected);
+        assert_eq!(
+            action.transaction.is_some(),
+            expected == ActionTag::ClinicConfirm
+        );
+    }
+}
+
 #[test]
 fn verified_cancel_releases_only_matching_clinic_and_extra_reward_state() {
     use sugar_core::rules_common::{ClinicMode, CommonObservation, ExtraRewardObservation};
@@ -1334,9 +1404,12 @@ fn verified_cancel_releases_only_matching_clinic_and_extra_reward_state() {
                 ..Default::default()
             };
         }
-        round.on_frame(100, FrameSnapshot::known(1, origin), &view);
+        if origin == PageId::Clinic {
+            request_owned_clinic(&mut round);
+        }
+        round.on_frame(100, FrameSnapshot::known(5, origin), &view);
         let EngineStep::Act(intent) = round
-            .on_frame(200, FrameSnapshot::known(2, origin), &view)
+            .on_frame(200, FrameSnapshot::known(6, origin), &view)
             .engine
         else {
             panic!("expected {tag:?}")
@@ -1347,7 +1420,7 @@ fn verified_cancel_releases_only_matching_clinic_and_extra_reward_state() {
             210,
             EngineEvent::Delivery(intent.attempt, DeliveryReport::DeliveryUnknown),
         );
-        let next = FrameSnapshot::known(3, destination);
+        let next = FrameSnapshot::known(7, destination);
         let business_receipt = |round: &Round| {
             round
                 .common
@@ -2315,9 +2388,10 @@ fn treated_clinic_exits_after_a_story_and_loading_without_waiting_for_a_patient(
     let mut run = round();
     run.config.common.clinic = ClinicMode::Gold;
     let mut view = RoundObservation::default();
+    request_owned_clinic(&mut run);
     let clinic = |sequence| FrameSnapshot::known(sequence, PageId::Clinic);
-    run.on_frame(100, clinic(1), &view);
-    let EngineStep::Act(pay) = run.on_frame(250, clinic(2), &view).engine else {
+    run.on_frame(100, clinic(5), &view);
+    let EngineStep::Act(pay) = run.on_frame(250, clinic(6), &view).engine else {
         panic!("expected clinic payment");
     };
     assert_eq!(pay.action, ActionTag::ClinicConfirm);
@@ -2327,19 +2401,19 @@ fn treated_clinic_exits_after_a_story_and_loading_without_waiting_for_a_patient(
     );
     view.common.clinic.patient_present = Some(true);
     let room = |sequence| FrameSnapshot::known(sequence, PageId::Waypoint50);
-    run.on_frame(600, room(3), &view);
+    run.on_frame(600, room(7), &view);
     assert!(matches!(
-        run.on_frame(850, room(4), &view).engine,
+        run.on_frame(850, room(8), &view).engine,
         EngineStep::Collected(_)
     ));
-    run.on_frame(950, room(5), &view);
-    run.on_frame(1050, FrameSnapshot::known(6, PageId::Story), &view);
-    run.on_frame(1200, FrameSnapshot::known(7, PageId::Story), &view);
-    run.on_frame(1400, FrameSnapshot::known(8, PageId::Loading), &view);
-    run.on_frame(1600, FrameSnapshot::known(9, PageId::Loading), &view);
+    run.on_frame(950, room(9), &view);
+    run.on_frame(1050, FrameSnapshot::known(10, PageId::Story), &view);
+    run.on_frame(1200, FrameSnapshot::known(11, PageId::Story), &view);
+    run.on_frame(1400, FrameSnapshot::known(12, PageId::Loading), &view);
+    run.on_frame(1600, FrameSnapshot::known(13, PageId::Loading), &view);
     view.common.clinic.patient_present = Some(false);
-    run.on_frame(1900, room(10), &view);
-    let step = run.on_frame(2150, room(11), &view).engine;
+    run.on_frame(1900, room(14), &view);
+    let step = run.on_frame(2150, room(15), &view).engine;
     assert!(
         matches!(step, EngineStep::Act(ref intent) if intent.action == ActionTag::ClinicExitAfterPayment),
         "{step:?}",

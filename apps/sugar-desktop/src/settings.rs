@@ -7,11 +7,14 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use crate::platform::{DesktopPreferences, PlatformStore, PreferencesView, RunLimit, StopBasis};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sugar_assets::{Asset, Assets, Events, Objects};
+use sugar_core::entry::{CultivationTarget, ordered_formation};
 use sugar_core::settings::{
     ProfileId, SettingsCatalog, SettingsProfile, SettingsProfiles, SugarSettings,
+    recommended_catalog,
 };
 
 const ACTIVE_LIMIT: u64 = 65_536;
@@ -85,6 +88,19 @@ impl LocalSettings {
         let active = active.as_object().ok_or("生效设置格式错误")?;
         let fields = boot.as_object_mut().ok_or("内置设置分类格式错误")?;
         fields.extend(active.clone());
+        let roster: Vec<_> = CultivationTarget::names()
+            .filter_map(CultivationTarget::from_name)
+            .map(|member| {
+                let aliases: BTreeSet<_> = recommended_catalog()
+                    .builds
+                    .iter()
+                    .filter(|build| build.character == member)
+                    .flat_map(|build| &build.aliases)
+                    .collect();
+                json!({"name":member,"job":member.job().label(),"aliases":aliases})
+            })
+            .collect();
+        fields.insert("formationRoster".into(), json!(roster));
         if let Some(Asset::Controls(controls)) = assets.entries.get("controls.json") {
             fields.insert("controls".into(), json!(controls));
         }
@@ -98,6 +114,10 @@ impl LocalSettings {
         if let Some(Asset::OpeningDestinies(destinies)) = assets.entries.get("destiny_opening.json")
         {
             fields.insert("openingDestinies".into(), json!(destinies));
+            fields.insert(
+                "recommendedDestinies".into(),
+                json!(catalog.recommended_destinies()),
+            );
         }
         if let Some(Asset::Reference(reference)) = assets.entries.get("reference.json")
             && let Some(metadata) = reference.data.get("中立卡开局掉落")
@@ -121,13 +141,108 @@ impl LocalSettings {
         }
         let (list, error) = match self.profiles_in(&catalog) {
             Ok(profiles) => (profile_list(&profiles), String::new()),
-            Err(error) => (json!([]), format!("存档暂不可用：{error}")),
+            Err(error) => (json!([]), format!("方案暂不可用：{error}")),
         };
         fields.insert("profileCapacity".into(), json!(PROFILE_CAPACITY));
         fields.insert("profileCodeLimit".into(), json!(PROFILE_CODE_LIMIT));
         fields.insert("profiles".into(), list);
         fields.insert("profilesError".into(), json!(error));
         Ok(boot)
+    }
+
+    // A recommended plan owns its stop condition only while it is active.
+    // Keep it in settings.json alongside the active draft, outside personal profiles and DS1.
+    fn plan_limit(&self) -> Result<Option<RunLimit>, String> {
+        #[derive(Deserialize)]
+        struct Active {
+            #[serde(rename = "planLimit")]
+            limit: Option<RunLimit>,
+        }
+        let Some(bytes) = read_optional(&self.root.join("settings.json"), ACTIVE_LIMIT)? else {
+            return Ok(None);
+        };
+        Ok(serde_json::from_slice::<Active>(&bytes)
+            .map_err(failure)?
+            .limit)
+    }
+
+    pub(crate) fn active_for_start(
+        &self,
+        assets: &Assets,
+        default: RunLimit,
+    ) -> Result<(SugarSettings, RunLimit), String> {
+        let _transaction = self.lock()?;
+        let active = self.active_in(&SettingsCatalog::new(assets).map_err(failure)?)?;
+        Ok((active, self.plan_limit()?.unwrap_or(default)))
+    }
+
+    pub(crate) fn preferences_view(
+        &self,
+        store: &PlatformStore,
+    ) -> Result<PreferencesView, String> {
+        let mut view = store.view()?;
+        if let Some(limit) = self.plan_limit()? {
+            view.preferences.set_run_limit(limit);
+        }
+        Ok(view)
+    }
+
+    pub(crate) fn save_preferences(
+        &self,
+        store: &PlatformStore,
+        mut prefs: DesktopPreferences,
+    ) -> Result<PreferencesView, String> {
+        let _transaction = self.lock()?;
+        let path = self.root.join("settings.json");
+        let Some(bytes) = read_optional(&path, ACTIVE_LIMIT)? else {
+            return store.save(prefs);
+        };
+        let mut draft: Value = serde_json::from_slice(&bytes).map_err(failure)?;
+        if draft.get("planLimit").is_none() {
+            return store.save(prefs);
+        }
+        let limit = prefs.run_limit();
+        prefs.set_run_limit(store.preferences()?.run_limit());
+        draft["planLimit"] = json!(limit);
+        self.write_active(&serde_json::to_vec(&draft).map_err(failure)?)?;
+        match store.save(prefs) {
+            Ok(mut view) => {
+                view.preferences.set_run_limit(limit);
+                Ok(view)
+            }
+            Err(error) => {
+                write_json_atomic(&path, &bytes)?;
+                Err(error)
+            }
+        }
+    }
+
+    pub(crate) fn preview_icons(&self, group: &Value) -> Value {
+        // The default Release build does not load game art.
+        let root = if cfg!(debug_assertions) && std::env::var_os("SUGAR_DESKTOP_DATA").is_some() {
+            self.root.join("ui-preview")
+        } else if cfg!(feature = "catalog-art") {
+            let Ok(executable) = std::env::current_exe() else {
+                return json!({});
+            };
+            executable.with_file_name("resources").join("ui-preview")
+        } else {
+            return json!({});
+        };
+        let file = match group.as_str() {
+            Some("character") => "character.json",
+            Some("weapon") => "weapon.json",
+            Some("armor") => "armor.json",
+            Some("accessory") => "accessory.json",
+            Some("rarity") => "rarity.json",
+            _ => return json!({}),
+        };
+        if let Ok(Some(bytes)) = read_optional(&root.join(file), 4 * 1024 * 1024)
+            && let Ok(icons) = serde_json::from_slice::<BTreeMap<String, String>>(&bytes)
+        {
+            return json!(icons);
+        }
+        json!({})
     }
 
     pub(crate) fn action(
@@ -139,6 +254,11 @@ impl LocalSettings {
         let _transaction = self.lock()?;
         let catalog = SettingsCatalog::new(assets).map_err(failure)?;
         match action {
+            "preview_formation" => {
+                let members: [Option<CultivationTarget>; 3] =
+                    serde_json::from_value(payload).map_err(failure)?;
+                Ok(json!(ordered_formation(members)))
+            }
             "preview_plan" => {
                 if payload.get("id").is_some() {
                     let profiles = self.profiles_in(&catalog)?;
@@ -164,7 +284,7 @@ impl LocalSettings {
                 }
                 let mut active = encode(&self.active_in(&catalog)?)?;
                 controls.apply(&mut active)?;
-                self.persist_active(&decode(&active, &catalog)?)?;
+                self.persist_active(&decode(&active, &catalog)?, self.plan_limit()?)?;
                 Ok(json!({"controls": controls}))
             }
             "save" | "save_script" => {
@@ -173,8 +293,20 @@ impl LocalSettings {
                     RunControls::from(&self.active_in(&catalog)?).apply(&mut payload)?;
                 }
                 let active = decode(&payload, &catalog)?;
-                self.persist_active(&active)?;
+                self.persist_active(&active, self.plan_limit()?)?;
                 Ok(json!({"settings": encode(&active)?}))
+            }
+            "set_formation_slot" => {
+                let slot: sugar_core::entry::FormationSlot =
+                    serde_json::from_value(payload).map_err(failure)?;
+                let active = self.active_in(&catalog)?;
+                if active.run().registered_formation() || active.run().auto_character.is_none() {
+                    return Err("当前方案未启用按编队格计算培养位".into());
+                }
+                let mut draft = encode(&active)?;
+                draft["runOptions"]["formationSlot"] = json!(slot);
+                self.persist_active(&decode(&draft, &catalog)?, self.plan_limit()?)?;
+                Ok(json!(true))
             }
             "profile_list" => {
                 let profiles = self.profiles_in(&catalog)?;
@@ -187,12 +319,82 @@ impl LocalSettings {
                     .map_err(failure)?;
                 Ok(json!({"code":code}))
             }
+            "profile_recommendations" => {
+                let plans = recommended_catalog();
+                let mut recommendations = json!(plans);
+                for (row, plan) in recommendations["builds"]
+                    .as_array_mut()
+                    .into_iter()
+                    .flatten()
+                    .zip(&plans.builds)
+                {
+                    let name = catalog
+                        .memory_name(plan.memory)
+                        .ok_or_else(|| format!("{}：缺少记忆名称（{}）", plan.id, plan.memory))?;
+                    row["memoryName"] = json!(name);
+                }
+                if let Some(Asset::Controls(controls)) = assets.entries.get("controls.json") {
+                    for gear in recommendations["items"]
+                        .as_array_mut()
+                        .into_iter()
+                        .flatten()
+                    {
+                        let index = match gear["slot"].as_str() {
+                            Some("weapon") => 8,
+                            Some("armor") => 11,
+                            Some("accessory") => 14,
+                            _ => continue,
+                        };
+                        if let Some(item) = controls
+                            .get(index)
+                            .and_then(|control| control.equipment.as_ref())
+                            .and_then(|catalog| catalog["items"].as_array())
+                            .and_then(|items| items.iter().find(|item| item["id"] == gear["id"]))
+                        {
+                            gear["name"] = item["name"].clone();
+                            gear["rarity"] = item["rarity"].clone();
+                        }
+                    }
+                }
+                Ok(recommendations)
+            }
+            "profile_details" => {
+                let active = self.active_in(&catalog)?;
+                Ok(json!({
+                    "character": active.run().auto_character,
+                    "gamePresetCode": active.run().game_preset_code,
+                }))
+            }
+            "profile_game_code" => {
+                let profiles = self.profiles_in(&catalog)?;
+                let code = find(&profiles, profile_id(&payload)?)?
+                    .settings()
+                    .run()
+                    .game_preset_code
+                    .as_deref()
+                    .ok_or("此方案没有游戏预设码")?;
+                Ok(json!({"code": code}))
+            }
+            "profile_recommended" => {
+                require_confirmation(&payload)?;
+                let id = required_text(&payload, "id")?;
+                let next = self
+                    .active_in(&catalog)?
+                    .recommended_build(&catalog, id)
+                    .map_err(failure)?;
+                let limit = RunLimit {
+                    basis: StopBasis::QualifiedSaves,
+                    count: 1,
+                };
+                self.persist_active(&next, Some(limit))?;
+                Ok(json!({"message":"推荐方案已载入","limit":limit}))
+            }
             "profile_load" => {
                 require_confirmation(&payload)?;
                 let profiles = self.profiles_in(&catalog)?;
                 let profile = find(&profiles, profile_id(&payload)?)?;
-                self.persist_active(profile.settings())?;
-                Ok(json!({"message":"设置已载入", "settings": encode(profile.settings())?}))
+                self.persist_active(profile.settings(), None)?;
+                Ok(json!({"message":"方案已载入", "settings": encode(profile.settings())?}))
             }
             "profile_import" | "profile_save" | "profile_delete" | "profile_rename" => {
                 let mut profiles = self.profiles_in(&catalog)?;
@@ -204,7 +406,7 @@ impl LocalSettings {
                                 .map_err(failure)?;
                         let id = next_id(&profiles)?;
                         profiles.insert(id, profile).map_err(failure)?;
-                        (Some(id), "已导入为独立存档")
+                        (Some(id), "已导入为独立方案")
                     }
                     "profile_save" => {
                         let name = required_text(&payload, "name")?;
@@ -218,6 +420,30 @@ impl LocalSettings {
                             }
                             decode(&snapshot, &catalog)?
                         };
+                        let settings = if let Some(details) = payload.get("details") {
+                            #[derive(Deserialize)]
+                            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+                            struct Details {
+                                character: Option<sugar_core::entry::CultivationTarget>,
+                                game_preset_code: Option<String>,
+                            }
+                            let edits_character = details.get("character").is_some();
+                            let details: Details =
+                                serde_json::from_value(details.clone()).map_err(failure)?;
+                            let character = if edits_character {
+                                details.character
+                            } else {
+                                settings.run().auto_character
+                            };
+                            settings
+                                .with_profile_details(
+                                    character,
+                                    details.game_preset_code.as_deref(),
+                                )
+                                .map_err(failure)?
+                        } else {
+                            settings
+                        };
                         let profile = SettingsProfile::new(name, settings).map_err(failure)?;
                         let id = if payload.get("id").is_some() {
                             require_confirmation(&payload)?;
@@ -229,14 +455,14 @@ impl LocalSettings {
                             profiles.insert(id, profile).map_err(failure)?;
                             id
                         };
-                        (Some(id), "设置存档已保存")
+                        (Some(id), "方案已保存")
                     }
                     "profile_delete" => {
                         require_confirmation(&payload)?;
                         profiles
                             .remove(profile_id(&payload)?)
-                            .ok_or("未找到该存档")?;
-                        (None, "设置存档已删除")
+                            .ok_or("未找到该方案")?;
+                        (None, "方案已删除")
                     }
                     "profile_rename" => {
                         let id = profile_id(&payload)?;
@@ -245,7 +471,7 @@ impl LocalSettings {
                             SettingsProfile::new(required_text(&payload, "name")?, current)
                                 .map_err(failure)?;
                         profiles.replace(id, profile).map_err(failure)?;
-                        (Some(id), "已修改存档名称")
+                        (Some(id), "已修改方案名称")
                     }
                     _ => unreachable!(),
                 };
@@ -274,11 +500,25 @@ impl LocalSettings {
         }
     }
 
-    fn persist_active(&self, settings: &SugarSettings) -> Result<(), String> {
-        write_json_atomic(
-            &self.root.join("settings.json"),
-            &settings.encode_active().map_err(failure)?,
-        )
+    fn persist_active(
+        &self,
+        settings: &SugarSettings,
+        limit: Option<RunLimit>,
+    ) -> Result<(), String> {
+        let mut bytes = settings.encode_active().map_err(failure)?;
+        if let Some(limit) = limit {
+            let mut draft: Value = serde_json::from_slice(&bytes).map_err(failure)?;
+            draft["planLimit"] = json!(limit);
+            bytes = serde_json::to_vec(&draft).map_err(failure)?;
+        }
+        self.write_active(&bytes)
+    }
+
+    fn write_active(&self, bytes: &[u8]) -> Result<(), String> {
+        if bytes.len() as u64 > ACTIVE_LIMIT {
+            return Err("配置文件过大".into());
+        }
+        write_json_atomic(&self.root.join("settings.json"), bytes)
     }
 
     fn profiles_in(&self, catalog: &SettingsCatalog<'_>) -> Result<SettingsProfiles, String> {
@@ -367,7 +607,7 @@ fn profile_id(payload: &Value) -> Result<ProfileId, String> {
     {
         return u128::from_str_radix(id, 16).map(ProfileId).map_err(failure);
     }
-    Err("存档编号格式错误".into())
+    Err("方案编号格式错误".into())
 }
 
 fn next_id(profiles: &SettingsProfiles) -> Result<ProfileId, String> {
@@ -381,19 +621,23 @@ fn next_id(profiles: &SettingsProfiles) -> Result<ProfileId, String> {
         .max()
         .unwrap_or_default();
     Ok(ProfileId(
-        next.max(max_id.checked_add(1).ok_or("存档编号已用尽")?),
+        next.max(max_id.checked_add(1).ok_or("方案编号已用尽")?),
     ))
 }
 
 fn find(profiles: &SettingsProfiles, id: ProfileId) -> Result<&SettingsProfile, String> {
-    profiles.get(id).ok_or("未找到该存档".into())
+    profiles.get(id).ok_or("未找到该方案".into())
 }
 
 fn profile_list(profiles: &SettingsProfiles) -> Value {
     Value::Array(
         profiles
             .catalog()
-            .map(|(id, name)| json!({"id":display_id(id),"name":name}))
+            .map(|(id, name)| {
+                let profile = profiles.get(id).expect("existing profile");
+                json!({"id":display_id(id),"name":name,
+                    "hasGamePreset":profile.settings().run().game_preset_code.is_some()})
+            })
             .collect(),
     )
 }
@@ -504,6 +748,943 @@ mod tests {
                 .expect("frozen assets location");
             Assets::load_pinned(archive).expect("frozen assets")
         })
+    }
+
+    #[test]
+    #[ignore = "national runtime catalog"]
+    fn recommended_plans_compile_and_personal_metadata_round_trips() {
+        use sugar_core::{GearSlot, GoalKind, GoalLedger, entry::Chapter, seasons::Season};
+        let assets = Assets::load_runtime(std::env::var_os("SUGAR_AUDIT_ASSETS").unwrap()).unwrap();
+        let catalog = SettingsCatalog::new(&assets).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let store = LocalSettings::new(tmp.path().into());
+        let recommendations = recommended_catalog();
+        assert_eq!(recommendations.builds.len(), 31);
+        assert_eq!(
+            recommendations
+                .builds
+                .iter()
+                .map(|row| row.character.name())
+                .collect::<BTreeSet<_>>()
+                .len(),
+            15
+        );
+        let mut sizes = [0; 5];
+        let mut modes = [0; 3];
+        let memory_names = [
+            "埋怨",
+            "埋怨",
+            "金色",
+            "丧失",
+            "约定",
+            "强制",
+            "强制",
+            "丧失",
+            "丧失",
+            "丧失",
+            "丧失",
+            "丧失",
+            "强制",
+            "强制",
+            "丧失",
+            "丧失",
+            "约定",
+            "万花筒",
+            "万花筒",
+            "丧失",
+            "丧失",
+            "渴望",
+            "渴望",
+            "金色",
+            "万花筒",
+            "万花筒",
+            "金色",
+            "女子",
+            "女子",
+            "女子",
+            "丧失",
+        ];
+        let shown = store
+            .action(&assets, "profile_recommendations", Value::Null)
+            .unwrap();
+        for build in &recommendations.builds {
+            let number = build
+                .id
+                .strip_prefix("S5-")
+                .unwrap()
+                .parse::<usize>()
+                .unwrap();
+            let expected_memory = memory_names[number - 1];
+            let result = store
+                .action(
+                    &assets,
+                    "profile_recommended",
+                    json!({"id":build.id,"confirmed":true}),
+                )
+                .unwrap_or_else(|error| panic!("{}: {error}", build.id));
+            assert_eq!(result["limit"]["count"], 1);
+            let settings = store.active(&assets).unwrap();
+            let cfg = settings.compile(&catalog, false).unwrap();
+            assert_eq!(cfg.round.run_season(), Season::S5);
+            assert_eq!(cfg.round.entry.auto_character, Some(build.character));
+            assert_eq!(
+                settings.run().game_preset_code.as_deref(),
+                Some(build.game_preset_code.as_str())
+            );
+            assert_eq!(settings.equipment(), &build.equipment_choices);
+            let preview = crate::runtime::preview_plan(&settings, &catalog).unwrap();
+            assert_eq!(preview["plan"]["character"], build.character.name());
+            if build.mode == "赛季" {
+                assert_eq!(preview["plan"]["map"], build.map);
+            }
+            assert_eq!(preview["plan"]["cultivationPending"], true);
+            let style = preview["cultivationProfile"]["recommendedStyle"]
+                .as_str()
+                .unwrap();
+            assert!(style.ends_with(&build.style));
+            let zero = build.mode == "零式";
+            modes[if zero {
+                0
+            } else if build.flexible_map {
+                2
+            } else {
+                1
+            }] += 1;
+            assert_eq!(
+                cfg.round.entry.chapter,
+                if zero { Chapter::Zero } else { Chapter::Season }
+            );
+            if zero {
+                assert_eq!(cfg.round.run_map(), Some(build.map.as_str()));
+                assert_eq!(cfg.round.run_element(), Some(5));
+            }
+            let ledger = GoalLedger::new(cfg.goals);
+            let rows = ledger.progress_rows();
+            let memories: Vec<_> = rows
+                .iter()
+                .filter(|row| row.kind == GoalKind::Memory)
+                .collect();
+            assert_eq!(memories.len(), 1, "{}", build.id);
+            assert_eq!(
+                memories[0].label,
+                format!("记忆：{expected_memory}"),
+                "{}",
+                build.id
+            );
+            assert!(memories[0].required);
+            assert_eq!(settings.controls().checked(20), Some(true));
+            assert!(settings.season().memory_strict);
+            assert_eq!(
+                shown["builds"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|row| row["id"] == build.id)
+                    .unwrap()["memoryName"],
+                expected_memory
+            );
+            let count = rows.iter().filter(|row| row.required).count();
+            sizes[count] += 1;
+            for (slot, control) in [
+                (GearSlot::Weapon, 7),
+                (GearSlot::Armor, 10),
+                (GearSlot::Accessory, 13),
+            ] {
+                let equipped = settings.equipment().by_slot(slot);
+                assert_eq!(
+                    settings.controls().checked(control),
+                    Some(!equipped.is_empty())
+                );
+                for item in equipped {
+                    assert!(recommendations.items.iter().any(|row| &row.id == item));
+                }
+            }
+            if build.id == "S5-05" {
+                assert!(settings.event_preferences().is_empty());
+                assert_eq!(settings.equipment().weapon, ["凝结的光辉残片"]);
+            }
+        }
+        assert_eq!(sizes, [0, 0, 6, 2, 23]);
+        assert_eq!(modes, [10, 14, 7]);
+        let before = store.active(&assets).unwrap();
+        for id in ["S5-01", "unknown"] {
+            assert!(
+                store
+                    .action(
+                        &assets,
+                        "profile_recommended",
+                        json!({"id":id,"confirmed":id == "unknown"})
+                    )
+                    .is_err()
+            );
+            assert_eq!(store.active(&assets).unwrap(), before);
+        }
+        let own = store.action(&assets,"profile_save",json!({"name":"个人预设","useActiveSettings":true,"details":{"character":"达莉安","gamePresetCode":"A8_b-C_-"}})).unwrap()["selected"].clone();
+        assert_eq!(store.active(&assets).unwrap(), before);
+        store
+            .action(
+                &assets,
+                "profile_rename",
+                json!({"id":own,"name":"改名方案"}),
+            )
+            .unwrap();
+        let reopened = LocalSettings::new(tmp.path().into());
+        assert_eq!(
+            reopened
+                .action(&assets, "profile_game_code", json!({"id":own}))
+                .unwrap()["code"],
+            "A8_b-C_-"
+        );
+        let exported = reopened
+            .action(&assets, "profile_export", json!({"id":own}))
+            .unwrap();
+        let decoded =
+            SettingsProfile::import_ds1(exported["code"].as_str().unwrap(), None, &catalog)
+                .unwrap();
+        assert_eq!(decoded.name(), "改名方案");
+        assert_eq!(
+            decoded.settings().run().auto_character.unwrap().name(),
+            "达莉安"
+        );
+        assert_eq!(
+            decoded.settings().run().game_preset_code.as_deref(),
+            Some("A8_b-C_-")
+        );
+    }
+
+    #[test]
+    #[ignore = "national runtime catalog"]
+    fn recommended_memory_switches_preserve_personal_and_legacy_settings() {
+        use sugar_core::{GoalKind, GoalLedger};
+        let assets = Assets::load_runtime(std::env::var_os("SUGAR_AUDIT_ASSETS").unwrap()).unwrap();
+        let catalog = SettingsCatalog::new(&assets).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let store = LocalSettings::new(tmp.path().into());
+        let call = |name, payload| store.action(&assets, name, payload).unwrap();
+        let mut values =
+            encode(&SugarSettings::defaults(&catalog).unwrap()).unwrap()["values"].clone();
+        values["c19"] = json!(0);
+        values["c20"] = json!(true);
+        values["c21"] = json!(0);
+        values["c22"] = json!(1);
+        values["c23"] = json!(0);
+        values["c40"] = json!(0);
+        values["c42"] = json!(3);
+        let legacy = |values: &Value| {
+            SugarSettings::migrate_legacy(&serde_json::to_vec(values).unwrap(), &catalog).unwrap()
+        };
+        let personal = legacy(&values);
+        assert!(
+            GoalLedger::new(personal.compile(&catalog, false).unwrap().goals)
+                .item(GoalKind::Mask)
+                .is_some()
+        );
+        store.persist_active(&personal, None).unwrap();
+        let id = call(
+            "profile_save",
+            json!({"name":"S3 个人方案","useActiveSettings":true}),
+        )["selected"]
+            .clone();
+        for (plan, memory) in [
+            ("S5-01", 13),
+            ("S5-03", 8),
+            ("S5-04", 17),
+            ("S5-05", 19),
+            ("S5-06", 18),
+        ] {
+            call("profile_recommended", json!({"id":plan,"confirmed":true}));
+            let reopened = LocalSettings::new(tmp.path().into())
+                .active(&assets)
+                .unwrap();
+            assert_eq!(reopened.season().memory, memory);
+            assert!(reopened.season().memory_strict);
+            assert_eq!(reopened.season().mask_strict, personal.season().mask_strict);
+            let code = SettingsProfile::new(plan, reopened.clone())
+                .unwrap()
+                .export_ds1()
+                .unwrap();
+            assert_eq!(
+                SettingsProfile::import_ds1(&code, None, &catalog)
+                    .unwrap()
+                    .settings(),
+                &reopened
+            );
+        }
+        call("profile_load", json!({"id":id,"confirmed":true}));
+        assert_eq!(store.active(&assets).unwrap(), personal);
+        assert!(store.plan_limit().unwrap().is_none());
+
+        values["c22"] = json!(0);
+        for (index, enabled, expected) in [(6, false, false), (14, true, false), (6, true, true)] {
+            values["c20"] = json!(enabled);
+            values["c21"] = json!(index);
+            let code = SettingsProfile::new("S5 旧版", legacy(&values))
+                .unwrap()
+                .export_ds1()
+                .unwrap();
+            let saved = SettingsProfile::import_ds1(&code, None, &catalog).unwrap();
+            let cfg = saved.settings().compile(&catalog, false).unwrap();
+            assert_eq!(saved.settings().season().memory, 6);
+            assert_eq!(cfg.round.power.memory_enabled, expected);
+            let ledger = GoalLedger::new(cfg.goals);
+            assert_eq!(
+                ledger
+                    .item(GoalKind::Memory)
+                    .map(|item| item.display_label(GoalKind::Memory).into_owned()),
+                expected.then(|| "记忆：压抑".to_owned())
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "national runtime catalog"]
+    fn recommended_memory_governs_qualification_and_credits_once_after_a_reselection() {
+        use sugar_core::{
+            ActionTag, DeliveryReport, EngineEvent, EngineStep, FrameSnapshot, GearQuality,
+            GearSlot, GoalActor, GoalFact, GoalKind, GoalLedger, GoalReceipt, InputCommand,
+            LogicalPoint, PageId,
+            entry::{EntryStop, RoundOutcome},
+            round::{Round, RoundObservation},
+            route_map::FloorProgress,
+            rules_common::{CheckpointObservation, ResultOutcome, StorageResult},
+        };
+        let assets = Assets::load_runtime(std::env::var_os("SUGAR_AUDIT_ASSETS").unwrap()).unwrap();
+        let catalog = SettingsCatalog::new(&assets).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let store = LocalSettings::new(tmp.path().into());
+        store
+            .action(
+                &assets,
+                "profile_recommended",
+                json!({"id":"S5-01","confirmed":true}),
+            )
+            .unwrap();
+        let settings = store.active(&assets).unwrap();
+        let preview = crate::runtime::preview_plan(&settings, &catalog).unwrap();
+        assert_eq!(preview["plan"]["character"], "海德玛丽");
+        for (required, receives_memory) in [(false, false), (true, false), (true, true)] {
+            let mut values = encode(&settings).unwrap();
+            values["seasonOptions"]["memoryStrict"] = json!(required);
+            // Deliberately use a different effective recipient from the saved fallback.
+            values["values"]["c2"] = json!(0);
+            let mut compiled = decode(&values, &catalog)
+                .unwrap()
+                .compile(&catalog, false)
+                .unwrap();
+            let goals = GoalLedger::new(compiled.goals);
+            let limit = store.plan_limit().unwrap().unwrap();
+            assert_eq!(limit.basis, StopBasis::QualifiedSaves);
+            compiled.round.entry.qualified_saves = limit.count;
+            let mut round = Round::new(compiled.engine, compiled.round, goals, 0);
+            round.entry.begin_new_run(0);
+            round.choose_cultivation(GoalActor::Middle);
+            for (slot, name, quality) in [
+                (GearSlot::Weapon, "混沌之识", GearQuality::Mythic),
+                (GearSlot::Armor, "精灵王的金冠", GearQuality::Legendary),
+                (GearSlot::Accessory, "深绿黑夜", GearQuality::Legendary),
+            ] {
+                round
+                    .goals
+                    .receive(GoalReceipt {
+                        id: name.into(),
+                        actor: Some(GoalActor::Middle),
+                        confirmed: true,
+                        fact: GoalFact::WornEquipment {
+                            slot,
+                            name: name.into(),
+                            quality: Some(quality),
+                            unknown: false,
+                        },
+                    })
+                    .unwrap();
+            }
+            assert_eq!(round.goals.required_complete(), !required);
+            let mut seq = 0;
+            let send =
+                |round: &mut Round, seq: &mut u64, page, view: &RoundObservation, expected| {
+                    for _ in 0..14 {
+                        *seq += 1;
+                        let now = (*seq - 1) * 250;
+                        if let EngineStep::Act(action) = round
+                            .on_frame(now, FrameSnapshot::known(*seq, page), view)
+                            .engine
+                        {
+                            assert_eq!(action.action, expected);
+                            round.control(
+                                now,
+                                EngineEvent::Delivery(action.attempt, DeliveryReport::Sent),
+                            );
+                            return action.input;
+                        }
+                    }
+                    panic!("missing {expected:?}");
+                };
+            if receives_memory {
+                let mut view = RoundObservation::default();
+                view.power.cards_ready = Some(true);
+                view.power.candidates[0].recommended = Some(true);
+                view.power.candidates[1].recommended = Some(false);
+                view.power.candidates[2].recommended = Some(false);
+                view.power.candidates[2].title = Some("王国".into());
+                assert_eq!(
+                    send(
+                        &mut round,
+                        &mut seq,
+                        PageId::MemoryOffer,
+                        &view,
+                        ActionTag::SelectCard
+                    ),
+                    InputCommand::Tap(LogicalPoint::new(324, 311))
+                );
+                view.power.candidates[1].title = Some("埋怨".into());
+                view.power.confirmation_ready = Some(true);
+                view.power.selected_center = Some(324);
+                assert_eq!(
+                    send(
+                        &mut round,
+                        &mut seq,
+                        PageId::MemoryOffer,
+                        &view,
+                        ActionTag::SelectCard
+                    ),
+                    InputCommand::Tap(LogicalPoint::new(646, 311))
+                );
+                view.power.selected_center = Some(646);
+                send(
+                    &mut round,
+                    &mut seq,
+                    PageId::MemoryOffer,
+                    &view,
+                    ActionTag::MemoryConfirm,
+                );
+                let mut recipient = RoundObservation::default();
+                recipient.recipient.memory_title = Some("埋怨".into());
+                assert_eq!(
+                    send(
+                        &mut round,
+                        &mut seq,
+                        PageId::CardRecipient,
+                        &recipient,
+                        ActionTag::SelectCard
+                    ),
+                    InputCommand::Tap(LogicalPoint::new(832, 375))
+                );
+                recipient.recipient.selected[1] = Some(true);
+                recipient.recipient.free_ready = Some(true);
+                send(
+                    &mut round,
+                    &mut seq,
+                    PageId::CardRecipient,
+                    &recipient,
+                    ActionTag::FreeRewardConfirm,
+                );
+                assert!(!round.goals.required_complete());
+                let mut notice = RoundObservation::default();
+                notice.recipient.readback.notice_name = Some("记忆：埋怨".into());
+                for _ in 0..4 {
+                    seq += 1;
+                    round.on_frame(
+                        (seq - 1) * 250,
+                        FrameSnapshot::known(seq, PageId::Notice),
+                        &notice,
+                    );
+                }
+                assert!(round.goals.required_complete());
+                assert_eq!(
+                    round
+                        .goals
+                        .target_receipt_count(GoalKind::Memory, &"丢弃卡牌".into()),
+                    1
+                );
+            }
+            let mut result = RoundObservation::default();
+            result.route.floor = Some(FloorProgress::BeforeFinalBoss);
+            for _ in 0..2 {
+                seq += 1;
+                round.on_frame(
+                    (seq - 1) * 250,
+                    FrameSnapshot::known(seq, PageId::Battle),
+                    &result,
+                );
+            }
+            result.common.checkpoint = CheckpointObservation::Reached(4);
+            send(
+                &mut round,
+                &mut seq,
+                PageId::CheckpointNotice,
+                &result,
+                ActionTag::CheckpointConfirm,
+            );
+            result.common.result = ResultOutcome::Normal;
+            send(
+                &mut round,
+                &mut seq,
+                PageId::ExplorationResult,
+                &result,
+                ActionTag::ExplorationResultContinue,
+            );
+            let mut storage = RoundObservation::default();
+            storage.common.storage.cultivation_slot = 1;
+            storage.common.storage.removable = [Some(false), Some(true), Some(false)];
+            storage.common.storage.delete_points[1] = Some(LogicalPoint::new(834, 583));
+            storage.common.storage.track_cultivation_receipt = true;
+            if required && !receives_memory && !round.config.common.save_cleared_runs {
+                send(
+                    &mut round,
+                    &mut seq,
+                    PageId::StorageList,
+                    &storage,
+                    ActionTag::StorageDelete,
+                );
+                storage.common.storage.removable[1] = Some(false);
+            }
+            send(
+                &mut round,
+                &mut seq,
+                PageId::StorageList,
+                &storage,
+                ActionTag::StorageContinue,
+            );
+            round.entry.confirmed_codex_reward();
+            for _ in 0..4 {
+                seq += 1;
+                round.on_frame(
+                    (seq - 1) * 250,
+                    FrameSnapshot::known(seq, PageId::CodexSystem),
+                    &RoundObservation::default(),
+                );
+            }
+            let qualifying = !required || receives_memory;
+            assert_eq!(round.entry.round_outcome(), Some(RoundOutcome::Completed));
+            assert_eq!(
+                round.entry.settlement().unwrap().storage == Some(StorageResult::Qualified),
+                qualifying
+            );
+            assert_eq!(round.entry.completed_rounds(), 1);
+            assert_eq!(round.entry.qualified_saves, u16::from(qualifying));
+            assert_eq!(
+                round.entry.stop,
+                qualifying.then_some(EntryStop::QualifiedSaves(1))
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "national runtime catalog"]
+    fn overwriting_a_profile_uses_active_character_and_code() {
+        use sugar_core::entry::FormationSlot;
+        let assets = Assets::load_runtime(std::env::var_os("SUGAR_AUDIT_ASSETS").unwrap()).unwrap();
+        let catalog = SettingsCatalog::new(&assets).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let store = LocalSettings::new(tmp.path().into());
+        let call = |action, payload| store.action(&assets, action, payload);
+        let load = |id| call("profile_recommended", json!({"id":id,"confirmed":true})).unwrap();
+        let save = |name| {
+            call(
+                "profile_save",
+                json!({"name":name,"useActiveSettings":true}),
+            )
+            .unwrap()["selected"]
+                .clone()
+        };
+        let legacy = save("旧无码档");
+        load("S5-01");
+        let mayor = save("市长");
+        let other = save("全自动");
+        let data = tmp.path().join("settings-profiles.json");
+        for (id, from, name, custom_code) in [
+            (&mayor, "S5-05", "市长", None),
+            (&other, "S5-02", "全自动", None),
+            (&legacy, "S5-28", "旧无码档", Some("Own_Aa-")),
+        ] {
+            load(from);
+            let active = store.active(&assets).unwrap();
+            let mut record = encode(&active).unwrap();
+            record["runOptions"]["formationMembers"] =
+                json!([null, null, active.run().auto_character]);
+            call("save", record).unwrap();
+            let active = store.active(&assets).unwrap();
+            let fields = call("profile_details", json!({"id":id})).unwrap();
+            assert_eq!(fields["character"], json!(active.run().auto_character));
+            assert_eq!(
+                fields["gamePresetCode"],
+                json!(active.run().game_preset_code)
+            );
+            let previous = fs::read(&data).unwrap();
+            let mut request = json!({"id":id, "name":name, "useActiveSettings":true, "details":{
+                "character": fields["character"], "gamePresetCode":custom_code.map_or_else(|| fields["gamePresetCode"].clone(), |code|json!(code))
+            }});
+            assert!(call("profile_save", request.clone()).is_err());
+            assert_eq!(fs::read(&data).unwrap(), previous);
+            request["confirmed"] = true.into();
+            call("profile_save", request).unwrap();
+            let exported = call("profile_export", json!({"id":id})).unwrap();
+            let restored =
+                SettingsProfile::import_ds1(exported["code"].as_str().unwrap(), None, &catalog)
+                    .unwrap();
+            let settings = restored.settings();
+            assert_eq!(settings.run().auto_character, active.run().auto_character);
+            assert_eq!(
+                settings.run().game_preset_code.as_deref(),
+                custom_code.or(active.run().game_preset_code.as_deref())
+            );
+            assert_eq!(settings.run().formation_slot, Some(FormationSlot::Right));
+            assert_eq!(settings.equipment(), active.equipment());
+            assert_eq!(store.active(&assets).unwrap(), active);
+        }
+    }
+
+    #[test]
+    #[ignore = "national runtime catalog"]
+    fn registered_formation_compiles_the_named_member_and_round_trips() {
+        use sugar_core::{GoalActor, entry::FormationSlot};
+
+        let assets = Assets::load_runtime(std::env::var_os("SUGAR_AUDIT_ASSETS").unwrap()).unwrap();
+        let catalog = SettingsCatalog::new(&assets).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let store = LocalSettings::new(directory.path().into());
+        let call = |action, payload| store.action(&assets, action, payload);
+        let legacy = encode(&store.active(&assets).unwrap()).unwrap();
+        assert!(legacy["runOptions"].get("formationMembers").is_none());
+        call(
+            "profile_recommended",
+            json!({"id":"S5-01","confirmed":true}),
+        )
+        .unwrap();
+        call("set_formation_slot", json!("middle")).unwrap();
+        let draft = encode(&store.active(&assets).unwrap()).unwrap();
+        assert!(draft["runOptions"].get("formationMembers").is_none());
+        for (members, order, slot) in [
+            (
+                ["米卡", "海德玛丽", "绯"],
+                ["海德玛丽", "绯", "米卡"],
+                FormationSlot::Middle,
+            ),
+            (
+                ["米卡", "绯", "海德玛丽"],
+                ["绯", "海德玛丽", "米卡"],
+                FormationSlot::Right,
+            ),
+            (
+                ["米卡", "海德玛丽", "罗丝薇瑟"],
+                ["罗丝薇瑟", "海德玛丽", "米卡"],
+                FormationSlot::Middle,
+            ),
+            (
+                ["九", "海德玛丽", "罗丝薇瑟"],
+                ["九", "罗丝薇瑟", "海德玛丽"],
+                FormationSlot::Middle,
+            ),
+        ] {
+            let mut snapshot = draft.clone();
+            snapshot["runOptions"]["formationMembers"] = json!(members);
+            // The old slot in the same snapshot must not win over the registered member.
+            snapshot["runOptions"]["formationSlot"] = json!("left");
+            snapshot["values"]["c2"] = json!(0);
+            call("save", snapshot).unwrap();
+            assert_eq!(
+                call("preview_formation", json!(members)).unwrap(),
+                json!(order)
+            );
+            let active = store.active(&assets).unwrap();
+            let preview = crate::runtime::preview_plan(&active, &catalog).unwrap();
+            let rank = order
+                .iter()
+                .position(|member| *member == "海德玛丽")
+                .unwrap();
+            assert_eq!(preview["predictedActor"], ["上位", "中位", "下位"][rank]);
+            assert_eq!(preview["plan"]["actor"], preview["predictedActor"]);
+            assert_eq!(preview["plan"]["cultivationPending"], false);
+            assert_eq!(
+                preview["cultivationProfile"]["formationMembers"],
+                json!(members)
+            );
+            let compiled = active.compile(&catalog, false).unwrap();
+            let actor = [GoalActor::Top, GoalActor::Middle, GoalActor::Bottom][rank];
+            assert_eq!(compiled.round.entry.formation_slot, Some(slot));
+            assert_eq!(compiled.goals.actor, actor);
+            assert_eq!(compiled.round.recipient.actor, actor);
+            assert!(call("set_formation_slot", json!("left")).is_err());
+        }
+        let persisted = store.active(&assets).unwrap();
+        let id = call(
+            "profile_save",
+            json!({"name":"三人编队","useActiveSettings":true,
+            "details":{"gamePresetCode":persisted.run().game_preset_code}}),
+        )
+        .unwrap()["selected"]
+            .clone();
+        let code = call("profile_export", json!({"id":id})).unwrap();
+        let restored =
+            SettingsProfile::import_ds1(code["code"].as_str().unwrap(), None, &catalog).unwrap();
+        assert_eq!(
+            restored.settings().run().formation_members,
+            persisted.run().formation_members
+        );
+        assert_eq!(
+            restored.settings().run().auto_character,
+            persisted.run().auto_character
+        );
+        assert_eq!(
+            restored.settings().run().formation_slot,
+            Some(FormationSlot::Middle)
+        );
+        assert_eq!(
+            restored
+                .settings()
+                .compile(&catalog, false)
+                .unwrap()
+                .goals
+                .actor,
+            GoalActor::Bottom
+        );
+
+        let mut left_team = encode(&persisted).unwrap();
+        left_team["runOptions"]["formationMembers"] = json!(["九", null, "罗丝薇瑟"]);
+        call("save", left_team.clone()).unwrap();
+        assert_eq!(
+            store
+                .active(&assets)
+                .unwrap()
+                .compile(&catalog, false)
+                .unwrap()
+                .round
+                .entry
+                .formation_slot,
+            None
+        );
+        left_team["runOptions"]["formationMembers"] = json!(["九", "九", "罗丝薇瑟"]);
+        assert!(call("save", left_team).is_err());
+        call(
+            "profile_recommended",
+            json!({"id":"S5-01","confirmed":true}),
+        )
+        .unwrap();
+        let active = store.active(&assets).unwrap();
+        assert_eq!(
+            active
+                .run()
+                .known_formation_members()
+                .map(|member| member.map(CultivationTarget::name)),
+            [Some("九"), None, Some("罗丝薇瑟")]
+        );
+        assert_eq!(active.run().cultivation_slot(), None);
+        call("profile_load", json!({"id":id,"confirmed":true})).unwrap();
+        let active = store.active(&assets).unwrap();
+        assert_eq!(
+            active.run().formation_members,
+            persisted.run().formation_members
+        );
+        assert_eq!(active.run().cultivation_slot(), Some(FormationSlot::Middle));
+    }
+
+    #[test]
+    #[ignore = "national runtime catalog"]
+    fn recommended_events_use_automatic_policy_until_the_player_changes_it() {
+        use sugar_core::{
+            FrameSnapshot, GoalLedger, InputCommand, LogicalPoint, PageId, PageVisit, RuleContext,
+            RuleDecision,
+            route_events::{EventIdentity, EventOption, EventRewards, RewardKind},
+            route_handlers::{RouteObservation, Routes},
+            settings::EventPriority,
+        };
+        let assets = Assets::load_runtime(std::env::var_os("SUGAR_AUDIT_ASSETS").unwrap()).unwrap();
+        let catalog = SettingsCatalog::new(&assets).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let store = LocalSettings::new(tmp.path().into());
+        let call = |action, data| store.action(&assets, action, data);
+        let mut old = encode(&store.active(&assets).unwrap()).unwrap();
+        old["eventCombat"] = true.into();
+        old["eventRewardPriority"] = json!(["reflash", "flash", "credits", "remove", "copy"]);
+        old["eventPreferences"] = json!({"uk_404_s01_13a":["uk_404_s01_13a_s2"]});
+        call("save", old).unwrap();
+        let original = store.active(&assets).unwrap();
+        let saved = call(
+            "profile_save",
+            json!({"name":"原事件配置","useActiveSettings":true}),
+        )
+        .unwrap()["selected"]
+            .clone();
+
+        let chooses = |settings: &SugarSettings, x, combat| {
+            let cfg = settings.compile(&catalog, false).unwrap();
+            assert_eq!(cfg.round.routes.event.declare_battle, combat);
+            let mut view = RouteObservation::default();
+            view.event.identity = EventIdentity::Verified;
+            view.event.stage = Some("uk_404_s01_13b".into());
+            view.event.can_declare_battle = Some(false);
+            view.event.options = vec![
+                EventOption {
+                    key: "uk_404_s01_13b_s1".into(),
+                    available: Some(true),
+                    direct: EventRewards {
+                        kinds: vec![RewardKind::Reflash],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                EventOption {
+                    key: "uk_404_s01_13b_s2".into(),
+                    available: Some(true),
+                    direct: EventRewards {
+                        kinds: vec![RewardKind::Credits],
+                        credits: 140,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ];
+            let frame = FrameSnapshot {
+                subtype: Some(2),
+                ..FrameSnapshot::known(1, PageId::Event)
+            };
+            let ctx = RuleContext {
+                frame,
+                visit: PageVisit(1),
+                now_ms: 1200,
+                has_suspended: false,
+            };
+            let Some(RuleDecision::Offer(action)) = Routes::default().decide(
+                &ctx,
+                &cfg.round.routes,
+                &view,
+                &GoalLedger::new(cfg.goals),
+            ) else {
+                panic!("missing event choice");
+            };
+            assert_eq!(
+                action.input_command(),
+                &InputCommand::Tap(LogicalPoint::new(x, 575))
+            );
+        };
+        chooses(&original, 472, true);
+        call(
+            "profile_recommended",
+            json!({"id":"S5-05","confirmed":true}),
+        )
+        .unwrap();
+        let plan = store.active(&assets).unwrap();
+        assert!(plan.event_preferences().is_empty());
+        assert_eq!(
+            plan.event_reward_priority(),
+            SugarSettings::defaults(&catalog)
+                .unwrap()
+                .event_reward_priority()
+        );
+        assert_eq!(plan.event_reward_priority()[0], EventPriority::Copy);
+        chooses(&plan, 807, false);
+        let mut manual = encode(&plan).unwrap();
+        manual["eventPreferences"] = json!({"uk_404_s01_13b":["uk_404_s01_13b_s1"]});
+        call("save", manual).unwrap();
+        chooses(&store.active(&assets).unwrap(), 472, false);
+        call("profile_load", json!({"id":saved,"confirmed":true})).unwrap();
+        assert_eq!(store.active(&assets).unwrap(), original);
+    }
+
+    #[test]
+    #[ignore = "national runtime catalog"]
+    fn mayor_compiles_and_keeps_personal_profiles() {
+        use sugar_core::{GearSlot, GoalKind, GoalLedger};
+
+        let assets = Assets::load_runtime(std::env::var_os("SUGAR_AUDIT_ASSETS").unwrap()).unwrap();
+        let catalog = SettingsCatalog::new(&assets).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalSettings::new(dir.path().into());
+        let mut old = encode(&store.active(&assets).unwrap()).unwrap();
+        old["values"]["c2"] = json!(1);
+        old["values"]["c44"] = json!(0);
+        old["values"]["c26"] = json!(1);
+        old["runOptions"]["saveClearedRuns"] = json!(true);
+        old["values"]["c20"] = json!(true);
+        old["seasonOptions"]["targetEnabled"] =
+            json!({"engraving":false, "mask":true, "memory":false});
+        old["seasonOptions"]["season"] = json!(3);
+        old["seasonOptions"]["mask"] = json!(1);
+        old["values"]["c21"] = json!(1);
+        old["seasonOptions"]["maskStrict"] = json!(true);
+        old["runOptions"]["shopRefreshLimit"] = json!(true);
+        old["runOptions"]["codexEntryMinimumPt"] = json!(170);
+        old["runOptions"]["octopusPauseOnTarget"] = json!(true);
+        old["runOptions"]["routeWeights"] = json!([5, 1, 30, 0, 80, 0, 0, 40]);
+        old["eventPreferences"] = json!({"uk_404_s01_09a":["uk_404_s01_09a_s3"]});
+        store.action(&assets, "save", old).unwrap();
+        let original = store.active(&assets).unwrap();
+        let id = store
+            .action(
+                &assets,
+                "profile_save",
+                json!({"name":"旧存档","useActiveSettings":true}),
+            )
+            .unwrap()["selected"]
+            .clone();
+        let file = dir.path().join("settings-profiles.json");
+        let personal = fs::read(&file).unwrap();
+        let yes = json!({"id":"S5-01","confirmed":true});
+        assert!(
+            store
+                .action(
+                    &assets,
+                    "profile_recommended",
+                    json!({"id":"S5-01","confirmed":false})
+                )
+                .is_err()
+        );
+        assert_eq!(store.active(&assets).unwrap(), original);
+        store.action(&assets, "profile_recommended", yes).unwrap();
+        let next = store.active(&assets).unwrap();
+        let cfg = next.compile(&catalog, false).unwrap();
+        assert_eq!(cfg.round.run_map(), Some("裁决之沼"));
+        assert_eq!(cfg.round.run_element(), Some(5));
+        assert_eq!(cfg.round.codex.codex_minimum_pt, 0);
+        assert!(cfg.round.entry.track_full_flow && cfg.round.entry.requires_storage);
+        assert_eq!(cfg.goals.targets.len(), 4);
+        let ledger = GoalLedger::new(cfg.goals);
+        assert!(ledger.progress_rows().iter().all(|item| item.required));
+        for (slot, name) in [
+            (GearSlot::Weapon, "混沌之识"),
+            (GearSlot::Armor, "精灵王的金冠"),
+            (GearSlot::Accessory, "深绿黑夜"),
+        ] {
+            let gear = ledger.item(GoalKind::Gear(slot)).unwrap();
+            assert_eq!(
+                gear.gear_choices()
+                    .map(|choice| choice.name.as_str())
+                    .collect::<Vec<_>>(),
+                [name]
+            );
+        }
+        let memory = ledger.item(GoalKind::Memory).unwrap();
+        assert_eq!(memory.display_label(GoalKind::Memory), "记忆：埋怨");
+        assert!(next.run().route_weights.is_none());
+        assert!(next.run().shop_refresh_limit);
+        assert!(!cfg.round.equipment.supplemental);
+        assert!(cfg.round.common.save_cleared_runs);
+        assert!(!next.run().octopus_pause_on_target && !next.run().octopus_retry);
+        assert_eq!(next.controls().choice(2), Some(1));
+        assert!(next.event_preferences().is_empty());
+        for id in [24, 26, 27, 41, 43, 44] {
+            assert_eq!(next.controls().choice(id), original.controls().choice(id));
+        }
+        if let Some(dir) = std::env::var_os("SUGAR_DASHBOARD_FIXTURE") {
+            for (file, view) in [
+                ("mayor-ui.json", store.bootstrap(&assets).unwrap()),
+                (
+                    "mayor-plan.json",
+                    crate::runtime::preview_plan(&next, &catalog).unwrap(),
+                ),
+            ] {
+                fs::write(
+                    Path::new(&dir).join(file),
+                    serde_json::to_vec(&view).unwrap(),
+                )
+                .unwrap();
+            }
+        }
+        assert_eq!(fs::read(file).unwrap(), personal);
+        store
+            .action(&assets, "profile_load", json!({"confirmed":true,"id":id}))
+            .unwrap();
+        assert_eq!(store.active(&assets).unwrap(), original);
     }
 
     fn edit(store: &LocalSettings, actor: u8) -> Value {
@@ -797,6 +1978,67 @@ mod tests {
     }
 
     #[test]
+    fn y05_entry_pt_preserves_each_mode_across_save_reload_and_ds1() {
+        let catalog = SettingsCatalog::new(assets()).unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let store = LocalSettings::new(folder.path().into());
+        let defaults = store.active(assets()).unwrap();
+        assert_eq!(defaults.run().season_entry_minimum_pt, 0);
+        assert_eq!(defaults.run().codex_entry_minimum_pt, 0);
+        for (season, codex, expected) in [
+            (0, 130, (0, 130)),
+            (140, 150, (140, 150)),
+            (160, 170, (160, 170)),
+            (170, 0, (170, 0)),
+            (131, 159, (140, 160)),
+        ] {
+            let mut draft = edit(&store, 1);
+            draft["runOptions"]["seasonEntryMinimumPt"] = json!(season);
+            draft["runOptions"]["codexEntryMinimumPt"] = json!(codex);
+            store.action(assets(), "save_script", draft).unwrap();
+            let saved = LocalSettings::new(folder.path().into())
+                .active(assets())
+                .unwrap();
+            let code = SettingsProfile::new("最低 PT", saved)
+                .unwrap()
+                .export_ds1()
+                .unwrap();
+            let imported = SettingsProfile::import_ds1(&code, None, &catalog).unwrap();
+            let cfg = imported
+                .settings()
+                .compile(&catalog, false)
+                .unwrap()
+                .round
+                .codex;
+            assert_eq!((cfg.season_minimum_pt, cfg.codex_minimum_pt), expected);
+        }
+    }
+
+    #[test]
+    fn y05_out_of_range_pt_remains_editable_and_only_blocks_its_own_mode() {
+        let catalog = SettingsCatalog::new(assets()).unwrap();
+        for (mode, key, old) in [
+            (0, "seasonEntryMinimumPt", 120),
+            (1, "codexEntryMinimumPt", 65535),
+        ] {
+            let mut draft = encode(&SugarSettings::defaults(&catalog).unwrap()).unwrap();
+            draft["runOptions"][key] = json!(old);
+            for chapter in [0usize, 1] {
+                draft["values"]["c22"] = json!(chapter);
+                draft["values"]["c23"] = draft["modeChoices"][chapter].clone();
+                let settings = decode(&draft, &catalog).unwrap();
+                assert_eq!(encode(&settings).unwrap()["runOptions"][key], old);
+                let result = settings.compile(&catalog, false);
+                if chapter == mode {
+                    assert!(result.err().unwrap().to_string().contains("重新选择"));
+                } else {
+                    result.unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
     fn manual_takeover_settings_default_off_and_compile_after_ds1_round_trip() {
         let catalog = SettingsCatalog::new(assets()).unwrap();
         let defaults = SugarSettings::defaults(&catalog).unwrap();
@@ -986,6 +2228,59 @@ mod tests {
             .action(assets(), "profile_load", json!({"id":id,"confirmed":true}))
             .unwrap();
         assert_eq!(loaded["settings"]["values"]["c2"], 1);
+    }
+
+    #[test]
+    #[ignore = "requires runtime catalog for opening destinies"]
+    fn y03_only_new_settings_seed_recommendations() {
+        let assets = Assets::load_runtime(std::env::var_os("SUGAR_AUDIT_ASSETS").unwrap()).unwrap();
+        let catalog = SettingsCatalog::new(&assets).unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let store = LocalSettings::new(folder.path().into());
+        let boot = store.bootstrap(&assets).unwrap();
+        let order = json!(["感应", "贪食", "激昂", "启示", "回忆", "摧残", "忍耐"]);
+        assert_eq!(boot["recommendedDestinies"], order);
+        assert_eq!(boot["runOptions"]["destinyPriority"], order);
+        let fresh = store.active(&assets).unwrap();
+        let map = fresh.compile(&catalog, false).unwrap().round.routes.map;
+        assert!(map.general_weights.is_none() && map.season_weights.iter().all(Option::is_none));
+        assert!(map.route_order.is_empty());
+        for priority in [json!([]), json!(["忍耐", "激昂", "控制"])] {
+            let mut record = encode(&fresh).unwrap();
+            record["runOptions"]["destinyPriority"] = priority.clone();
+            record["runOptions"]["routeWeights"] = json!([0, 0, 0, 0, 0, 0, 0, 0]);
+            record["seasonOptions"]["routeWeights"] = json!({"4":[1,2,3,4,5,6,7,8]});
+            record["seasonOptions"]["routePriority"]["5"] = json!([4, 1]);
+            record["seasonOptions"]["s3"]["routeMode"] = json!("custom");
+            record["seasonOptions"]["s3"]["stageWeights"] = json!({"mask":[8,7,6,5,4,3,2,1]});
+            let saved =
+                SugarSettings::decode_active(&serde_json::to_vec(&record).unwrap(), &catalog)
+                    .unwrap();
+            let ds1 = SettingsProfile::new("旧设置", saved.clone())
+                .unwrap()
+                .export_ds1()
+                .unwrap();
+            let imported = SettingsProfile::import_ds1(&ds1, None, &catalog).unwrap();
+            assert_eq!(imported.settings(), &saved);
+            store.persist_active(imported.settings(), None).unwrap();
+            let back = store.bootstrap(&assets).unwrap();
+            assert_eq!(back["runOptions"]["destinyPriority"], priority);
+            assert_eq!(
+                back["seasonOptions"]["s3"]["stageWeights"],
+                record["seasonOptions"]["s3"]["stageWeights"]
+            );
+            assert_eq!(back["seasonOptions"]["routePriority"]["5"], json!([4, 1]));
+            let compiled = imported.settings().compile(&catalog, false).unwrap().round;
+            assert_eq!(compiled.routes.map.general_weights, Some([0; 8]));
+            assert_eq!(
+                compiled.routes.map.season_weights[3],
+                Some([1, 2, 3, 4, 5, 6, 7, 8])
+            );
+            assert_eq!(
+                compiled.cards.destiny_priority.len(),
+                priority.as_array().unwrap().len()
+            );
+        }
     }
 
     #[test]

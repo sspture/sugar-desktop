@@ -1,6 +1,7 @@
 use super::{
     ControlValues, Result, SettingsCatalog, SettingsError, decimal, distinct, object, table,
 };
+use crate::entry::{CultivationTarget, FormationSlot};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -149,6 +150,14 @@ pub struct NeutralCardGoal {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct RunSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_character: Option<CultivationTarget>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub formation_slot: Option<FormationSlot>,
+    #[serde(skip_serializing_if = "formation_members_empty")]
+    pub formation_members: [Option<CultivationTarget>; 3],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub game_preset_code: Option<String>,
     pub route_priority: Vec<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub route_weights: Option<[u8; 8]>,
@@ -178,7 +187,6 @@ pub struct RunSettings {
     pub collection_mode: bool,
     pub collection_missing_only: bool,
     pub collection_targets: Vec<CollectionTarget>,
-    pub allow_god_codex: bool,
     pub recognition_locale: Locale,
     pub shop_evidence_gear: bool,
     pub shop_evidence_cards: bool,
@@ -192,6 +200,14 @@ pub struct RunSettings {
     pub codex_affix_exclusions: BTreeMap<AffixFamily, u8>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub season_affix_exclusions: BTreeMap<AffixFamily, u8>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub codex_affix_requirements: BTreeMap<AffixFamily, u8>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub season_affix_requirements: BTreeMap<AffixFamily, u8>,
+    #[serde(skip_serializing_if = "is_zero_pt")]
+    pub codex_entry_minimum_pt: u16,
+    #[serde(skip_serializing_if = "is_zero_pt")]
+    pub season_entry_minimum_pt: u16,
 }
 
 impl Default for RunSettings {
@@ -201,6 +217,10 @@ impl Default for RunSettings {
             route_weights: None,
             opening_event: OpeningEvent::Auto,
             neutral_card_goals: Vec::new(),
+            auto_character: None,
+            formation_slot: None,
+            formation_members: [None; 3],
+            game_preset_code: None,
             destiny_priority: Vec::new(),
             event_remove_goal: 0,
             event_copy_goal: 0,
@@ -223,7 +243,6 @@ impl Default for RunSettings {
             collection_mode: false,
             collection_missing_only: true,
             collection_targets: vec![CollectionTarget::Events, CollectionTarget::Equipment],
-            allow_god_codex: false,
             recognition_locale: Locale::Simplified,
             shop_evidence_gear: true,
             shop_evidence_cards: true,
@@ -232,11 +251,59 @@ impl Default for RunSettings {
             flash_evidence: None,
             codex_affix_exclusions: BTreeMap::new(),
             season_affix_exclusions: BTreeMap::new(),
+            codex_affix_requirements: BTreeMap::new(),
+            season_affix_requirements: BTreeMap::new(),
+            codex_entry_minimum_pt: 0,
+            season_entry_minimum_pt: 0,
         }
     }
 }
 
+pub(super) fn game_preset_code(raw: Option<&str>) -> Result<Option<String>> {
+    let Some(code) = raw.map(str::trim).filter(|code| !code.is_empty()) else {
+        return Ok(None);
+    };
+    if code.len() > 4096
+        || !code
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'='))
+    {
+        return Err(SettingsError::Invalid("游戏预设码"));
+    }
+    Ok(Some(code.to_owned()))
+}
+
+fn formation_members_empty(members: &[Option<CultivationTarget>; 3]) -> bool {
+    members.iter().all(Option::is_none)
+}
+
 impl RunSettings {
+    pub fn registered_formation(&self) -> bool {
+        !formation_members_empty(&self.formation_members)
+    }
+
+    pub fn cultivation_slot(&self) -> Option<FormationSlot> {
+        if self.registered_formation() {
+            self.auto_character.and_then(|target| {
+                FormationSlot::ALL
+                    .into_iter()
+                    .find(|slot| self.formation_members[slot.index()] == Some(target))
+            })
+        } else {
+            self.formation_slot
+        }
+    }
+
+    pub fn known_formation_members(&self) -> [Option<CultivationTarget>; 3] {
+        let mut members = self.formation_members;
+        if !self.registered_formation()
+            && let Some(slot) = self.formation_slot
+        {
+            members[slot.index()] = self.auto_character;
+        }
+        members
+    }
+
     pub(super) fn clear_collection(&mut self) {
         self.collection_mode = false;
         self.collection_missing_only = true;
@@ -251,7 +318,13 @@ impl RunSettings {
         if !raw.contains_key("routePriority") {
             return Err(SettingsError::Invalid("routePriority"));
         }
-        for retired in ["recognitionProtection", "diceReroll", "codexMinimumPt"] {
+        for retired in [
+            "recognitionProtection",
+            "diceReroll",
+            "codexMinimumPt",
+            "allowGodCodex",
+            "allow_god_codex",
+        ] {
             raw.remove(retired);
         }
         for field in ["eventEvidence", "flashEvidence", "evidenceRounds"] {
@@ -259,13 +332,53 @@ impl RunSettings {
                 return Err(SettingsError::Invalid(field));
             }
         }
-        for field in ["codexAffixExclusions", "seasonAffixExclusions"] {
+        for field in [
+            "codexAffixExclusions",
+            "seasonAffixExclusions",
+            "codexAffixRequirements",
+            "seasonAffixRequirements",
+        ] {
             if let Some(value) = raw.remove(field) {
-                raw.insert(field.into(), clean_exclusions(&value));
+                raw.insert(field.into(), clean_affix_thresholds(&value));
             }
         }
         let mut options: Self = serde_json::from_value(Value::Object(raw))
             .map_err(|_| SettingsError::Invalid("runOptions"))?;
+        if options.registered_formation() && options.auto_character.is_none() {
+            return Err(SettingsError::Invalid("请为已登记的编队选择培养角色"));
+        }
+        for (index, member) in options.formation_members.iter().enumerate() {
+            if member.is_some() && options.formation_members[..index].contains(member) {
+                return Err(SettingsError::Invalid("编队中有重复主战员"));
+            }
+        }
+        options.formation_slot = options.cultivation_slot();
+        options.game_preset_code = game_preset_code(options.game_preset_code.as_deref())?;
+        // Old profiles accepted arbitrary integers. Preserve out-of-range values
+        // for the editor instead of silently weakening a filter or losing the profile.
+        for pt in [
+            &mut options.season_entry_minimum_pt,
+            &mut options.codex_entry_minimum_pt,
+        ] {
+            if (130..=170).contains(pt) {
+                *pt = pt.next_multiple_of(10);
+            }
+        }
+        if [
+            (
+                &options.codex_affix_requirements,
+                &options.codex_affix_exclusions,
+            ),
+            (
+                &options.season_affix_requirements,
+                &options.season_affix_exclusions,
+            ),
+        ]
+        .into_iter()
+        .any(|(required, excluded)| required.keys().any(|key| excluded.contains_key(key)))
+        {
+            return Err(SettingsError::Invalid("conflicting entry affixes"));
+        }
         check_order(&options.route_priority)?;
         check_weights(options.route_weights.iter())?;
         let neutral_names: Vec<_> = options
@@ -305,7 +418,11 @@ impl RunSettings {
     }
 }
 
-fn clean_exclusions(input: &Value) -> Value {
+fn is_zero_pt(value: &u16) -> bool {
+    *value == 0
+}
+
+fn clean_affix_thresholds(input: &Value) -> Value {
     let limits = [
         ("tyrant", 4),
         ("elite", 4),
@@ -631,7 +748,7 @@ pub struct SeasonSettings {
 }
 
 const S3_INDICES: &[u8] = &[0, 1, 2, 3, 4, 5, 15, 16];
-const S5_INDICES: &[u8] = &[6, 7, 8, 9, 10, 11, 12, 13, 17, 18, 19, 14];
+pub(super) const S5_INDICES: &[u8] = &[6, 7, 8, 9, 10, 11, 12, 13, 17, 18, 19, 14];
 fn yes() -> bool {
     true
 }

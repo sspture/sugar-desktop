@@ -6,6 +6,7 @@ mod model;
 mod plan;
 #[cfg(test)]
 mod plan_tests;
+pub(crate) mod push;
 mod route_diagnostics;
 mod smoke;
 mod statistics;
@@ -25,13 +26,13 @@ use sha2::{Digest, Sha256};
 use sugar_assets::Assets;
 use sugar_core::{
     GoalLedger, RunMode, Watchdog,
-    combat::{CombatConfig, TaskMode},
+    combat::{CombatConfig, Strategy, TaskMode},
     round::{Round, RoundConfig},
     settings::{SettingsCatalog, SugarSettings},
 };
 use sugar_driver::{
-    AdbDriver, DeviceDriver, DriverAccess, DriverError, InstanceInfo, MuMuInstallation,
-    MuMuIpcDriver, TimedDriver,
+    AdbDriver, DeviceDriver, DriverAccess, DriverError, InstanceInfo, LdInstallation, LdInstance,
+    MuMuInstallation, MuMuIpcDriver, TimedDriver,
 };
 use sugar_ocr_onnx::{LocalOcr, ModelConfig};
 use sugar_runner::{
@@ -47,11 +48,13 @@ use tokio::{
 
 use self::io::{EventSink, render_preview, save_capture};
 pub use self::io::{Preview, SavedDiagnostic};
+use self::model::InstanceIssue;
 use self::statistics::StatisticsStore;
 use crate::platform::{RunLimit, StopBasis};
 pub(crate) use incidents::Store as IncidentStore;
+pub(crate) use incidents::cleanup::{Cleanup, CleanupResult};
 pub use model::{
-    ConnectRequest, ConnectionMode, ControlAction, ControlRequest, DeviceSource, InstanceRow,
+    ConnectRequest, ConnectionMode, ControlAction, ControlRequest, DeviceSource, InstanceList,
     RuntimeEvent, RuntimeSnapshot, WatchdogPolicy,
 };
 pub(crate) use plan::preview as preview_plan;
@@ -61,13 +64,59 @@ use watchdog::RestartGame;
 const DRIVER_TIMEOUT: Duration = Duration::from_secs(5);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(8);
 const PREVIEW_INTERVAL: Duration = Duration::from_millis(334);
-static SESSION_INDEX: AtomicU64 = AtomicU64::new(0);
 
 pub struct RuntimeManager {
+    session_index: AtomicU64,
     review_mode: bool,
     session: Mutex<Option<Session>>,
     events: EventSink,
     statistics: Option<Arc<StatisticsStore>>,
+    manual_capture: Mutex<()>,
+    instance_list_id: AtomicU64,
+    mumu_listing: Mutex<Option<MuMuListing>>,
+    ld_listing: Mutex<Option<LdListing>>,
+}
+
+struct LdListing {
+    id: u64,
+    installation: LdInstallation,
+    instances: Vec<LdInstance>,
+}
+
+impl LdListing {
+    fn select(&self, list: Option<u64>, id: u32) -> Result<&LdInstance, String> {
+        if list != Some(self.id) {
+            return Err("雷电实例列表已变化，请刷新后重选。".into());
+        }
+        let instance = self
+            .instances
+            .iter()
+            .find(|row| row.id == id)
+            .ok_or("雷电实例已不存在，请重新刷新。")?;
+        if !instance.running {
+            return Err(if instance.pid.is_some() {
+                "雷电模拟器正在启动，请稍后刷新。".into()
+            } else {
+                "请先启动所选雷电实例，再刷新列表。".into()
+            });
+        }
+        Ok(instance)
+    }
+}
+
+struct MuMuListing {
+    id: u64,
+    installation: MuMuInstallation,
+    instances: Vec<InstanceInfo>,
+}
+
+impl MuMuListing {
+    fn select(&self, list: Option<u64>, instance: u32) -> Result<InstanceInfo, String> {
+        if list != Some(self.id) {
+            return Err("MuMu 实例列表已变化，请刷新后重选。".into());
+        }
+        select_instance(&self.instances, instance)
+    }
 }
 
 struct Session {
@@ -146,10 +195,12 @@ impl RuntimeManager {
         logs: PathBuf,
         platform: Arc<crate::platform::PlatformStore>,
         statistics_path: PathBuf,
+        push: Arc<push::PushPlus>,
     ) -> Self {
         let mut runtime =
             Self::for_mode(logs, std::env::var_os("SUGAR_DESKTOP_ACCEPTANCE").is_some());
         runtime.events = runtime.events.with_incidents(platform);
+        runtime.events.push = Some(push);
         runtime.statistics = Some(Arc::new(StatisticsStore::open(statistics_path)));
         runtime
     }
@@ -157,9 +208,14 @@ impl RuntimeManager {
     fn for_mode(logs: PathBuf, review_mode: bool) -> Self {
         Self {
             events: EventSink::new(logs),
+            session_index: AtomicU64::new(0),
             review_mode,
             session: Mutex::new(None),
             statistics: None,
+            manual_capture: Mutex::new(()),
+            instance_list_id: AtomicU64::new(0),
+            mumu_listing: Mutex::new(None),
+            ld_listing: Mutex::new(None),
         }
     }
 
@@ -188,15 +244,246 @@ impl RuntimeManager {
         self.events.clear_logs().await
     }
 
-    pub async fn list_instances(&self) -> Result<Vec<InstanceRow>, String> {
-        let Some(installation) = discover().await? else {
-            return Ok(Vec::new());
+    pub async fn clear_records(&self, store: IncidentStore, scope: Cleanup) -> CleanupResult {
+        // Snapshot before any await, including an in-flight connect holding session.
+        let requested = self.session_index.load(Ordering::Acquire);
+        let _manual = self.manual_capture.lock().await;
+        let mut result = self.events.clear_records(store, scope).await;
+        if scope.logs {
+            let active = self.session.lock().await;
+            if self.session_index.load(Ordering::Acquire) != requested {
+                result
+                    .failures
+                    .push("连接已切换，已保留运行及性能日志".into());
+                return result;
+            }
+            let display = active.as_ref().map(|s| s.display.clone());
+            let pending = self.events.enqueue_log_clear();
+            drop(active);
+            match pending.await {
+                Ok(n) => {
+                    result.removed_files += n;
+                    result.logs_cleared = true;
+                }
+                Err(e) => result.failures.push(e),
+            }
+            if result.logs_cleared
+                && let Some(display) = display
+            {
+                lock(&display).history = diagnostics::History::default();
+            }
+        }
+        result
+    }
+
+    pub async fn invalidate_mumu_listing(&self) {
+        *self.mumu_listing.lock().await = None;
+    }
+
+    pub async fn invalidate_ld_listing(&self) {
+        *self.ld_listing.lock().await = None;
+    }
+
+    pub async fn list_instances(&self, manual: Option<PathBuf>) -> Result<InstanceList, String> {
+        let mut listing = self
+            .mumu_listing
+            .try_lock()
+            .map_err(|_| "正在读取 MuMu 实例，请稍后重试。")?;
+        let previous = listing.take();
+        let id = self.instance_list_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let failed = |issue, install, source| {
+            self.log_mumu_failure(issue, install, source);
+            InstanceList {
+                list_id: id,
+                same_installation: false,
+                installation_key: None,
+                instances: Vec::new(),
+                issue: Some(issue),
+            }
         };
-        installation
+        let source = if std::env::var_os("SUGAR_MUMU_HOME").is_some() {
+            Some(sugar_driver::MuMuSource::Environment.label())
+        } else {
+            manual
+                .is_some()
+                .then_some(sugar_driver::MuMuSource::Manual.label())
+        };
+        let installation = match discover(manual).await {
+            Ok(installation) => installation,
+            Err(error) => return Ok(failed(InstanceIssue::discovery(error), None, source)),
+        };
+        let instances = match installation.instances(DRIVER_TIMEOUT).await {
+            Ok(instances) => instances,
+            Err(error) => {
+                return Ok(failed(
+                    InstanceIssue::query(error),
+                    Some(&installation),
+                    None,
+                ));
+            }
+        };
+        let result = InstanceList {
+            list_id: id,
+            same_installation: previous.is_some_and(|old| old.installation == installation),
+            installation_key: None,
+            instances: instances.iter().cloned().map(Into::into).collect(),
+            issue: None,
+        };
+        *listing = Some(MuMuListing {
+            id,
+            installation,
+            instances,
+        });
+        Ok(result)
+    }
+
+    pub async fn list_ld_instances(&self, manual: Option<PathBuf>) -> Result<InstanceList, String> {
+        let mut listing = self
+            .ld_listing
+            .try_lock()
+            .map_err(|_| "正在读取雷电实例，请稍后重试。")?;
+        let previous = listing.take();
+        let id = self.instance_list_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let failed = |issue| InstanceList {
+            list_id: id,
+            same_installation: false,
+            installation_key: None,
+            instances: Vec::new(),
+            issue: Some(issue),
+        };
+        let installation =
+            match tokio::task::spawn_blocking(move || LdInstallation::discover(manual.as_deref()))
+                .await
+            {
+                Ok(Ok(installation)) => installation,
+                Ok(Err(error)) => return Ok(failed(InstanceIssue::discovery(error))),
+                Err(_) => return Ok(failed(InstanceIssue::QueryFailed)),
+            };
+        let instances = match installation.instances(DRIVER_TIMEOUT).await {
+            Ok(instances) => instances,
+            Err(error) => return Ok(failed(InstanceIssue::query(error))),
+        };
+        let result = InstanceList {
+            list_id: id,
+            same_installation: previous.is_some_and(|old| old.installation == installation),
+            installation_key: Some(format!(
+                "{:x}",
+                Sha256::digest(installation.root().as_os_str().as_encoded_bytes())
+            )),
+            instances: instances
+                .iter()
+                .map(|instance| model::InstanceRow {
+                    id: instance.id,
+                    name: instance.name.clone(),
+                    running: instance.running,
+                    process_started: instance.pid.or(instance.backend_pid).is_some(),
+                    adb_port: None,
+                    adb_serial: None,
+                })
+                .collect(),
+            issue: None,
+        };
+        *listing = Some(LdListing {
+            id,
+            installation,
+            instances,
+        });
+        Ok(result)
+    }
+
+    async fn listed_ld_instance(
+        &self,
+        list: Option<u64>,
+        id: u32,
+    ) -> Result<(LdInstallation, LdInstance), String> {
+        let listing = self.ld_listing.lock().await;
+        let listing = listing.as_ref().ok_or("请先刷新雷电实例列表。")?;
+        let instance = listing.select(list, id)?;
+        let current = listing
+            .installation
             .instances(DRIVER_TIMEOUT)
             .await
-            .map(|instances| instances.into_iter().map(Into::into).collect())
-            .map_err(display_driver_error)
+            .map_err(display_ld_error)?;
+        if !current.contains(instance) {
+            return Err("所选雷电实例已变化，请重新刷新实例列表。".into());
+        }
+        Ok((listing.installation.clone(), instance.clone()))
+    }
+
+    fn log_mumu_failure(
+        &self,
+        issue: InstanceIssue,
+        installation: Option<&MuMuInstallation>,
+        source: Option<&'static str>,
+    ) {
+        self.events.emit(RuntimeEvent::new(
+            "error",
+            issue.message(),
+            json!({
+                "connection": "MuMu",
+                "source": installation.map(|install| install.source().label()).or(source),
+                "manager": installation.map(MuMuInstallation::manager_name),
+                "result": issue,
+            }),
+        ));
+    }
+
+    fn log_mumu_connection_failure(
+        &self,
+        installation: &MuMuInstallation,
+        detail: &'static str,
+        has_adb: bool,
+    ) {
+        self.events.emit(RuntimeEvent::new(
+            "error",
+            detail,
+            json!({
+                "connection": "MuMu",
+                "source": installation.source().label(),
+                "manager": installation.manager_name(),
+                "adbAvailable": has_adb,
+            }),
+        ));
+    }
+
+    async fn listed_instance(
+        &self,
+        list: Option<u64>,
+        id: u32,
+    ) -> Result<(MuMuInstallation, InstanceInfo), String> {
+        let listing = self.mumu_listing.lock().await;
+        let listing = listing.as_ref().ok_or("请先刷新 MuMu 实例列表。")?;
+        let instance = listing.select(list, id)?;
+        let installation = listing.installation.clone();
+        let current = installation.clone();
+        if !tokio::task::spawn_blocking(move || current.is_current())
+            .await
+            .unwrap_or(false)
+        {
+            self.log_mumu_connection_failure(
+                &installation,
+                "原 MuMu 安装已变化。",
+                instance.adb_serial().is_some(),
+            );
+            return Err("原 MuMu 安装已变化，请重新刷新实例列表。".into());
+        }
+        let instances = installation
+            .instances(DRIVER_TIMEOUT)
+            .await
+            .map_err(|error| {
+                let issue = InstanceIssue::query(error);
+                self.log_mumu_failure(issue, Some(&installation), None);
+                format!("{}请重新刷新实例列表。", issue.message())
+            })?;
+        if !instances.contains(&instance) {
+            self.events.emit(RuntimeEvent::new("error", "所选 MuMu 实例已变化。", json!({
+                "connection": "MuMu", "source": installation.source().label(),
+                "manager": installation.manager_name(), "result": "instanceChanged",
+                "instances": instances.len(), "running": instances.iter().filter(|item| item.running).count(),
+            })));
+            return Err("所选 MuMu 实例已变化，请重新刷新实例列表。".into());
+        }
+        Ok((installation, instance))
     }
 
     pub async fn connect(
@@ -227,36 +514,75 @@ impl RuntimeManager {
             .map(|path| PathBuf::from(path.trim()))
             .filter(|path| !path.as_os_str().is_empty())
             .unwrap_or_else(|| PathBuf::from("adb"));
+        let mut device_label = None;
         let session = match request.source {
             DeviceSource::Mumu => {
                 let id = request.instance_id.ok_or("请选择 MuMu 实例。")?;
-                let installation = discover().await?.ok_or("没有发现 MuMu 安装。")?;
-                let instance = select_instance(
-                    installation
-                        .instances(DRIVER_TIMEOUT)
-                        .await
-                        .map_err(display_driver_error)?,
-                    id,
-                )?;
+                let (installation, instance) =
+                    self.listed_instance(request.instance_list_id, id).await?;
                 let serial = instance.adb_serial();
-                if mode == ConnectionMode::InputEnabled && serial.is_none() {
+                let has_adb = serial.is_some();
+                if mode == ConnectionMode::InputEnabled && !has_adb {
+                    self.log_mumu_connection_failure(&installation, "未获取到 ADB 端口。", false);
                     return Err("当前 MuMu 实例没有可用的 ADB 端口，无法核实游戏前台。请检查模拟器的 ADB 设置。".into());
                 }
+                let ipc_failed = |_| {
+                    self.log_mumu_connection_failure(&installation, "MuMu 直连失败。", has_adb);
+                    "MuMu 直连失败，可尝试手动 ADB。".to_owned()
+                };
                 let mut driver =
                     MuMuIpcDriver::connect(&installation, &instance, access, DRIVER_TIMEOUT)
                         .await
-                        .map_err(display_driver_error)?;
+                        .map_err(ipc_failed)?;
                 let adb = bundled_mumu_adb(&installation, adb);
                 if mode == ConnectionMode::InputEnabled {
-                    driver = driver.with_adb(&adb).map_err(display_driver_error)?;
+                    driver = driver.with_adb(&adb).map_err(|error| {
+                        self.log_mumu_connection_failure(
+                            &installation,
+                            "MuMu ADB 连接配置无效。",
+                            has_adb,
+                        );
+                        display_driver_error(error)
+                    })?;
                 }
                 let watchdog = if formal || serial.is_some() {
                     watchdog
                 } else {
                     WatchdogPolicy::Pause
                 };
-                let restart = restart_for(mode, watchdog, adb, serial)?;
+                let restart = restart_for(
+                    mode,
+                    watchdog,
+                    serial.map(|serial| RestartGame::new(adb, serial)),
+                )?;
                 self.attach(driver, prepared, mode, Some(request.source), restart)
+                    .await
+                    .map_err(|_| {
+                        self.log_mumu_connection_failure(
+                            &installation,
+                            "MuMu 未返回画面。",
+                            has_adb,
+                        );
+                        "MuMu 直连未能获取画面，可尝试手动 ADB。".to_owned()
+                    })?
+            }
+            DeviceSource::LdPlayer => {
+                let id = request.instance_id.ok_or("请选择雷电实例。")?;
+                let (installation, instance) = self
+                    .listed_ld_instance(request.instance_list_id, id)
+                    .await?;
+                device_label = Some(if instance.name == "雷电模拟器" {
+                    format!("雷电模拟器（{}）", instance.id)
+                } else {
+                    format!("雷电模拟器 · {}（{}）", instance.name, instance.id)
+                });
+                let binding = installation
+                    .bind_adb(&instance, &adb, access, DRIVER_TIMEOUT)
+                    .await
+                    .map_err(display_ld_error)?;
+                let driver = binding.driver(access).map_err(display_ld_error)?;
+                let recovery = restart_for(mode, watchdog, Some(RestartGame::ldplayer(binding)))?;
+                self.attach(driver, prepared, mode, Some(request.source), recovery)
                     .await?
             }
             DeviceSource::Adb => {
@@ -270,10 +596,21 @@ impl RuntimeManager {
                 // Keep the user's serial and working platform-tools. A portable
                 // install need not have an adb command on PATH.
                 let adb = if needs_local_adb(&adb, &serial, std::env::var_os("PATH").as_deref()) {
-                    tokio::task::spawn_blocking(MuMuInstallation::local_adb)
-                        .await
-                        .map_err(|error| error.to_string())?
-                        .unwrap_or(adb)
+                    let emulator_serial = is_local_emulator_serial(&serial);
+                    tokio::task::spawn_blocking(move || {
+                        if !emulator_serial
+                            && let Some(adb) =
+                                MuMuInstallation::local_adb(request.mumu_home.as_deref())
+                        {
+                            return Some(adb);
+                        }
+                        LdInstallation::discover(request.ld_home.as_deref())
+                            .ok()?
+                            .adb()
+                    })
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .unwrap_or(adb)
                 } else {
                     adb
                 };
@@ -284,13 +621,18 @@ impl RuntimeManager {
                     }
                 }
                 .map_err(display_driver_error)?;
-                let restart = restart_for(mode, watchdog, adb, Some(serial))?;
+                let restart = restart_for(mode, watchdog, Some(RestartGame::new(adb, serial)))?;
                 self.attach(driver, prepared, mode, Some(request.source), restart)
                     .await?
             }
         };
-        let snapshot = lock(&session.display).snapshot.clone();
+        let snapshot = {
+            let mut display = lock(&session.display);
+            display.snapshot.device_label = device_label;
+            display.snapshot.clone()
+        };
         *active = Some(session);
+        self.session_index.fetch_add(1, Ordering::Release);
         Ok(snapshot)
     }
 
@@ -322,7 +664,7 @@ impl RuntimeManager {
             "{}-{}-{}",
             clock.session_start_unix_us(),
             std::process::id(),
-            SESSION_INDEX.fetch_add(1, Ordering::Relaxed)
+            self.session_index.load(Ordering::Relaxed)
         );
         let events = self.events.clone().for_session(session_id.clone());
         let started = Instant::now();
@@ -475,6 +817,41 @@ impl RuntimeManager {
         snapshot
     }
 
+    pub async fn clear_statistics(&self) -> Result<(), String> {
+        let mut active = self.session.lock().await;
+        let store = self.statistics.clone().ok_or("统计服务不可用")?;
+        let display = active.as_ref().map(|s| s.display.clone());
+        let runner = match active.as_mut().map(|s| &mut s.worker) {
+            Some(Worker::Runner {
+                control, status, ..
+            }) => {
+                if status.borrow().state != RunState::Idle {
+                    return Err("请先停止任务，再清空统计。".into());
+                }
+                let permit = control
+                    .try_reserve()
+                    .map_err(|_| "运行会话忙或已关闭，请稍后重试。")?;
+                Some((permit, status))
+            }
+            _ => None,
+        };
+        let empty = tokio::task::spawn_blocking(move || store.clear())
+            .await
+            .map_err(|e| e.to_string())??;
+        if let Some((permit, status)) = runner {
+            let generation = empty.generation();
+            permit.send(Control::ClearStatistics(Box::new(empty)));
+            await_status(status, |s| s.statistics.generation() == generation).await?;
+            let cleared = status.borrow().clone();
+            if let Some(display) = display {
+                lock(&display).snapshot.use_runner(&cleared);
+            }
+        } else if let Some(display) = display {
+            lock(&display).snapshot.statistics = empty;
+        }
+        Ok(())
+    }
+
     pub async fn statistics_page(
         &self,
         offset: usize,
@@ -522,6 +899,7 @@ impl RuntimeManager {
     }
 
     pub async fn save_diagnostics(&self, directory: PathBuf) -> Result<SavedDiagnostic, String> {
+        let _manual = self.manual_capture.lock().await;
         let requested_at_us = model::epoch_us();
         let (display, events, runner) = {
             let sessions = self.session.lock().await;
@@ -637,7 +1015,7 @@ impl RuntimeManager {
             // settings match Start. Never infer the task from the last report.
             let settings = tokio::task::spawn_blocking(move || {
                 let (latest, limit) = match local {
-                    Some((local, limit)) => (local.active(&assets)?, limit),
+                    Some((local, limit)) => local.active_for_start(&assets, limit)?,
                     None => (old, previous_limit),
                 };
                 let mut profile = compile_profile(&assets, &latest)?;
@@ -665,6 +1043,7 @@ impl RuntimeManager {
                     StartError::Unavailable => "运行会话当前不可用。",
                     StartError::NotIdle => "当前状态不允许开始运行。",
                 })?;
+            let cultivation_profile = plan::CultivationProfileView::from_settings(&settings);
             if let Some(saved) = session.start_settings.as_mut() {
                 saved.active = settings;
                 // Stand-alone combat clears its own farm goals and limits.
@@ -673,6 +1052,7 @@ impl RuntimeManager {
             }
             let mut display = lock(&session.display);
             display.snapshot.use_runner(&status.borrow());
+            display.snapshot.cultivation_profile = Some(cultivation_profile);
             display.snapshot.engine_mode = Some(format!("{:?}", config.engine.mode));
             display.snapshot.capture_cadence = Some(format!("{:?}", config.engine.performance));
             display.snapshot.delay_multiplier = Some(config.engine.delay_multiplier);
@@ -790,10 +1170,55 @@ fn display_driver_error(error: DriverError) -> String {
             "无法启动 ADB。请在设置中选择模拟器目录下的 adb.exe，再重新连接。".into()
         }
         DriverError::DeadlineExceeded => "设备响应超时。".into(),
+        DriverError::InvalidFrame("adb screencap requires 1280×720 or 720×1280") => {
+            "画面尺寸不受支持，请将模拟器调整为 1280×720 或 720×1280，再重新连接。".into()
+        }
         DriverError::InvalidFrame(reason) => format!("画面无效 {reason}"),
+        DriverError::BackendUnavailable("LDPlayer connection changed" | "LDPlayer ADB offline") => {
+            display_ld_error(error)
+        }
         DriverError::BackendUnavailable(reason) => format!("设备不可用 {reason}"),
         other => format!("设备连接失败 {other:?}"),
     }
+}
+
+fn display_ld_error(error: DriverError) -> String {
+    match error {
+        DriverError::BackendUnavailable("LDPlayer installation") => {
+            "未找到雷电模拟器，请指定安装目录。"
+        }
+        DriverError::BackendUnavailable("LDPlayer installation directory") => {
+            "雷电安装目录无效，请重新选择。"
+        }
+        DriverError::BackendUnavailable("LDPlayer manager") => {
+            "未找到雷电管理工具，请检查安装目录。"
+        }
+        DriverError::BackendUnavailable("multiple LDPlayer installations") => {
+            "发现多个雷电安装，请指定要使用的安装目录。"
+        }
+        DriverError::BackendUnavailable(
+            "LDPlayer ADB ownership conflict" | "LDPlayer connection changed",
+        ) => "无法确认所选雷电实例对应的设备，请刷新后重新选择。",
+        DriverError::BackendUnavailable("LDPlayer adb.exe") => {
+            "未找到雷电的 ADB，请检查安装或指定可用的 ADB。"
+        }
+        DriverError::BackendUnavailable("LDPlayer incompatible ADB server") => {
+            "当前 ADB 服务与所选工具版本不兼容，请选择匹配的 ADB。"
+        }
+        DriverError::BackendUnavailable("LDPlayer ADB offline" | "LDPlayer local ADB server") => {
+            "所选雷电实例的本地 ADB 尚不可用，请检查模拟器设置或等待安卓启动。"
+        }
+        DriverError::DeadlineExceeded => "雷电响应超时，请刷新实例后重试。",
+        DriverError::BackendUnavailable("LDPlayer requires Windows") => "雷电连接仅支持 Windows。",
+        DriverError::Transport("invalid LDPlayer instance list") => {
+            "雷电返回了无法读取的实例列表，请检查模拟器版本。"
+        }
+        DriverError::Transport("LDPlayer instance query failed") => {
+            "无法读取雷电实例，请刷新重试。"
+        }
+        other => return display_driver_error(other),
+    }
+    .into()
 }
 
 fn requested_access(request: &ConnectRequest, review_mode: bool) -> Result<DriverAccess, String> {
@@ -807,13 +1232,13 @@ fn requested_access(request: &ConnectRequest, review_mode: bool) -> Result<Drive
     }
 }
 
-fn select_instance(instances: Vec<InstanceInfo>, id: u32) -> Result<InstanceInfo, String> {
+fn select_instance(instances: &[InstanceInfo], id: u32) -> Result<InstanceInfo, String> {
     let instance = instances
-        .into_iter()
+        .iter()
         .find(|instance| instance.id == id)
-        .ok_or("实例已不存在。")?;
+        .ok_or("实例已不存在，请重新刷新实例列表。")?;
     if instance.running {
-        Ok(instance)
+        Ok(instance.clone())
     } else {
         Err("选定实例尚未运行。".into())
     }
@@ -821,12 +1246,23 @@ fn select_instance(instances: Vec<InstanceInfo>, id: u32) -> Result<InstanceInfo
 
 fn needs_local_adb(adb: &std::path::Path, serial: &str, path: Option<&std::ffi::OsStr>) -> bool {
     adb == std::path::Path::new("adb")
-        && serial
-            .parse::<std::net::SocketAddr>()
-            .is_ok_and(|addr| addr.ip().is_loopback() && addr.port() != 0)
+        && (is_local_emulator_serial(serial)
+            || serial
+                .parse::<std::net::SocketAddr>()
+                .is_ok_and(|addr| addr.ip().is_loopback() && addr.port() != 0))
         && !path.is_some_and(|paths| {
             std::env::split_paths(paths).any(|dir| dir.join("adb.exe").is_file())
         })
+}
+
+fn is_local_emulator_serial(serial: &str) -> bool {
+    serial.strip_prefix("emulator-").is_some_and(|port| {
+        !port.starts_with('0')
+            && port.bytes().all(|byte| byte.is_ascii_digit())
+            && port
+                .parse::<u16>()
+                .is_ok_and(|number| number >= 5554 && number % 2 == 0)
+    })
 }
 
 fn bundled_mumu_adb(installation: &MuMuInstallation, configured: PathBuf) -> PathBuf {
@@ -839,8 +1275,7 @@ fn bundled_mumu_adb(installation: &MuMuInstallation, configured: PathBuf) -> Pat
 fn restart_for(
     mode: ConnectionMode,
     policy: WatchdogPolicy,
-    adb: PathBuf,
-    serial: Option<String>,
+    target: Option<RestartGame>,
 ) -> Result<SessionRecovery, String> {
     if mode != ConnectionMode::InputEnabled {
         return Ok(SessionRecovery::Pause);
@@ -849,24 +1284,21 @@ fn restart_for(
         WatchdogPolicy::Pause => Ok(SessionRecovery::Pause),
         WatchdogPolicy::RestartRound { protect_qualified } => Ok(SessionRecovery::RestartRound {
             protect_qualified,
-            fallback: serial.map(|serial| RestartGame::new(adb, serial)),
+            fallback: target,
         }),
         WatchdogPolicy::AdbRestart => {
-            let serial = serial.ok_or("所选实例没有 ADB 序列号，无法配置自动重启。")?;
-            Ok(SessionRecovery::RestartGame(RestartGame::new(adb, serial)))
+            let target = target.ok_or("所选实例没有 ADB 序列号，无法配置自动重启。")?;
+            Ok(SessionRecovery::RestartGame(target))
         }
     }
 }
 
-async fn discover() -> Result<Option<MuMuInstallation>, String> {
-    match tokio::task::spawn_blocking(MuMuInstallation::discover)
-        .await
-        .map_err(|error| error.to_string())?
-    {
-        Ok(installation) => Ok(Some(installation)),
-        Err(DriverError::BackendUnavailable(_)) => Ok(None),
-        Err(error) => Err(display_driver_error(error)),
-    }
+async fn discover(manual: Option<PathBuf>) -> Result<MuMuInstallation, DriverError> {
+    tokio::task::spawn_blocking(move || {
+        MuMuInstallation::discover_with_preference(manual.as_deref())
+    })
+    .await
+    .map_err(|_| DriverError::Transport("MuMu discovery task failed"))?
 }
 
 fn prepare(
@@ -902,11 +1334,28 @@ fn prepare(
 
 fn configure_task(
     mut profile: RunConfiguration,
-    battle: CombatConfig,
+    mut battle: CombatConfig,
     limit: RunLimit,
 ) -> Result<RunConfiguration, String> {
+    match battle.mode {
+        TaskMode::Farm => {
+            battle.strategy = Strategy::Auto;
+            battle.auto_end_turn = false;
+        }
+        TaskMode::Assist => return Err("智能辅助暂未开放。".into()),
+        TaskMode::Sortie => return Err("独立出击暂未开放，请使用普通刷档。".into()),
+        TaskMode::Current if battle.strategy == Strategy::Yuki => {
+            return Err("本场友纪出牌暂未开放。".into());
+        }
+        _ => {}
+    }
     profile.set_combat(battle)?;
     if battle.mode == TaskMode::Farm {
+        if profile.rules.entry.auto_character.is_some()
+            && profile.rules.entry.formation_slot.is_none()
+        {
+            return Err("请打开「编辑编队」，登记培养角色在游戏中的位置，再开始刷取。".into());
+        }
         limit.apply(&mut profile.rules, &profile.goals)?;
     }
     Ok(profile)
@@ -1099,6 +1548,7 @@ async fn monitor_runner(
     let mut samples = collection::Sampler::default();
     let mut collection_changes = events.collection_changes();
     let mut refresh = collection::IdleRefresh::new(control);
+    let mut notices = push::Notices::default();
     let mut observed = statistics_store.as_ref().map(|store| store.snapshot());
     let mut retry = statistics_store
         .as_ref()
@@ -1146,6 +1596,7 @@ async fn monitor_runner(
                     Ok(()) => {
                         let (archive, sample) = {
                             let state = statuses.borrow_and_update();
+                            notices.observe(&state, &events);
                             refresh.observed(&state);
                             let sample = match (&state.diagnosis, &state.latest_image) {
                                 (Some(diagnosis), Some(image)) => {
@@ -1262,7 +1713,18 @@ async fn monitor_runner(
 }
 
 fn plan_control(view: &RunStatus, request: &ControlRequest) -> Result<Control, String> {
+    let choose = view.state == RunState::Paused
+        && view.pause == Some(sugar_core::PauseReason::FormationPosition);
     match request.action {
+        ControlAction::CultivateTop if choose => {
+            Ok(Control::ResumeWithPosition(sugar_core::GoalActor::Top))
+        }
+        ControlAction::CultivateMiddle if choose => {
+            Ok(Control::ResumeWithPosition(sugar_core::GoalActor::Middle))
+        }
+        ControlAction::CultivateBottom if choose => {
+            Ok(Control::ResumeWithPosition(sugar_core::GoalActor::Bottom))
+        }
         ControlAction::Start if view.state == RunState::Idle => Ok(Control::Start),
         ControlAction::Pause if view.state == RunState::Running => Ok(Control::Pause),
         ControlAction::Resume if view.state == RunState::Paused => Ok(Control::Resume),

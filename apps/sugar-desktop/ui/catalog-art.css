@@ -1,0 +1,29 @@
+.catalog-avatar, .catalog-gear-icon {
+  position: relative;
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  overflow: hidden;
+  vertical-align: middle;
+  border-radius: 5px;
+}
+.catalog-avatar { width: 34px; height: 34px; background: var(--accent-surface); font-weight: 650; }
+.catalog-avatar .catalog-portrait { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.catalog-gear-icon { width: 28px; height: 28px; background: #d7d4ca; }
+.catalog-gear-icon.mythic { background: #60538a; }
+.catalog-gear-icon.legend { background: #89682f; }
+.catalog-gear-icon.rare { background: #3d6994; }
+.catalog-gear-background { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.catalog-gear-art { z-index: 1; width: 82%; height: 82%; object-fit: contain; }
+.catalog-entry { display: inline-flex; align-items: center; gap: 6px; min-width: 0; overflow-wrap: anywhere; }
+.catalog-rarity { flex: none; color: var(--muted); }
+.catalog-summary { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 3px 6px; min-width: 0; }
+.catalog-summary .catalog-gear-icon { width: 22px; height: 22px; }
+.info-avatar .catalog-avatar { width: 24px; height: 24px; margin-inline-end: 5px; }
+.formation-portraits { display: inline-flex; gap: 4px; margin-right: 8px; vertical-align: middle; }
+.formation-portraits .catalog-avatar { width: 26px; height: 26px; }
+.formation-member-name { display: grid; justify-items: center; gap: 4px; }
+.formation-member-name .catalog-avatar { width: clamp(40px, 12vw, 64px); height: clamp(40px, 12vw, 64px); }
+.formation-option { display: flex; align-items: center; gap: 6px; text-align: left; }
+.formation-option .catalog-avatar { width: 36px; height: 36px; }
+.equipment-option .catalog-entry { vertical-align: middle; }

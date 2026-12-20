@@ -377,15 +377,8 @@ impl SeasonPlugin for S1 {
                 .extend(copies.into_iter().chain(tunnels));
         } else {
             route.event.outside.extend(copies.last().copied());
-            if let Some(stage) = &route.event.stage {
-                let order = rules.event.preferred.entry(stage.clone()).or_default();
-                if order.is_empty() {
-                    order.extend(
-                        tunnels
-                            .into_iter()
-                            .map(|ordinal| route.event.options[ordinal - 1].key.clone()),
-                    );
-                }
+            if route.event.stage.is_some() {
+                route.event.suggested.extend(tunnels);
             }
         }
     }

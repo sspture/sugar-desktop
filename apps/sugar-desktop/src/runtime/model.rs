@@ -14,10 +14,10 @@ use sugar_core::{
     ActionTag, DeliveryReport, EngineStep, GoalLedger, PageId, PauseReason, ReceiptEvidence,
     Recovery, WaitReason,
 };
-use sugar_driver::InstanceInfo;
+use sugar_driver::{DriverError, InstanceInfo};
 use sugar_runner::{Diagnosis, InputRejection, RunEvent, RunState, RunStatus, SceneTransition};
 
-use super::plan::{GoalRow, PlanView, goal_rows};
+use super::plan::{CultivationProfileView, GoalRow, PlanView, goal_rows};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -31,6 +31,7 @@ pub enum ConnectionMode {
 #[serde(rename_all = "camelCase")]
 pub enum DeviceSource {
     Mumu,
+    LdPlayer,
     Adb,
 }
 
@@ -42,8 +43,13 @@ pub struct ConnectRequest {
     #[serde(default)]
     pub mode: ConnectionMode,
     pub instance_id: Option<u32>,
+    pub instance_list_id: Option<u64>,
     pub adb_serial: Option<String>,
     pub adb_path: Option<String>,
+    #[serde(skip)]
+    pub(crate) mumu_home: Option<std::path::PathBuf>,
+    #[serde(skip)]
+    pub(crate) ld_home: Option<std::path::PathBuf>,
     #[serde(default)]
     pub approved: bool,
 }
@@ -61,6 +67,9 @@ pub enum ControlAction {
     Start,
     Pause,
     Resume,
+    CultivateTop,
+    CultivateMiddle,
+    CultivateBottom,
     Stop,
 }
 
@@ -70,6 +79,9 @@ impl ControlAction {
             Self::Start => "开始运行",
             Self::Pause => "暂停运行",
             Self::Resume => "继续运行",
+            Self::CultivateTop => "本次培养上位并继续",
+            Self::CultivateMiddle => "本次培养中位并继续",
+            Self::CultivateBottom => "本次培养下位并继续",
             Self::Stop => "停止运行",
         }
     }
@@ -89,8 +101,78 @@ pub struct InstanceRow {
     pub id: u32,
     pub name: String,
     pub running: bool,
+    pub process_started: bool,
     pub adb_port: Option<u16>,
     pub adb_serial: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstanceList {
+    pub list_id: u64,
+    pub same_installation: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub installation_key: Option<String>,
+    pub instances: Vec<InstanceRow>,
+    pub issue: Option<InstanceIssue>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum InstanceIssue {
+    MissingInstallation,
+    InvalidDirectory,
+    MissingManager,
+    AmbiguousInstallation,
+    QueryFailed,
+    Timeout,
+    UnsupportedResponse,
+}
+
+impl InstanceIssue {
+    pub(super) fn discovery(error: DriverError) -> Self {
+        match error {
+            DriverError::BackendUnavailable("MuMu installation" | "LDPlayer installation") => {
+                Self::MissingInstallation
+            }
+            DriverError::BackendUnavailable(
+                "MuMu installation directory" | "LDPlayer installation directory",
+            ) => Self::InvalidDirectory,
+            DriverError::BackendUnavailable("mumu-cli.exe" | "LDPlayer manager") => {
+                Self::MissingManager
+            }
+            DriverError::BackendUnavailable(
+                "multiple MuMu installations" | "multiple LDPlayer installations",
+            ) => Self::AmbiguousInstallation,
+            _ => Self::QueryFailed,
+        }
+    }
+
+    pub(super) fn query(error: DriverError) -> Self {
+        match error {
+            DriverError::DeadlineExceeded => Self::Timeout,
+            DriverError::Transport(
+                "invalid MuMu instance JSON"
+                | "invalid MuMu instance ID"
+                | "mismatched MuMu instance ID"
+                | "duplicate MuMu instance ID"
+                | "invalid LDPlayer instance list",
+            ) => Self::UnsupportedResponse,
+            _ => Self::QueryFailed,
+        }
+    }
+
+    pub(super) fn message(self) -> &'static str {
+        match self {
+            Self::MissingInstallation => "未找到 MuMu，请选择安装目录。",
+            Self::InvalidDirectory => "MuMu 安装目录已失效，请重新选择或恢复自动查找。",
+            Self::MissingManager => "未找到 MuMu 管理工具，请检查安装目录。",
+            Self::AmbiguousInstallation => "发现多个 MuMu 安装，请指定要使用的安装目录。",
+            Self::QueryFailed => "无法读取 MuMu 实例，请重试。",
+            Self::Timeout => "MuMu 响应超时，请稍后刷新。",
+            Self::UnsupportedResponse => "无法读取当前 MuMu 版本的实例信息。",
+        }
+    }
 }
 
 impl From<InstanceInfo> for InstanceRow {
@@ -100,6 +182,7 @@ impl From<InstanceInfo> for InstanceRow {
             id: info.id,
             name: info.name,
             running: info.running,
+            process_started: info.process_started,
             adb_port: info.adb_port,
             adb_serial,
         }
@@ -278,6 +361,10 @@ pub struct RuntimeEventDecision {
     review: Option<RuntimeEventReview>,
     #[serde(rename = "recoveryReason", skip_serializing_if = "Option::is_none")]
     recovery_reason: Option<&'static str>,
+    #[serde(rename = "declarationReason", skip_serializing_if = "Option::is_none")]
+    declaration_reason: Option<String>,
+    #[serde(rename = "declarationStage", skip_serializing_if = "Option::is_none")]
+    declaration_stage: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -297,6 +384,8 @@ pub struct RuntimeEventChoice {
     label: Option<String>,
     confirming: bool,
     fallback: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
 }
 
 impl From<&EventDecision> for RuntimeEventDecision {
@@ -313,11 +402,27 @@ impl From<&EventDecision> for RuntimeEventDecision {
             name: event.name.clone(),
             status,
             recovery_reason: event.recovery_reason,
+            declaration_reason: event.declaration_reason.clone(),
+            declaration_stage: event
+                .declaration_stage
+                .as_ref()
+                .map(|stage| stage.as_str().to_owned()),
             choice: event.choice.as_ref().map(|choice| RuntimeEventChoice {
                 ordinal: choice.ordinal,
                 label: choice.label.clone(),
                 confirming: choice.confirming,
                 fallback: choice.fallback,
+                reason: match choice.preference_rank {
+                    Some(1) => Some("玩家指定"),
+                    Some(2) => Some("首选不可用，选择第二优先项"),
+                    Some(_) => Some("前序偏好不可用，选择下一优先项"),
+                    None if choice.preference_conflict => {
+                        Some("画面无法区分分支，玩家偏好不同，采用默认选项")
+                    }
+                    None if choice.consensus => Some("各可能分支选择一致"),
+                    None if choice.verified_default => Some("默认策略"),
+                    None => None,
+                },
             }),
             review: event.text_review.as_ref().map(|review| RuntimeEventReview {
                 title: review.title.clone(),
@@ -557,6 +662,7 @@ pub struct RuntimeSnapshot {
     pub resource_sha256: Option<String>,
     pub mode: Option<ConnectionMode>,
     pub driver_source: Option<DeviceSource>,
+    pub device_label: Option<String>,
     pub ocr_backend: Option<&'static str>,
     pub engine_mode: Option<String>,
     pub capture_cadence: Option<String>,
@@ -572,7 +678,12 @@ pub struct RuntimeSnapshot {
     pub consecutive_limit: u16,
     pub qualified_saves: u16,
     pub qualified_limit: u16,
+    pub continue_after_goal: bool,
+    pub elapsed_ms: Option<u64>,
+    pub round_elapsed_ms: Option<u64>,
     pub plan: Option<PlanView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cultivation_profile: Option<CultivationProfileView>,
     #[serde(skip)]
     pub(super) goal_source: Option<Arc<GoalLedger>>,
     #[serde(skip)]
@@ -581,6 +692,7 @@ pub struct RuntimeSnapshot {
     pub quotas: Quotas,
     pub goals: Vec<GoalRow>,
     pub pause: Option<&'static str>,
+    pub choose_cultivation: bool,
     pub pending: Vec<PendingReceipt>,
     pub ocr_available: bool,
     pub preview_sequence: Option<u64>,
@@ -611,6 +723,7 @@ impl Default for RuntimeSnapshot {
             resource_sha256: None,
             mode: None,
             driver_source: None,
+            device_label: None,
             ocr_backend: None,
             engine_mode: None,
             capture_cadence: None,
@@ -625,13 +738,18 @@ impl Default for RuntimeSnapshot {
             consecutive_limit: 0,
             qualified_saves: 0,
             qualified_limit: 0,
+            continue_after_goal: false,
+            elapsed_ms: None,
+            round_elapsed_ms: None,
             plan: None,
+            cultivation_profile: None,
             goal_source: None,
             statistics: sugar_runner::StatisticsSnapshot::default(),
             checkpoint: 0.0,
             quotas: Quotas::default(),
             goals: Vec::new(),
             pause: None,
+            choose_cultivation: false,
             pending: Vec::new(),
             ocr_available: false,
             preview_sequence: None,
@@ -733,6 +851,9 @@ impl RuntimeSnapshot {
         self.consecutive_limit = status.consecutive_limit;
         self.qualified_saves = status.qualified_saves;
         self.qualified_limit = status.qualified_limit;
+        self.continue_after_goal = status.continue_after_goal;
+        self.elapsed_ms = status.statistics.elapsed_ms;
+        self.round_elapsed_ms = status.statistics.round_elapsed_ms;
         self.plan = Some(PlanView::from_live(&status.plan, &status.ledger));
         self.statistics.clone_from(&status.statistics);
         self.checkpoint = status.checkpoint;
@@ -748,7 +869,16 @@ impl RuntimeSnapshot {
             self.goals = goal_rows(&status.ledger);
             self.goal_source = Some(Arc::clone(&status.ledger));
         }
+        self.choose_cultivation = status.state == RunState::Paused
+            && status.pause == Some(PauseReason::FormationPosition);
         self.pause = match status.pause {
+            Some(PauseReason::BattleTakeover)
+                if status.battle.as_ref().is_some_and(|report| {
+                    report.reason == sugar_core::combat::GAME_AUTO_UNAVAILABLE
+                }) =>
+            {
+                Some(sugar_core::combat::GAME_AUTO_UNAVAILABLE)
+            }
             Some(PauseReason::RunComplete)
                 if status.qualified_limit > 0
                     && status.qualified_saves >= status.qualified_limit =>
@@ -784,7 +914,8 @@ pub(super) fn pause_label(reason: PauseReason) -> &'static str {
         PauseReason::UnknownInDebug => "调试画面未识别",
         PauseReason::StalledInDebug => "调试流程超时",
         PauseReason::ActionNeedsUser => "需要人工确认",
-        PauseReason::CodexSlotBlocked(reason) => reason,
+        PauseReason::FormationPosition => "未能从职业图标确认局内培养位",
+        PauseReason::CodexSlotBlocked(reason) | PauseReason::FormationBlocked(reason) => reason,
         PauseReason::RecoveryExhausted => "恢复次数已用尽",
         PauseReason::QualifiedStall => "本局已达标，卡住时已暂停保护。请手动处理后继续。",
         PauseReason::QualifiedCollapse => {
@@ -813,7 +944,7 @@ fn transition_name(transition: Option<SceneTransition>) -> Option<&'static str> 
 }
 
 pub(super) fn page_name(page: PageId) -> &'static str {
-    const NAMES: [&str; 75] = [
+    const NAMES: [&str; 76] = [
         "加载",
         "确认弹窗",
         "网络提示",
@@ -889,6 +1020,7 @@ pub(super) fn page_name(page: PageId) -> &'static str {
         "隧道地图",
         "展开地图",
         "独立出击",
+        "主战员详情",
     ];
     NAMES[usize::from(page.raw() - 1)]
 }

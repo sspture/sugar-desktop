@@ -110,6 +110,70 @@ fn f04_memory_gray_frame_is_not_exhaustion_and_real_zero_still_exits() {
 }
 
 #[test]
+fn last_memory_refresh_keeps_old_titles_provisional_in_every_slot() {
+    let (goals, board) = f04_board();
+    let page = PageId::MemoryOffer;
+    for slot in 0..3 {
+        let mut state = PowerState::default();
+        let mut view = board.clone();
+        let candidate = &mut view.candidates[slot];
+        candidate.refresh_remaining = Some(1);
+        candidate.refresh_available = Some(true);
+        candidate.refresh_exhausted = false;
+        assert_eq!(f04_tap(&mut state, &goals, &view, page, 0), None);
+        assert_eq!(
+            f04_tap(&mut state, &goals, &view, page, 1500).unwrap().0,
+            ActionTag::MemoryRefresh
+        );
+        view.candidates[slot].refresh_remaining = Some(0);
+        view.candidates[slot].refresh_available = Some(false);
+        view.candidates[slot].refresh_exhausted = true;
+        for at in [2500, 3500, 3750] {
+            assert_eq!(f04_tap(&mut state, &goals, &view, page, at), None);
+            assert!(!state.memory_target_exhausted());
+        }
+        view.candidates[slot].title = Some("王国".into());
+        view.candidates[slot].recommended = Some(true);
+        let actions: Vec<_> = [4000, 4250]
+            .into_iter()
+            .filter_map(|at| f04_tap(&mut state, &goals, &view, page, at))
+            .collect();
+        assert_eq!(
+            actions,
+            [(
+                ActionTag::SelectCard,
+                LogicalPoint::new([324, 646, 968][slot], 311)
+            )]
+        );
+        assert!(!state.memory_target_exhausted());
+    }
+}
+
+#[test]
+fn several_unread_memories_continue_after_review_without_proving_a_miss() {
+    let (goals, board) = f04_board();
+    let page = PageId::MemoryOffer;
+    for slots in [&[0, 2][..], &[1, 2], &[0, 1, 2]] {
+        let mut state = PowerState::default();
+        let mut view = board.clone();
+        for &slot in slots {
+            view.candidates[slot].title = None;
+        }
+        for at in [0, 1000, 3999] {
+            assert_eq!(f04_tap(&mut state, &goals, &view, page, at), None);
+        }
+        assert_eq!(
+            f04_tap(&mut state, &goals, &view, page, 4000),
+            Some((
+                ActionTag::SelectCard,
+                LogicalPoint::new([324, 646, 968][slots[0]], 311)
+            ))
+        );
+        assert!(!state.memory_target_exhausted());
+    }
+}
+
+#[test]
 fn s51_unread_target_cannot_be_replaced_by_a_neighbor_or_refreshed_away() {
     for ready in [false, true] {
         let (goals, mut view) = f04_board();
@@ -182,14 +246,139 @@ fn s5_last_unread_card_uses_its_own_count_and_never_declares_a_miss() {
         last.refresh_exhausted = remaining == Some(0);
         last.recommended = Some(preset);
         let page = PageId::MemoryOffer;
-        for t in [0, 1000, 3999] {
+        for t in [0, 999] {
             assert_eq!(f04_tap(&mut state, &goals, &view, page, t), None);
         }
-        let (tag, point) = f04_tap(&mut state, &goals, &view, page, 4100).unwrap();
+        if !preset {
+            for t in [1000, 3999] {
+                assert_eq!(f04_tap(&mut state, &goals, &view, page, t), None);
+            }
+        }
+        let (tag, point) = f04_tap(
+            &mut state,
+            &goals,
+            &view,
+            page,
+            if preset { 1000 } else { 4100 },
+        )
+        .unwrap();
         assert_eq!((tag, point.0[0]), expected);
         assert!(!state.memory_target_exhausted());
         assert!(goals.wants(GoalKind::Memory, None));
     }
+}
+
+#[test]
+fn unique_unread_memory_preset_stays_behind_refresh_animation_but_ahead_of_retry() {
+    let page = PageId::MemoryOffer;
+    for slot in 0..3 {
+        let (goals, mut view) = f04_board();
+        let mut state = PowerState::default();
+        view.candidates[0].refresh_available = Some(true);
+        view.candidates[0].refresh_remaining = Some(2);
+        view.candidates[0].refresh_exhausted = false;
+        f04_tap(&mut state, &goals, &view, page, 0);
+        assert_eq!(
+            f04_tap(&mut state, &goals, &view, page, 1000).unwrap().0,
+            ActionTag::MemoryRefresh
+        );
+        view.candidates[slot].title = None;
+        view.candidates[slot].recommended = Some(true);
+        assert_eq!(f04_tap(&mut state, &goals, &view, page, 2799), None);
+        assert_eq!(
+            f04_tap(&mut state, &goals, &view, page, 2800),
+            Some((
+                ActionTag::SelectCard,
+                LogicalPoint::new([324, 646, 968][slot], 311)
+            ))
+        );
+        assert!(!state.memory_target_exhausted());
+    }
+}
+
+#[test]
+fn unread_memory_preset_requires_ready_cards_and_known_unmarked_neighbors() {
+    let page = PageId::MemoryOffer;
+    for (ready, neighbor) in [
+        (Some(false), Some(false)),
+        (None, Some(false)),
+        (Some(true), None),
+    ] {
+        let (goals, mut view) = f04_board();
+        let mut state = PowerState::default();
+        view.cards_ready = ready;
+        view.candidates[1].title = None;
+        view.candidates[1].recommended = Some(true);
+        view.candidates[2].recommended = neighbor;
+        f04_tap(&mut state, &goals, &view, page, 0);
+        assert_eq!(f04_tap(&mut state, &goals, &view, page, 1000), None);
+    }
+}
+
+#[test]
+fn unread_memory_preset_checks_recovered_title_before_confirming() {
+    let page = PageId::MemoryOffer;
+    for conflict in [false, true] {
+        let (goals, mut view) = f04_board();
+        let mut state = PowerState::default();
+        view.candidates[0].title = None;
+        view.candidates[0].recommended = Some(true);
+        f04_tap(&mut state, &goals, &view, page, 0);
+        assert_eq!(
+            f04_tap(&mut state, &goals, &view, page, 1000),
+            Some((ActionTag::SelectCard, LogicalPoint::new(324, 311)))
+        );
+        assert!(state.take_memory_assignment().is_none());
+        view.confirmation_ready = Some(true);
+        view.selected_center = Some(324);
+        view.candidates[0].title = Some(if conflict { "约定" } else { "王国" }.into());
+        view.candidates[1].title = Some("王国".into());
+        if conflict {
+            assert_eq!(
+                f04_tap(&mut state, &goals, &view, page, 1500),
+                Some((ActionTag::SelectCard, LogicalPoint::new(646, 311)))
+            );
+            assert!(state.take_memory_assignment().is_none());
+        } else {
+            assert_eq!(
+                f04_tap(&mut state, &goals, &view, page, 1500).unwrap().0,
+                ActionTag::MemoryConfirm
+            );
+            assert_eq!(
+                state.take_memory_assignment().unwrap().title,
+                Some("王国".into())
+            );
+        }
+    }
+}
+
+#[test]
+fn submitted_memory_preset_does_not_reselect_when_a_neighbor_becomes_readable() {
+    let page = PageId::MemoryOffer;
+    let (goals, mut view) = f04_board();
+    let mut state = PowerState::default();
+    view.candidates[0].title = None;
+    view.candidates[0].recommended = Some(true);
+    f04_tap(&mut state, &goals, &view, page, 0);
+    assert_eq!(
+        f04_tap(&mut state, &goals, &view, page, 1000).unwrap().0,
+        ActionTag::SelectCard
+    );
+    view.confirmation_ready = Some(true);
+    view.selected_center = Some(324);
+    assert_eq!(
+        f04_tap(&mut state, &goals, &view, page, 1500).unwrap().0,
+        ActionTag::MemoryConfirm
+    );
+    view.candidates[1].title = Some("王国".into());
+    assert_ne!(
+        f04_tap(&mut state, &goals, &view, page, 2000).map(|(action, _)| action),
+        Some(ActionTag::SelectCard)
+    );
+    assert_eq!(
+        state.take_memory_assignment().unwrap().title,
+        Some("王国".into())
+    );
 }
 
 #[test]
@@ -271,13 +460,18 @@ fn s51_unread_refreshable_slots_never_imply_exhaustion() {
         row.refresh_remaining = Some(1);
         row.refresh_exhausted = false;
     }
-    for at in [0, 1000, 4500, 8000, 180_500] {
+    for at in [0, 1000, 3999] {
         assert_eq!(
             f04_tap(&mut state, &goals, &view, PageId::MemoryOffer, at),
             None
         );
         assert!(!state.memory_target_exhausted());
     }
+    assert_eq!(
+        f04_tap(&mut state, &goals, &view, PageId::MemoryOffer, 4000),
+        Some((ActionTag::SelectCard, LogicalPoint::new(646, 311)))
+    );
+    assert!(!state.memory_target_exhausted());
 }
 
 #[test]

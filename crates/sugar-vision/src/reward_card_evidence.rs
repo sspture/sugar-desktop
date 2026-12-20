@@ -353,7 +353,10 @@ impl Recognizer<'_> {
                 out.confirm_ready = flash::confirm(pixels);
                 out.flash_exit_visible =
                     (page == FlashList).then(|| exit_visible(pixels)).flatten();
-                out.skip_ready = skip_ready(pixels, false);
+                out.skip_ready = match skip_ready(pixels, false) {
+                    Some(false) if page == Removal => removal_cancel_ready(pixels),
+                    other => other,
+                };
             }
             CopyList => {
                 out.confirm_ready = flash::confirm(pixels);
@@ -484,10 +487,10 @@ impl Recognizer<'_> {
                             | "卡牌闪光结果"
                     )
                 {
-                    out.readback.copy_notice = copy_notice(pixels, assets);
-                    if out.readback.copy_notice
-                        && let Some(ocr) = ocr
-                    {
+                    let generic_receipt = copy_notice(pixels, assets);
+                    out.readback.confirmed_copy = copied_card_title(pixels);
+                    out.readback.copy_notice = out.readback.confirmed_copy || generic_receipt;
+                    if generic_receipt && let Some(ocr) = ocr {
                         out.readback.notice_name =
                             taboo_title(pixels, ocr, rect(565, 142, 215, 37), false);
                     }
@@ -590,6 +593,30 @@ fn skip_ready(pixels: Pixels<'_>, right: bool) -> Option<bool> {
         rect(808, 645, 220, 50)
     };
     pixels.crop(area)?;
+    exit_button_samples(pixels, samples)
+}
+
+fn removal_cancel_ready(pixels: Pixels<'_>) -> Option<bool> {
+    // The shop uses an X icon and 取消 in the same footer as the event skip.
+    exit_button_samples(
+        pixels,
+        &[
+            (814, 650, true),
+            (1009, 650, true),
+            (814, 689, true),
+            (1009, 689, true),
+            (830, 670, true),
+            (826, 660, false),
+            (843, 660, false),
+            (826, 678, false),
+            (843, 678, false),
+            (968, 666, false),
+            (1012, 670, true),
+        ],
+    )
+}
+
+fn exit_button_samples(pixels: Pixels<'_>, samples: &[(i32, i32, bool)]) -> Option<bool> {
     for &(x, y, light) in samples {
         let color = pixels.absolute(x, y)?;
         if if light {
@@ -955,12 +982,14 @@ fn gold_pin_shape(pixels: Pixels<'_>, x: i32, y: i32) -> bool {
             >= 11
 }
 
+fn is_white_title_ink(color: [u8; 3]) -> bool {
+    let low = color.into_iter().min().unwrap();
+    let high = color.into_iter().max().unwrap();
+    low >= 210 && high - low < 35
+}
+
 fn white_title(pixels: Pixels<'_>, area: Rect) -> Option<Glyph> {
-    Glyph::sample(pixels, area, |color| {
-        let low = color.into_iter().min().unwrap();
-        let high = color.into_iter().max().unwrap();
-        low >= 210 && high - low < 35
-    })
+    Glyph::sample(pixels, area, is_white_title_ink)
 }
 
 fn matches_shape(sample: &Glyph, model: &Glyph, threshold: f64) -> bool {
@@ -1008,6 +1037,41 @@ fn copy_notice(pixels: Pixels<'_>, assets: &Assets) -> bool {
             };
             matches_shape(&sample, &glyph, 0.92)
         })
+}
+
+fn copied_card_title(pixels: Pixels<'_>) -> bool {
+    // 「已复制卡牌」 uses a wider title than the generic reward receipt.
+    // Sample every second pixel to keep the fixed title template small.
+    const WIDTH: usize = 78;
+    const ROWS: [u128; 16] = [
+        0x00000000000000000000,
+        0x00000000000000000000,
+        0x000301000a0001004040,
+        0x000103ff0b0801f843f8,
+        0x00010400130801804248,
+        0x00010b06120801005bf8,
+        0x010103021fc801804248,
+        0x01ff020202083ffe4248,
+        0x010103fe0208010040c0,
+        0x010000801fc801004920,
+        0x010001fe124801e04920,
+        0x010047841240010c4bfc,
+        0x01004058124001004820,
+        0x01ffc1fc12c201000820,
+        0x00000c00020600000820,
+        0x00000000000000000000,
+    ];
+    static MODEL: std::sync::LazyLock<Glyph> = std::sync::LazyLock::new(|| {
+        Glyph::from_mask(WIDTH, ROWS.len(), |x, y| {
+            ROWS[y] >> (WIDTH - 1 - x) & 1 != 0
+        })
+    });
+    let sample = Glyph::from_mask(WIDTH, ROWS.len(), |x, y| {
+        pixels
+            .absolute(563 + 2 * x as i32, 66 + 2 * y as i32)
+            .is_some_and(is_white_title_ink)
+    });
+    matches_shape(&sample, &MODEL, 0.92)
 }
 
 fn memory_limit(pixels: Pixels<'_>, dy: i32) -> bool {

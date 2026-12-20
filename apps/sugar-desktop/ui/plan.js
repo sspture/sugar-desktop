@@ -19,37 +19,54 @@ export function goalProgress(groups, required) {
   return { done, text: `${required ? "必达" : "优先完成"} ${done}/${total}` };
 }
 
-function summarize(goals, live) {
+export function requiredProgress(goals) {
   const required = goals.filter((g) => g.required);
-  const confirmed = required.filter((g) => g.remaining === 0).length;
-  if (live && !required.length && goals.length) return goalProgress(goals, false).text;
-  if (!required.length) return goals.length ? "只有优先目标" : "无指定目标";
-  if (!live) return `必达 ${required.length} 项 · 优先 ${goals.length - required.length} 项`;
-  if (required.some((g) => g.remaining == null)) return "必达进度待核实";
-  return confirmed === required.length ? "必达已齐" : `必达 ${confirmed} / ${required.length} 项`;
+  const total = required.length;
+  if (required.some((g) => g.remaining == null)) return { text: "必达进度待核实", total, done: null };
+  const done = required.filter((g) => g.remaining === 0).length;
+  return { total, done, text: done === total ? "必达已齐" : `必达 ${done} / ${total} 项` };
 }
 
-export function renderGoals(goals = [], container, live = true) {
-  const key = JSON.stringify([goals, live]);
+export function renderGoals(goals = [], container, live = true, art, graduation = false) {
+  const key = JSON.stringify([goals, live, graduation]);
   if (rendered.get(container) === key) return;
   rendered.set(container, key);
   const rows = goals.map((g) => {
     const row = document.createElement("li");
     const tag = g.required ? "必达" : "优先";
     const name = label(g.label, "goal-label");
-    if (g.owned && live) name.append(label(`已穿戴 · ${g.owned}`, "goal-owned"));
+    if (art && g.equipment?.length) {
+      const worn = graduation && live && g.remaining === 0
+        && g.equipment.find(item => item.id === g.wornEquipmentId);
+      if (graduation) {
+        row.classList.add("gear-goal");
+        name.replaceChildren(...(worn ? [worn] : g.equipment).map(item => art.equipment(item.slot, item, true)));
+      } else {
+        name.replaceChildren(art.equipmentSummary(g.equipment, " / "));
+      }
+    }
+    if (g.owned && live && !graduation) name.append(label(`已穿戴 · ${g.owned}`, "goal-owned"));
     const type = label(g.category || "目标", "goal-category");
     const priority = label(tag, "goal-priority");
     if (g.required) priority.classList.add("required");
-    const count = !live ? `× ${g.total}` : g.remaining == null ? "待核实"
+    const completed = live && g.remaining === 0;
+    const gear = graduation && g.equipment?.length;
+    const count = !live ? (graduation && g.total === 1 ? "待获取" : `× ${g.total}`)
+      : g.remaining == null ? "待核实"
       : g.unavailable && g.remaining > 0 ? "当前不可获取"
-      : g.remaining === 0 ? (g.total > 1 ? `已齐 ${g.total}` : "已获取")
-      : `${g.acquired} / ${g.total}`;
+      : completed ? (gear && g.owned ? "已穿戴" : g.total > 1 ? `已齐 ${g.total}` : "已获取")
+      : gear ? "待获取" : `${g.acquired} / ${g.total}`;
     const result = label(count, "goal-values");
     result.classList.toggle("goal-done", live && g.remaining === 0);
     result.title = !live ? `本轮目标数量 ${g.total}` : g.remaining == null
       ? "暂时没有可靠的到账信息" : `已获取 ${g.acquired} · 剩余 ${g.remaining}`;
-    row.append(priority, type, name, result);
+    if (graduation) {
+      if (!g.required) name.append(priority);
+      if (!gear) name.append(type);
+      row.append(name, result);
+    } else {
+      row.append(priority, type, name, result);
+    }
     return row;
   });
   if (!rows.length) {
@@ -67,20 +84,40 @@ export function planTitle(plan) {
   return [plan.season, plan.map].filter(Boolean).join(" · ");
 }
 
-function stopText(view, prefs, live) {
-  if (live) {
-    if (view.qualifiedLimit) return `本次达标留档 ${view.qualifiedSaves} / ${view.qualifiedLimit} 份`;
-    const streak = view.consecutiveLimit ? ` · 连续通关 ${view.consecutiveRounds} / ${view.consecutiveLimit} 轮` : "";
-    if (!view.goals.some((g) => g.required)) return `无必达门槛${streak}`;
-    return `本次达标留档 ${view.qualifiedSaves ?? 0} 份${streak}`;
-  }
+export function plannedStopText(view, prefs) {
+  if (!view?.plan) return "";
   const n = prefs?.complete_rounds || 0;
   if (!n) return !view.continueAfterGoal && view.goals.some((g) => g.required)
     ? "达标后停止" : "不限轮数";
   if (!view.plan.fullFlow) return "请先切换到完整通关，或更换停止条件";
   if (prefs?.stop_basis !== "qualified_saves") return `连续通关 ${n} 轮后停止`;
   if (!view.goals.some((g) => g.required)) return "请先指定必达目标，或更换停止条件";
-  return `本次留到 ${n} 份达标存档后停止`;
+  return `达标留档 ${n} 份后停止`;
+}
+
+function countedStop(label, count, total, unit) {
+  return {
+    text: count == null ? `${label}待核实` : `${label} ${count}/${total} ${unit}`,
+    count,
+    total,
+  };
+}
+
+export function stopDisplay(run, draft, prefs, task, required) {
+  if (task?.mode === "assist") return { text: "" };
+  if (task?.mode === "sortie") {
+    const total = task.roundLimit;
+    return run ? countedStop("出击结算", run.battle?.sorties, total, "次")
+      : { text: `结算 ${total} 次后停止` };
+  }
+  if (!run) return { text: plannedStopText(draft, prefs) };
+  if (run.qualifiedLimit) return countedStop("达标留档", run.qualifiedSaves, run.qualifiedLimit, "份");
+  if (run.consecutiveLimit) return countedStop("连续通关", run.consecutiveRounds, run.consecutiveLimit, "轮");
+  if (run.continueAfterGoal === false && run.plan?.fullFlow && required.total) {
+    const goal = required.done == null ? "本轮必达待核实" : `本轮必达 ${required.done}/${required.total}`;
+    return { text: "达标后停止", miniText: `${goal} · 达标后停止`, count: required.done, total: required.total };
+  }
+  return { text: "不限轮数" };
 }
 
 function storageText(view) {
@@ -89,7 +126,7 @@ function storageText(view) {
   return view.saveCleared ? "未达标也保存，单独统计" : "必达目标齐了就保存";
 }
 
-export function bindPlan({ invoke, changePage, errorText }) {
+export function bindPlan({ invoke, openStopSettings, errorText, art }) {
   let draft = null;
   let generation = 0;
   let priorKey = "";
@@ -100,7 +137,7 @@ export function bindPlan({ invoke, changePage, errorText }) {
     if (node.textContent !== value) node.textContent = value;
   };
 
-  function render(snapshot, prefs, task) {
+  function render(snapshot, task) {
     const live = ["paused", "running"].includes(snapshot?.state);
     const battle = live ? snapshot.battle : null;
     const config = battle?.config ?? task;
@@ -108,14 +145,15 @@ export function bindPlan({ invoke, changePage, errorText }) {
     const view = live ? snapshot : draft;
     const plan = view?.plan;
     const goals = view?.goals || [];
-    const key = JSON.stringify([live, plan, goals, view?.quotas, view?.qualifiedSaves, view?.qualifiedLimit,
-      view?.consecutiveRounds, view?.consecutiveLimit, view?.continueAfterGoal, view?.saveCleared,
-      prefs?.stop_basis, prefs?.complete_rounds, error, config, battle?.sorties, battle?.wins]);
+    const key = JSON.stringify([live, plan, goals, view?.saveCleared, error, config, battle?.sorties, battle?.wins]);
     if (priorKey === key) return;
     priorKey = key;
+    const bar = byId("goals-bar");
+    bar.hidden = true;
     byId("page-console").classList.toggle("is-planning", !live && !!plan);
     byId("route-panel").hidden = !!standalone;
     byId("adjust-plan").hidden = live;
+    byId("plan-keep-row").closest("dl").hidden = live || !!standalone || !plan;
     update("adjust-plan", standalone ? "调整入口" : "调整目标");
     if (standalone) {
       const sortie = config.mode === "sortie";
@@ -136,22 +174,28 @@ export function bindPlan({ invoke, changePage, errorText }) {
       update("plan-next", detail);
       update("plan-reason", sortie ? "选路沿用常规路线权重" : "");
       byId("plan-upgrades").hidden = true;
-      byId("plan-keep-row").hidden = true;
-      byId("plan-limit").closest("dl").hidden = true;
       return;
     }
-    byId("plan-limit").closest("dl").hidden = false;
     update("decision-title", live ? "当前决策" : "留档计划");
-    update("goals-title", live ? "目标进度" : "目标清单");
-    update("goal-summary", plan ? summarize(goals, live) : "");
-    renderGoals(goals, byId("goals"), live);
+    const required = requiredProgress(goals);
+    update("goals-title", required.total ? "毕业目标" : "目标清单");
+    const optionalSummary = live ? goalProgress(goals, false).text : goals.length ? "只有优先目标" : "";
+    update("goal-summary", !plan ? "" : !required.total ? optionalSummary
+      : !live ? `必达 ${required.total} 项`
+      : required.done == null ? "进度待核实" : `已完成 ${required.done}/${required.total}`);
+    if (live && required.total && required.done != null) {
+      bar.max = required.total;
+      bar.value = required.done;
+      bar.hidden = false;
+    }
+    renderGoals(goals, byId("goals"), live, art, true);
     panel.hidden = !plan;
     if (!plan) {
       if (!live) update("decision-value", error || "正在读取运行参数…");
       return;
     }
     update("plan-focus", plan.focus);
-    update("plan-context", live ? planTitle(plan) : `目标角色 · ${plan.actor}`);
+    update("plan-context", "");
     update("plan-next", plan.next);
     update("plan-reason", plan.reason);
     const upgrades = byId("plan-upgrades");
@@ -161,10 +205,7 @@ export function bindPlan({ invoke, changePage, errorText }) {
       row.textContent = `${upgrade.slot} · 已有${upgrade.current}，可换${upgrade.target}`;
       return row;
     }));
-    byId("plan-keep-row").hidden = live;
     if (!live) update("plan-keep", storageText(view));
-    update("plan-limit-label", live ? "进度" : "停止");
-    update("plan-limit", stopText(view, prefs, live));
   }
 
   async function refresh(draw) {
@@ -181,10 +222,6 @@ export function bindPlan({ invoke, changePage, errorText }) {
     }
     draw();
   }
-  byId("adjust-plan").addEventListener("click", () => changePage("settings"));
-  byId("plan-limit").addEventListener("click", () => {
-    changePage("resources");
-    byId("stop-basis").focus();
-  });
+  byId("plan-limit").addEventListener("click", openStopSettings);
   return { render, refresh, preview: () => draft };
 }

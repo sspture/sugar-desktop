@@ -14,7 +14,8 @@ use sugar_core::{
     notice::NoticeDecision,
     round::RoundObservation,
     route_events::{
-        EventEvidence, EventIdentity, EventReviewIssue, EventStageId, EventTitle, SelectionProof,
+        EventDecisionChoice, EventEvidence, EventIdentity, EventOptionId, EventReviewIssue,
+        EventStageId, EventTextReview, EventTitle, SelectionProof,
     },
     route_shop::{REFRESH as SHOP_REFRESH, RefreshPrice},
     seasons::Season,
@@ -65,11 +66,20 @@ pub(crate) struct IncidentObservation<'a> {
     pub image: &'a RgbaFrame,
     pub diagnosis: &'a Arc<Diagnosis>,
     pub rules: &'a RoundObservation,
-    /// Set only by the decision that actually chose a fallback option.
-    pub fallback_ordinal: Option<usize>,
+    pub event_choice: Option<&'a EventDecisionChoice>,
 }
 
 impl IncidentObservation<'_> {
+    fn fallback_ordinal(&self) -> Option<usize> {
+        self.event_choice
+            .filter(|choice| choice.fallback)
+            .map(|choice| choice.ordinal)
+    }
+
+    fn event_consensus(&self) -> bool {
+        self.event_choice.is_some_and(|choice| choice.consensus)
+    }
+
     fn shot(&self) -> IncidentFrame {
         IncidentFrame {
             image: self.image.clone(),
@@ -165,6 +175,7 @@ struct Fallback {
     ordinal: Option<usize>,
     event_stage: Option<EventStageId>,
     event_board: Option<BoardFingerprint>,
+    readable_options: Vec<EventOptionId>,
 }
 
 struct SentFallback {
@@ -203,24 +214,43 @@ impl Fallback {
                     }
                 }
                 if fields.is_empty() {
-                    review.issue?;
+                    let issue = review.issue?;
+                    if issue == EventReviewIssue::AmbiguousOrder && view.event_consensus() {
+                        return None;
+                    }
                     fields.push("选项与事件目录的对应关系".into());
                 }
+                let fallback_ordinal = view.fallback_ordinal();
+                let readable = match event.catalog_candidates.as_slice() {
+                    [candidate] if review.issue == Some(EventReviewIssue::IncompleteOptions) => {
+                        Some(candidate)
+                    }
+                    _ => None,
+                };
                 Some(Self {
                     key: format!(
                         "{:?}:ocrFallback:event:{:016x}",
                         view.season,
                         event_scene(event)
                     ),
-                    reason: if view.fallback_ordinal.is_some() {
+                    reason: if fallback_ordinal.is_some() {
                         "事件选项未完整核实，已按备用顺序推进"
                     } else {
                         "事件文字未读全，已用其他依据推进"
                     },
                     fields,
-                    ordinal: view.fallback_ordinal,
-                    event_stage: event.stage.clone(),
+                    ordinal: fallback_ordinal,
+                    event_stage: event
+                        .stage
+                        .clone()
+                        .or_else(|| readable.map(|c| c.stage.clone())),
                     event_board: event.board,
+                    readable_options: readable
+                        .into_iter()
+                        .flat_map(|candidate| &candidate.options)
+                        .filter(|option| !option.key.as_str().is_empty())
+                        .map(|option| option.key.clone())
+                        .collect(),
                 })
             }
             (PageId::Notice | PageId::ItemReceipt, ActionTag::CloseNotice)
@@ -239,6 +269,7 @@ impl Fallback {
                     ordinal: None,
                     event_stage: None,
                     event_board: None,
+                    readable_options: Vec::new(),
                 })
             }
             _ => None,
@@ -317,10 +348,11 @@ enum EventSample {
     MissedText,
     ConflictingRecognition,
     OptionVariant,
+    PreferenceConflict,
 }
 
 impl EventSample {
-    fn read(event: &EventEvidence) -> Option<Self> {
+    fn read(event: &EventEvidence, consensus: bool) -> Option<Self> {
         if event.selected == SelectionProof::Selected
             || event.title == EventTitle::Collapsed
             || event.title_folded
@@ -336,8 +368,10 @@ impl EventSample {
             {
                 Some(Self::MissedText)
             }
+            Some(EventReviewIssue::AmbiguousOrder) if consensus => None,
             _ if event.option_variant || review.issue.is_some() && !review.options.is_empty() => {
-                Some(Self::OptionVariant)
+                (review.issue.is_some() || !known_event_option_group(event, review))
+                    .then_some(Self::OptionVariant)
             }
             _ => None,
         }
@@ -348,8 +382,68 @@ impl EventSample {
             Self::MissedText => ("missedText", "事件文字漏读"),
             Self::ConflictingRecognition => ("conflictingRecognition", "事件疑似误认"),
             Self::OptionVariant => ("optionVariant", "事件选项变体"),
+            Self::PreferenceConflict => (
+                "preferenceConflict",
+                "画面无法区分分支，玩家偏好不同，采用默认选项",
+            ),
         }
     }
+}
+
+// These groups explain absent catalog options for diagnostic sampling only.
+fn known_event_option_group(event: &EventEvidence, review: &EventTextReview) -> bool {
+    let Some(stage) = event.stage.as_ref().map(EventStageId::as_str) else {
+        return false;
+    };
+    let count = review.options.len();
+    if event.identity != EventIdentity::Verified
+        || event.partial
+        || review.title.as_deref().is_none_or(str::is_empty)
+        || !(2..=3).contains(&count)
+        || event.options.len() != count
+    {
+        return false;
+    }
+
+    let mut numbers = [0; 3];
+    let numbers = &mut numbers[..count];
+    for (number, (option, label)) in numbers
+        .iter_mut()
+        .zip(event.options.iter().zip(&review.options))
+    {
+        if option.available.is_none() || label.as_deref().is_none_or(str::is_empty) {
+            return false;
+        }
+        let Some(id) = option
+            .key
+            .as_str()
+            .strip_prefix(stage)
+            .and_then(|suffix| suffix.strip_prefix("_s"))
+            .filter(|suffix| matches!(suffix.as_bytes().first(), Some(b'1'..=b'9')))
+            .and_then(|suffix| suffix.parse::<u8>().ok())
+        else {
+            return false;
+        };
+        *number = id;
+    }
+    numbers.sort_unstable();
+    if numbers.windows(2).any(|pair| pair[0] == pair[1]) {
+        return false;
+    }
+
+    matches!(
+        (stage, &*numbers),
+        ("uk_sys_s02_01a", [1 | 2 | 4..=8, 1 | 2 | 4..=8, 9..=16])
+            | ("uk_300_s02_13b-1", [1..=5, 6, 7])
+            | ("uk_402_s01_12a", [1..=3, 4, 5])
+            | ("uk_904_s01_07b", [1, 2 | 3, 4])
+            | ("uk_401_s01_10a" | "uk_401_s01_12d", [1..=4, 1..=4, 1..=4])
+            | (
+                "uk_evt_s02_03a-1" | "uk_evt_s02_03b-1" | "uk_evt_s02_03c-1" | "uk_evt_s02_03d-1",
+                [1..=7, 1..=7, 1..=7]
+            )
+            | ("uk_905_s02_14b", [2, 5] | [1, 3, 4])
+    )
 }
 
 #[derive(Default)]
@@ -410,26 +504,28 @@ impl EventSamples {
             return None;
         }
         let sequence = view.diagnosis.frame.sequence;
-        let Some(pending) = self.pending.as_ref().filter(|pending| pending.key == key) else {
-            self.pending = Some(PendingEventSample {
-                key,
-                at_ms: view.now_ms,
-                sequence,
-            });
-            return None;
-        };
-        // Give the engine's short OCR recheck a chance to resolve into one
-        // before/after record, instead of archiving the same board twice.
-        let stable_ms = if view.diagnosis.ocr_available
-            && event.identity != EventIdentity::Verified
-            && matches!(view.step, EngineStep::Wait(_) | EngineStep::Recover(_))
-        {
-            EVENT_GRACE_MS
-        } else {
-            EVENT_SAMPLE_STABLE_MS
-        };
-        if sequence <= pending.sequence || view.now_ms.saturating_sub(pending.at_ms) < stable_ms {
-            return None;
+        if kind != EventSample::PreferenceConflict {
+            let Some(pending) = self.pending.as_ref().filter(|pending| pending.key == key) else {
+                self.pending = Some(PendingEventSample {
+                    key,
+                    at_ms: view.now_ms,
+                    sequence,
+                });
+                return None;
+            };
+            // Give the engine's OCR recheck one chance before archiving the board.
+            let stable_ms = if view.diagnosis.ocr_available
+                && event.identity != EventIdentity::Verified
+                && matches!(view.step, EngineStep::Wait(_) | EngineStep::Recover(_))
+            {
+                EVENT_GRACE_MS
+            } else {
+                EVENT_SAMPLE_STABLE_MS
+            };
+            if sequence <= pending.sequence || view.now_ms.saturating_sub(pending.at_ms) < stable_ms
+            {
+                return None;
+            }
         }
         self.pending = None;
         self.seen.insert(key);
@@ -440,7 +536,7 @@ impl EventSamples {
             EngineStep::Act(intent) if intent.action == ActionTag::EventChoice => {
                 ("selecting", "选择时采样", ":selecting")
             }
-            _ => ("waiting", "仍在等待", ""),
+            _ => ("waiting", "识别时采样", ""),
         };
         Some(DiagnosticIncident {
             key: format!(
@@ -457,7 +553,7 @@ impl EventSamples {
                 "stage": event.stage.as_ref().map(|stage| stage.as_str()),
                 "issue": review.and_then(|read| read.issue).map(|issue| format!("{issue:?}")),
                 "options": review.map(|read| &read.options),
-                "selectedPosition": event.selected_ordinal,
+                "selectedPosition": view.event_choice.map(|choice| choice.ordinal).or(event.selected_ordinal),
                 "selectionProof": format!("{:?}", event.selected),
             }),
         })
@@ -627,8 +723,7 @@ impl IncidentTrace {
         let episode = self.episode.as_mut()?;
         episode.left_round |= episode.requested_round_restart && evacuated;
         let frame = view.diagnosis.frame;
-        let receipt =
-            view.confirmed && frame.is_complete() && matches!(view.step, EngineStep::Collected(_));
+        let receipt = confirmed_receipt(view.confirmed, frame, view.step);
         if escaping
             || !(confirmed_business_frame(view) || receipt)
             || frame.sequence <= episode.failure.sequence
@@ -870,7 +965,11 @@ impl IncidentTrace {
                 || event.title == EventTitle::Collapsed
                 || event.selected == SelectionProof::Selected
                 || !(changed(event.stage.as_ref(), pending.cause.event_stage.as_ref())
-                    || changed(event.board, pending.cause.event_board))
+                    || changed(event.board, pending.cause.event_board)
+                    || event.board.is_some()
+                        && pending.cause.readable_options.iter().any(|prior| {
+                            !event.options.iter().any(|current| current.key == *prior)
+                        }))
             {
                 return None;
             }
@@ -906,13 +1005,21 @@ impl IncidentTrace {
             EngineStep::Act(intent) => Fallback::detect(&view, intent.action),
             _ => None,
         };
-        let training = (frame.page == PageId::Event
-            && self.fallback.is_none()
-            && fallback.is_none()
-            && view.fallback_ordinal.is_none()
-            && !matches!(view.step, EngineStep::HoldForUser(_)))
-        .then(|| EventSample::read(&view.rules.route.event))
-        .flatten();
+        let preference_conflict = matches!(view.step, EngineStep::Act(intent) if intent.action == ActionTag::EventChoice)
+            && view
+                .event_choice
+                .is_some_and(|choice| choice.preference_conflict);
+        let training = if preference_conflict {
+            Some(EventSample::PreferenceConflict)
+        } else {
+            (frame.page == PageId::Event
+                && self.fallback.is_none()
+                && fallback.is_none()
+                && view.fallback_ordinal().is_none()
+                && !matches!(view.step, EngineStep::HoldForUser(_)))
+            .then(|| EventSample::read(&view.rules.route.event, view.event_consensus()))
+            .flatten()
+        };
         let sample = if let Some(kind) = training {
             self.event_samples.observe(&view, kind)
         } else {
@@ -1005,6 +1112,9 @@ impl IncidentTrace {
                 PauseReason::UnknownInDebug => "unrecognized",
                 PauseReason::StalledInDebug => "stalled",
                 PauseReason::ActionNeedsUser => "actionNeedsUser",
+                PauseReason::FormationPosition | PauseReason::FormationBlocked(_) => {
+                    "formationBlocked"
+                }
                 PauseReason::CodexSlotBlocked(_) => "codexSlotBlocked",
                 PauseReason::RecoveryExhausted => "recoveryExhausted",
                 PauseReason::QualifiedStall => "qualifiedStall",
@@ -1231,9 +1341,11 @@ impl IncidentTrace {
 }
 
 fn confirmed_business_frame(view: &IncidentObservation<'_>) -> bool {
-    let frame = view.diagnosis.frame;
-    view.confirmed
-        && frame.is_complete()
+    view.confirmed && business_frame(view.diagnosis.frame)
+}
+
+pub(crate) fn business_frame(frame: FrameSnapshot) -> bool {
+    frame.is_complete()
         && !is_interrupt_page(frame.page)
         && !matches!(frame.page, PageId::Login | PageId::Escape)
         && !frame.flags.network_retry
@@ -1241,7 +1353,11 @@ fn confirmed_business_frame(view: &IncidentObservation<'_>) -> bool {
         && !frame.flags.startup_season_observation
 }
 
-fn verified_event_board(event: &EventEvidence) -> Option<BoardFingerprint> {
+pub(crate) fn confirmed_receipt(confirmed: bool, frame: FrameSnapshot, step: &EngineStep) -> bool {
+    confirmed && frame.is_complete() && matches!(step, EngineStep::Collected(_))
+}
+
+pub(crate) fn verified_event_board(event: &EventEvidence) -> Option<BoardFingerprint> {
     if event.identity == EventIdentity::Verified && !event.partial {
         event.board
     } else {

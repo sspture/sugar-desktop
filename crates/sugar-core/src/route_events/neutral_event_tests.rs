@@ -175,6 +175,38 @@ fn ordinary_board() -> EventEvidence {
     }
 }
 
+#[test]
+fn scene_fragment_retries_once_then_releases_the_option_board() {
+    let mut events = RouteEvents::default();
+    let point = LogicalPoint::new(796, 302);
+    let board = ordinary_board();
+    let timeout = ActionTag::EventBadge.policy().timeout_ms;
+    let decide = |events: &mut RouteEvents, index, time, badge: Option<LogicalPoint>| {
+        let ctx = frame(PageId::Event, index, time);
+        events.observe_transition(&ctx, &board);
+        events.scene_bonus(&ctx, &board, badge.map(EventBonus::Fragment))
+    };
+    for (index, time, badge, expected) in [
+        (1, 500, Some(point), Some(ActionTag::EventBadge)),
+        (2, 750, Some(point), None),
+        (3, 500 + timeout, Some(point), Some(ActionTag::EventBadge)),
+        (4, 750 + timeout, Some(point), None),
+    ] {
+        let decision = decide(&mut events, index, time, badge).unwrap();
+        match expected {
+            Some(tag) => assert!(matches!(decision, RuleDecision::Offer(ref spec)
+                if spec.tag() == tag && *spec.input_command() == InputCommand::Tap(point))),
+            None => assert_eq!(decision, RuleDecision::Idle),
+        }
+    }
+    assert_eq!(decide(&mut events, 5, 500 + timeout * 2, Some(point)), None);
+    assert_eq!(decide(&mut events, 6, 750 + timeout * 2, None), None);
+    assert_eq!(
+        decide(&mut events, 7, 1000 + timeout * 2, Some(point)),
+        None
+    );
+}
+
 fn raised(board: &EventEvidence, ordinal: usize) -> EventEvidence {
     EventEvidence {
         selected: SelectionProof::Selected,
@@ -365,6 +397,240 @@ fn unraised_return_does_not_replace_a_target_or_confirm_another_slot() {
     }
     assert!(state.rejected.is_empty());
     assert_eq!(state.selected.as_ref().unwrap().ordinal, 3);
+}
+
+#[test]
+fn saved_preference_overrides_a_recommendation_only_on_its_own_stage() {
+    let mut board = ordinary_board();
+    board.fixed = Some(1);
+    board.options.swap(1, 2);
+    let preferred = board.options[1].key.clone();
+    let cfg = EventConfig {
+        enabled: true,
+        smart: true,
+        preferred: BTreeMap::from([("stage".into(), vec![preferred])]),
+        ..Default::default()
+    };
+    let mut events = RouteEvents::default();
+    let choose = frame(PageId::Event, 1, 1000);
+    assert!(matches!(
+        events.decide(&choose, &cfg, &board),
+        RuleDecision::Offer(action)
+            if action.input_command() == &InputCommand::Tap([640, 575].into())
+    ));
+    let confirm = frame(PageId::Event, 2, 1600);
+    assert!(matches!(
+        events.decide(&confirm, &cfg, &raised(&board, 2)),
+        RuleDecision::Offer(action) if action.tag() == ActionTag::EventConfirm
+    ));
+    board.stage = Some("next-stage-with-the-same-title".into());
+    board.board = Some(BoardFingerprint(402));
+    events.observe_transition(&frame(PageId::Event, 3, 2000), &board);
+    assert!(matches!(
+        events.decide(&frame(PageId::Event, 4, 2500), &cfg, &board),
+        RuleDecision::Offer(action)
+            if action.input_command() == &InputCommand::Tap([FIXED_POINTS[2][0], 664].into())
+    ));
+}
+
+#[test]
+fn new_conditional_choice_releases_the_previous_pick_on_the_same_stage() {
+    let mut before = ordinary_board();
+    let first = EventOptionId::from("上前协助拉拽");
+    let next = EventOptionId::from("加大力道拉拽");
+    before.options[0].key = first.clone();
+    before.board = Some(BoardFingerprint(101));
+    before.text_review.as_mut().unwrap().options[0] = Some(first.as_str().into());
+    let cfg = EventConfig {
+        enabled: true,
+        preferred: BTreeMap::from([("stage".into(), vec![first, next.clone()])]),
+        ..Default::default()
+    };
+    let mut events = RouteEvents::default();
+    let visit = |sequence, ms| frame(PageId::Event, sequence, ms);
+    assert!(matches!(
+        events.decide(&visit(1, 750), &cfg, &before),
+        RuleDecision::Offer(action) if action.input_command() == &InputCommand::Tap([305, 575].into())
+    ));
+    assert!(matches!(
+        events.decide(&visit(2, 1_000), &cfg, &raised(&before, 1)),
+        RuleDecision::Offer(action) if action.tag() == ActionTag::EventConfirm
+            && action.input_command() == &InputCommand::Tap([305, 683].into())
+    ));
+    let mut after = before;
+    after.board = Some(BoardFingerprint(102));
+    after.options[0].key = next.clone();
+    after.text_review.as_mut().unwrap().options[0] = Some(next.as_str().into());
+    events.observe_transition(&visit(3, 1_250), &after);
+    assert!(!events.selection_active());
+    assert!(matches!(
+        events.decide(&visit(3, 1_250), &cfg, &after),
+        RuleDecision::Offer(action) if action.tag() == ActionTag::EventChoice
+            && action.input_command() == &InputCommand::Tap([305, 575].into())
+    ));
+}
+
+#[test]
+fn a_readable_first_preference_does_not_wait_for_an_unrelated_label() {
+    let mut view = ordinary_board();
+    view.identity = EventIdentity::Unknown;
+    view.event_id = None;
+    view.stage = None;
+    let review = view.text_review.as_mut().unwrap();
+    review.title = Some("事件标题".into());
+    review.options[0] = None;
+    review.issue = Some(EventReviewIssue::IncompleteOptions);
+    let mut mapped = view.options.clone();
+    mapped[0] = EventOption::default();
+    mapped[2].automatic_cards = vec!["超再生".into()];
+    view.catalog_candidates = vec![EventCandidate {
+        stage: "stage".into(),
+        options: mapped,
+    }];
+    let cfg = EventConfig {
+        enabled: true,
+        preferred: BTreeMap::from([("stage".into(), vec!["交谈".into(), "观察".into()])]),
+        ..Default::default()
+    };
+    let choose = frame(PageId::Event, 1, 750);
+    let mut events = RouteEvents::default();
+    assert!(matches!(
+        events.decide(&choose, &cfg, &view),
+        RuleDecision::Offer(action) if action.input_command() == &InputCommand::Tap([975, 575].into())
+    ));
+    let lifted = raised(&view, 3);
+    assert!(matches!(
+        events.decide(&frame(PageId::Event, 2, 1350), &cfg, &lifted),
+        RuleDecision::Offer(action) if action.tag() == ActionTag::EventFallbackConfirm
+            && action.input_command() == &InputCommand::Tap([975, 683].into())
+    ));
+    assert!(matches!(
+        events.clone().decide(&frame(PageId::Event, 3, 4_350), &cfg, &view),
+        RuleDecision::Offer(action) if action.tag() == ActionTag::EventChoice
+            && action.input_command() == &InputCommand::Tap([975, 575].into())
+    ));
+    let mut reward = frame(PageId::CardRecipient, 3, 1_750);
+    reward.frame.subtype = None;
+    events.observe_transition(&reward, &EventEvidence::default());
+    assert!(events.automatically_granted(&"超再生".into()));
+    // An explicitly disabled first preference can yield to a readable backup.
+    view.catalog_candidates[0].options[2].available = Some(false);
+    assert!(matches!(
+        RouteEvents::default().decide(&choose, &cfg, &view),
+        RuleDecision::Offer(action) if action.input_command() == &InputCommand::Tap([640, 575].into())
+    ));
+    view.catalog_candidates[0].options[2].available = None;
+    assert!(!matches!(
+        RouteEvents::default().decide(&choose, &cfg, &view),
+        RuleDecision::Offer(_)
+    ));
+}
+
+#[test]
+fn a_single_reward_candidate_preserves_only_readable_preferences() {
+    let mut view = ordinary_board();
+    view.identity = EventIdentity::Ambiguous;
+    view.event_id = None;
+    view.stage = None;
+    view.text_review.as_mut().unwrap().issue = Some(EventReviewIssue::AmbiguousOrder);
+    view.panel_text = ["离开", "观察", "交谈"]
+        .map(|label| EventPanelRead {
+            lines: vec![label.into(), "己方压力减少6".into()],
+            safety: EventPanelSafety::Ordinary,
+        })
+        .into();
+    let mut options = view.options.clone();
+    options[2].automatic_cards = vec!["超再生".into()];
+    view.catalog_candidates = vec![EventCandidate {
+        stage: "stage".into(),
+        options,
+    }];
+    let cfg = EventConfig {
+        enabled: true,
+        preferred: BTreeMap::from([
+            ("stage".into(), vec!["交谈".into(), "观察".into()]),
+            ("excluded".into(), vec!["离开".into()]),
+        ]),
+        ..Default::default()
+    };
+    let start = frame(PageId::Event, 1, 750);
+    let mut events = RouteEvents::default();
+    assert!(matches!(
+        events.decide(&start, &cfg, &view),
+        RuleDecision::Offer(action) if action.input_command() == &InputCommand::Tap([975, 575].into())
+    ));
+    let lifted = raised(&view, 3);
+    assert!(matches!(
+        events.decide(&frame(PageId::Event, 2, 1350), &cfg, &lifted),
+        RuleDecision::Offer(action) if action.tag() == ActionTag::EventFallbackConfirm
+            && action.input_command() == &InputCommand::Tap([975, 683].into())
+    ));
+    let mut reward = frame(PageId::CardRecipient, 3, 1_750);
+    reward.frame.subtype = None;
+    events.observe_transition(&reward, &EventEvidence::default());
+    assert!(!events.automatically_granted(&"超再生".into()));
+
+    view.panel_text[2].safety = EventPanelSafety::Unread;
+    assert!(!matches!(
+        RouteEvents::default().decide(&start, &cfg, &view),
+        RuleDecision::Offer(_)
+    ));
+    view.catalog_candidates[0].options[2].available = Some(false);
+    assert!(matches!(
+        RouteEvents::default().decide(&start, &cfg, &view),
+        RuleDecision::Offer(action) if action.input_command() == &InputCommand::Tap([640, 575].into())
+    ));
+    view.text_review.as_mut().unwrap().issue = Some(EventReviewIssue::UnverifiedBody);
+    assert!(!matches!(
+        RouteEvents::default().decide(&start, &cfg, &view),
+        RuleDecision::Offer(_)
+    ));
+}
+
+#[test]
+fn a_visible_equipment_target_can_replace_an_old_pick_without_waking_a_blocked_slot() {
+    let mut board = ordinary_board();
+    board.identity = EventIdentity::Unknown;
+    board.stage = None;
+    board.event_id = None;
+    board.options[0].visible_equipment = Some("目标装备".into());
+    board.panel_text = vec![
+        EventPanelRead {
+            lines: vec!["离开".into(), "获得装备[目标装备]".into()],
+            safety: EventPanelSafety::Ordinary,
+        };
+        3
+    ];
+    let cfg = EventConfig {
+        enabled: true,
+        equipment_targets: BTreeMap::from([("目标装备".into(), (0, 0))]),
+        ..Default::default()
+    };
+    let start = frame(PageId::Event, 1, 750);
+    let mut events = RouteEvents::default();
+    assert!(matches!(events.decide(&start, &cfg, &board),
+        RuleDecision::Offer(action) if action.input_command() == &InputCommand::Tap([305,575].into())));
+    let switched = frame(PageId::Event, 2, 1250);
+    board.options[0].visible_equipment = Some("其他装备".into());
+    board.options[0].available = Some(false);
+    board.options[1].visible_equipment = Some("目标装备".into());
+    events.observe_transition(&switched, &board);
+    assert!(!events.selection_active());
+    assert!(matches!(events.decide(&switched, &cfg, &board),
+        RuleDecision::Offer(action) if action.input_command() == &InputCommand::Tap([640,575].into())));
+    let mut preferred = cfg.clone();
+    preferred
+        .preferred
+        .insert("未确认分支".into(), vec!["手选".into()]);
+    assert!(!matches!(
+        RouteEvents::default().decide(&start, &preferred, &board),
+        RuleDecision::Offer(_)
+    ));
+    board.blocked.push(2);
+    assert!(!matches!(
+        RouteEvents::default().decide(&start, &cfg, &board),
+        RuleDecision::Offer(_)
+    ));
 }
 
 #[test]
@@ -908,7 +1174,7 @@ fn folded_text_choice_tolerates_one_missing_character_or_a_disabled_neighbor() {
             RuleDecision::Offer(spec) if spec.tag() == ActionTag::EventFallbackConfirm
                 && spec.input_command() == &InputCommand::Tap(LogicalPoint::new(975, 683)))
     };
-    let mut raised = original;
+    let mut raised = original.clone();
     raised.selected = SelectionProof::Selected;
     raised.selected_ordinal = Some(3);
     raised.title = EventTitle::Collapsed;
@@ -949,6 +1215,42 @@ fn folded_text_choice_tolerates_one_missing_character_or_a_disabled_neighbor() {
     assert!(!confirms(&conflict));
     raised.panel_text[2].lines[1] = "消耗100信用点".into();
     assert!(!confirms(&raised));
+
+    original.text_review.as_mut().unwrap().options[1] = None;
+    original.panel_text[1].lines.remove(0);
+    let candidate = EventCandidate {
+        stage: "stage".into(),
+        options: original.options.clone(),
+    };
+    let mut partial = RouteEvents::default();
+    partial.select_readable_preference(
+        &frame(PageId::Event, 1, 0),
+        &original,
+        3,
+        (3, 1),
+        &candidate,
+    );
+    let mut lifted = original;
+    lifted.selected = SelectionProof::Selected;
+    lifted.selected_ordinal = Some(3);
+    lifted.title = EventTitle::Collapsed;
+    lifted.text_review.as_mut().unwrap().title = None;
+    lifted.text_review.as_mut().unwrap().options[2] = Some("闪光点燃罪恶".into());
+    lifted.panel_text[2].lines[0] = "闪光点燃罪恶".into();
+    let confirms_partial = |view: &EventEvidence| {
+        matches!(partial.clone().decide(&frame(PageId::Event, 2, 750), &EventConfig::default(), view),
+            RuleDecision::Offer(spec) if spec.tag() == ActionTag::EventFallbackConfirm)
+    };
+    assert!(confirms_partial(&lifted));
+    lifted.panel_text[2].lines[1] = "移除2张".into();
+    lifted.panel_text[2].lines.push("所选卡牌".into());
+    assert!(confirms_partial(&lifted));
+    lifted.panel_boards[1] = Some(BoardFingerprint(99));
+    assert!(!confirms_partial(&lifted));
+    lifted.panel_boards[1] = Some(BoardFingerprint(1));
+    lifted.panel_text[2].lines.truncate(2);
+    lifted.panel_text[2].lines[1] = "消耗100信用点".into();
+    assert!(!confirms_partial(&lifted));
 }
 
 #[test]
@@ -1091,6 +1393,7 @@ fn two_catalog_stages_must_agree_before_the_formal_fallback_deadline() {
     for agree in [true, false] {
         let cfg = EventConfig {
             enabled: true,
+            declare_battle: agree,
             preferred: BTreeMap::from([
                 ("stage-a".into(), vec!["middle".into()]),
                 (
@@ -1103,6 +1406,7 @@ fn two_catalog_stages_must_agree_before_the_formal_fallback_deadline() {
         let view = EventEvidence {
             require_verified_options: true,
             identity: EventIdentity::Ambiguous,
+            can_declare_battle: Some(true),
             catalog_candidates: ["stage-a", "stage-b"]
                 .into_iter()
                 .map(|stage| EventCandidate {
@@ -1129,11 +1433,29 @@ fn two_catalog_stages_must_agree_before_the_formal_fallback_deadline() {
             ..Default::default()
         };
         let mut state = RouteEvents::default();
-        let initial = state.decide(&frame(PageId::Event, 1, 0), &cfg, &view);
+        let context = frame(PageId::Event, 1, 0);
+        let initial = state.decide(&context, &cfg, &view);
         if agree {
-            assert!(
-                matches!(initial, RuleDecision::Offer(spec) if spec.input_command() == &InputCommand::Tap(LogicalPoint::new(640, 575)))
+            let RuleDecision::Offer(spec) = initial else {
+                panic!("expected a consensus choice")
+            };
+            assert_eq!(
+                spec.input_command(),
+                &InputCommand::Tap(LogicalPoint::new(640, 575))
             );
+            let step = EngineStep::Act(crate::ActionIntent {
+                attempt: crate::AttemptId(1),
+                action: spec.tag(),
+                input: spec.input_command().clone(),
+                visit: context.visit,
+                transaction: None,
+            });
+            let choice = state
+                .decision(context.frame, &view, &step)
+                .unwrap()
+                .choice
+                .unwrap();
+            assert!(choice.consensus && !choice.fallback);
         } else {
             assert!(matches!(
                 initial,
@@ -1144,6 +1466,66 @@ fn two_catalog_stages_must_agree_before_the_formal_fallback_deadline() {
                 matches!(fallback, RuleDecision::Offer(spec) if spec.input_command() == &InputCommand::Tap(LogicalPoint::new(975, 575)))
             );
         }
+    }
+}
+
+#[test]
+fn hidden_branches_report_only_conflicting_available_preferences() {
+    let options = ["left", "middle", "right"].map(|id| EventOption {
+        key: id.into(),
+        available: Some(true),
+        ..Default::default()
+    });
+    let view = EventEvidence {
+        identity: EventIdentity::Ambiguous,
+        verified_fixed_choice: Some(3),
+        catalog_candidates: ["a", "b", "c"]
+            .map(|stage| EventCandidate {
+                stage: stage.into(),
+                options: options.to_vec(),
+            })
+            .to_vec(),
+        options: options.to_vec(),
+        ..Default::default()
+    };
+    for (preferences, expected, conflict) in [
+        (vec![], 3, false),
+        (vec![("a", "left"), ("b", "left"), ("c", "left")], 1, false),
+        (
+            vec![("a", "left"), ("b", "middle"), ("c", "right")],
+            3,
+            true,
+        ),
+    ] {
+        let cfg = EventConfig {
+            enabled: true,
+            preferred: preferences
+                .into_iter()
+                .map(|(stage, key)| (stage.into(), vec![key.into()]))
+                .collect(),
+            ..Default::default()
+        };
+        let context = frame(PageId::Event, 1, 750);
+        let mut events = RouteEvents::default();
+        let RuleDecision::Offer(spec) = events.decide(&context, &cfg, &view) else {
+            panic!("expected ordinary selection");
+        };
+        let step = EngineStep::Act(crate::ActionIntent {
+            attempt: crate::AttemptId(1),
+            action: spec.tag(),
+            input: spec.input_command().clone(),
+            visit: context.visit,
+            transaction: None,
+        });
+        let choice = events
+            .decision(context.frame, &view, &step)
+            .unwrap()
+            .choice
+            .unwrap();
+        assert_eq!(
+            (choice.ordinal, choice.preference_conflict),
+            (expected, conflict)
+        );
     }
 }
 
@@ -1282,6 +1664,10 @@ fn unknown_event_reports_the_actual_fallback_ordinal_without_unverified_labels()
             label: None,
             confirming: false,
             fallback: true,
+            preference_rank: None,
+            verified_default: false,
+            preference_conflict: false,
+            consensus: false,
         })
     );
     assert!(
@@ -1442,15 +1828,15 @@ fn event_card_priority_orders_named_targets_then_direct_rewards() {
         ..Default::default()
     };
     assert!(
-        score(&cfg, &view, None, &option(0, false), 3)
-            < score(&cfg, &view, None, &option(0, true), 1)
+        score(&cfg, &view, &option(0, false), 3, false)
+            < score(&cfg, &view, &option(0, true), 1, false)
     );
     assert!(
-        score(&cfg, &view, None, &option(0, true), 3)
-            < score(&cfg, &view, None, &option(1, false), 1)
+        score(&cfg, &view, &option(0, true), 3, false)
+            < score(&cfg, &view, &option(1, false), 1, false)
     );
     assert!(
-        score(&cfg, &view, None, &option(1, true), 3)
-            < score(&cfg, &view, None, &EventOption::default(), 1)
+        score(&cfg, &view, &option(1, true), 3, false)
+            < score(&cfg, &view, &EventOption::default(), 1, false)
     );
 }

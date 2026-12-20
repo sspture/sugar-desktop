@@ -2,7 +2,7 @@ mod discovery;
 #[cfg(windows)]
 mod ffi;
 
-pub use discovery::{InstanceInfo, MuMuInstallation};
+pub use discovery::{InstanceInfo, MuMuInstallation, MuMuSource};
 
 use std::{
     path::PathBuf,

@@ -58,6 +58,16 @@ pub enum GoalActor {
     Bottom,
 }
 
+impl GoalActor {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Top => "上位",
+            Self::Middle => "中位",
+            Self::Bottom => "下位",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum GoalKind {
     Gear(GearSlot),
@@ -226,6 +236,12 @@ impl GoalItem {
 
     pub fn has_priorities(&self) -> bool {
         self.priorities.is_some()
+    }
+
+    pub fn gear_choices(&self) -> impl Iterator<Item = &GearChoice> {
+        self.accepted
+            .iter()
+            .filter_map(|name| self.priorities.as_ref()?.get(name))
     }
 
     pub fn owned_gear(&self) -> Option<&GearWear> {
@@ -512,6 +528,8 @@ pub enum GoalFact {
     Taboo(GoalName),
     Remove(u32),
     Copy(u32),
+    /// The copy screen advanced without a confirmed copy receipt.
+    CopyQuota,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -535,6 +553,7 @@ pub struct GoalLedger {
     receipts: BTreeSet<GoalReceiptId>,
     target_receipts: BTreeMap<(GoalKind, GoalName), u32>,
     quotas: EventQuotas,
+    confirmed_card_operations: EventQuotas,
     worn: BTreeMap<GearSlot, GearWear>,
     slot_engravings: BTreeMap<GearSlot, GoalName>,
     // Missing wear evidence affects the mark count, never input ownership.
@@ -553,6 +572,10 @@ pub struct GoalLedger {
 }
 
 impl GoalLedger {
+    pub(crate) fn set_actor(&mut self, actor: GoalActor) {
+        self.config.actor = actor;
+    }
+
     pub fn actor(&self) -> GoalActor {
         self.config.actor
     }
@@ -566,6 +589,7 @@ impl GoalLedger {
         let memory_upgrade_pending = items.contains_key(&GoalKind::Memory);
         Self {
             quotas: config.quotas,
+            confirmed_card_operations: EventQuotas::default(),
             config,
             items,
             receipts: BTreeSet::new(),
@@ -617,6 +641,21 @@ impl GoalLedger {
             || kind == GoalKind::Engraving && self.unverified_engraving()
             || (matches!(kind, GoalKind::Mask | GoalKind::MaskEngraving)
                 && self.mask_progress_unknown))
+    }
+
+    /// Name the pending item only when every unresolved assignment in this
+    /// slot identifies the same target. Slot qualification remains independent.
+    pub fn pending_gear_assignment(&self, slot: GearSlot) -> Option<&GoalName> {
+        if self.progress_unknown {
+            return None;
+        }
+        let mut candidates = self
+            .unverified_assignments
+            .values()
+            .filter(|(kind, _)| *kind == GoalKind::Gear(slot))
+            .map(|(_, name)| name.as_ref());
+        let name = candidates.next()??;
+        candidates.all(|other| other == Some(name)).then_some(name)
     }
 
     /// Shared by the live plan and the end-of-round missing-goal analysis.
@@ -774,6 +813,10 @@ impl GoalLedger {
         self.quotas
     }
 
+    pub fn confirmed_card_operations(&self) -> EventQuotas {
+        self.confirmed_card_operations
+    }
+
     pub fn slot_engraving(&self, slot: GearSlot) -> Option<&GoalName> {
         self.slot_engravings.get(&slot)
     }
@@ -826,10 +869,12 @@ impl GoalLedger {
         &mut self,
         kind: GoalKind,
         tx: crate::TransactionId,
-        card_target: Option<usize>,
+        assignment_target: Option<usize>,
     ) {
         if let Some(item) = self.item(kind) {
-            let name = card_target.and_then(|i| item.accepted().get(i)).cloned();
+            let name = assignment_target
+                .and_then(|i| item.accepted().get(i))
+                .cloned();
             self.unverified_assignments.insert(tx, (kind, name));
         }
     }
@@ -837,7 +882,7 @@ impl GoalLedger {
     fn unresolved_cards(&self, name: &GoalName) -> usize {
         self.unverified_assignments
             .values()
-            .filter(|(_, card)| card.as_ref() == Some(name))
+            .filter(|(kind, card)| *kind == GoalKind::Card && card.as_ref() == Some(name))
             .count()
     }
 
@@ -901,6 +946,21 @@ impl GoalLedger {
         } else {
             need.item.strict_pending().unwrap_or_default()
         }
+    }
+
+    pub(crate) fn unmarked_event_gear(&self, slot: GearSlot) -> bool {
+        self.slot_engraving(slot).is_none()
+            && self
+                .item(GoalKind::Gear(slot))
+                .and_then(GoalItem::owned_gear)
+                .is_some_and(|gear| crate::season_s3::event_gear(slot, &gear.name))
+    }
+
+    pub fn needs_event_gear_engraving(&self) -> bool {
+        !self.engraving_route_targets().is_empty()
+            && GearSlot::ALL
+                .into_iter()
+                .any(|slot| self.unmarked_event_gear(slot))
     }
 
     // Only protect a copy whose loss would reduce required progress.
@@ -1025,6 +1085,21 @@ impl GoalLedger {
         Some((u8::from(item.remaining == 0), index))
     }
 
+    pub fn event_equipment_targets(
+        &self,
+        s3_event_gear_first: bool,
+    ) -> impl Iterator<Item = (&GoalName, (u8, usize))> {
+        GearSlot::ALL.into_iter().flat_map(move |slot| {
+            let reserved = self.mark_reserved(slot);
+            self.gear_targets(slot)
+                .into_iter()
+                .filter(move |name| {
+                    !reserved || s3_event_gear_first && crate::season_s3::event_gear(slot, name)
+                })
+                .filter_map(move |name| self.gear_priority(slot, name).map(|rank| (name, rank)))
+        })
+    }
+
     pub fn mythic_allowed(&self, slot: GearSlot) -> bool {
         let mythic = Some(GearQuality::Mythic);
         GearSlot::ALL
@@ -1092,8 +1167,23 @@ impl GoalLedger {
             _ => None,
         };
         let accepted = match receipt.fact {
-            GoalFact::Remove(count) => apply_quota(&mut self.quotas.remove, count, 2),
-            GoalFact::Copy(count) => apply_quota(&mut self.quotas.copy, count, 1),
+            GoalFact::Remove(count) => confirm_card_operation(
+                &mut self.confirmed_card_operations.remove,
+                &mut self.quotas.remove,
+                count,
+                2,
+            ),
+            GoalFact::Copy(count) => confirm_card_operation(
+                &mut self.confirmed_card_operations.copy,
+                &mut self.quotas.copy,
+                count,
+                1,
+            ),
+            GoalFact::CopyQuota => {
+                let remaining = self.quotas.copy;
+                self.quotas.copy = remaining.saturating_sub(1);
+                remaining != 0
+            }
             GoalFact::Taboo(name) => {
                 receipt.actor == Some(self.config.actor) && self.collect(GoalKind::Taboo, &name)
             }
@@ -1606,10 +1696,16 @@ impl GoalFact {
     }
 }
 
-fn apply_quota(remaining: &mut u64, count: u32, max_submission: u32) -> bool {
-    if *remaining == 0 || !(1..=max_submission).contains(&count) {
+fn confirm_card_operation(
+    total: &mut u64,
+    remaining: &mut u64,
+    count: u32,
+    max_submission: u32,
+) -> bool {
+    if !(1..=max_submission).contains(&count) {
         return false;
     }
+    *total = total.saturating_add(u64::from(count));
     *remaining = remaining.saturating_sub(u64::from(count));
     true
 }

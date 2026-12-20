@@ -48,6 +48,7 @@ pub mod reward_equipment_evidence;
 
 mod entry_evidence;
 mod entry_ocr;
+mod formation;
 mod item_ocr;
 
 pub mod codex_evidence;

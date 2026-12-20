@@ -28,7 +28,7 @@ pages! {
     MaskEngraving=58, DesireReward=59, MemoryOffer=60, PromiseOffer=61, Workshop=62,
     MemoryReplacement=63, MemoryUpgrade=64, Clinic=65, CodexEntry=66, CodexSynthesis=67,
     CodexChoice=68, CodexReward=69, GearEngraving=70, CardDetail=71, BossChoice=72,
-    TunnelMap=73, ExpandedMap=74, Sortie=75,
+    TunnelMap=73, ExpandedMap=74, Sortie=75, TeamDetail=76,
 }
 
 pub const fn is_interrupt_page(page: PageId) -> bool {

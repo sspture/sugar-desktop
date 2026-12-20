@@ -1343,13 +1343,8 @@ impl SeasonPlugin for S4 {
         });
         if rules.event.smart {
             route.event.seasonal.extend(direct.chain(later));
-        } else if let Some(stage) = &route.event.stage {
-            rules
-                .event
-                .preferred
-                .entry(stage.clone())
-                .or_default()
-                .extend(direct.map(|ordinal| route.event.options[ordinal - 1].key.clone()));
+        } else if route.event.stage.is_some() {
+            route.event.suggested.extend(direct);
         }
     }
 

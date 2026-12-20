@@ -52,7 +52,7 @@ impl Round {
                 };
                 // Only confirmed frames reach this point. Crystal and network guards retain priority.
                 if matches!(context.frame.page, PageId::Home | PageId::HomeAlternate) {
-                    self.confirmed_entry = None;
+                    self.remembered_entry = None;
                 }
                 if round
                     .common
@@ -66,6 +66,21 @@ impl Round {
                 {
                     output.domain = DecisionDomain::Entry;
                     return decision;
+                }
+                if config.entry.auto_character.is_some()
+                    && round.entry.formation.position(&config.entry).is_none()
+                    && (context.frame.indicates_run()
+                        || matches!(
+                            context.frame.page,
+                            PageId::NightmarePrompt | PageId::ExplorationResult
+                        )
+                        || matches!(
+                            context.frame.page,
+                            PageId::StorageList | PageId::CollapseNotice
+                        ) && round.entry.owns_storage())
+                {
+                    output.domain = DecisionDomain::Entry;
+                    return crate::entry::formation::manual_position();
                 }
                 let season_config = config.run_season_config();
                 output.began_new_run =
@@ -159,8 +174,11 @@ impl ConfirmedRound<'_> {
             // its map or targets. The runner archives this frame with the old ledger.
             if frame.page != PageId::Formation {
                 if settling {
-                    self.entry
-                        .settle_round(&config.entry, run_evidence(self.common, self.goals));
+                    self.entry.settle_round(
+                        &config.entry,
+                        run_evidence(self.common, self.goals),
+                        frame.page,
+                    );
                 }
                 if self.entry.stop.is_some() {
                     return Some(RuleDecision::Hold(crate::PauseReason::RunComplete));
@@ -285,8 +303,13 @@ impl ConfirmedRound<'_> {
                 common.storage.qualified |= status == GoalStatus::Collected;
             }
         }
-        if frame.page == PageId::StorageList {
+        if matches!(
+            frame.page,
+            PageId::StorageList | PageId::CollapseNotice | PageId::Waypoint50 | PageId::Clinic
+        ) {
             common.storage.owned_run = self.entry.owns_storage();
+        }
+        if frame.page == PageId::StorageList {
             common.storage.season_return |= config.entry.chapter == crate::entry::Chapter::Season
                 && config.entry.track_full_flow
                 && self.common.flow.result;
@@ -372,6 +395,21 @@ impl ConfirmedRound<'_> {
                     .decide(context, config.combat.sortie(), &original.sortie)
         {
             return (DecisionDomain::Sortie, decision);
+        }
+        match self.rewards.cards.finish_departed_removal(context) {
+            Some(crate::reward_cards::RemovalSource::Event)
+                if self
+                    .routes
+                    .events
+                    .removal()
+                    .is_some_and(|request| request.entered) =>
+            {
+                self.routes.events.clear_removal();
+            }
+            Some(crate::reward_cards::RemovalSource::Shop) => {
+                self.routes.shop.clear_removal_request();
+            }
+            _ => {}
         }
         let linked = self.routes.last_frame.map(|anchor| anchor.page);
         let mut route = self.route_evidence(view);
@@ -503,6 +541,7 @@ impl ConfirmedRound<'_> {
         // Hand off a verified damaged cultivation save so the player can
         // decide how to keep or treat it.
         if frame.page == PageId::CollapseNotice
+            && self.entry.owns_storage()
             && self.common.cultivation_collapsed()
             && self.common.storage_disposition()
                 == Some(crate::rules_common::StorageDisposition::Keep)
@@ -948,6 +987,14 @@ impl ConfirmedRound<'_> {
             // The next confirmed frame will apply the pending slot before TeamEnter.
             return Some((DecisionDomain::Entry, RuleDecision::Idle));
         }
+        // A cold start on Formation has no evidence for the requested codex.
+        if frame.page == PageId::Formation
+            && config.entry.auto_character.is_some()
+            && config.entry.chapter == crate::entry::Chapter::Zero
+            && config.entered_codex.is_none()
+        {
+            self.entry.require_entry_recheck();
+        }
         let mut codex = original.codex.clone();
         codex.modal = codex_modal;
         let checked_difficulty = self
@@ -956,15 +1003,12 @@ impl ConfirmedRound<'_> {
         codex.season_detail_verified |= checked_difficulty.is_some();
         codex.season_selected_at = codex.season_selected_at.or(checked_difficulty);
         self.codex.observe_confirmed(context, &codex);
-        let mut before_codex = self.codex.clone();
+        let before_codex = self.codex.clone();
         let codex_back = self.entry.requires_home()
             && matches!(frame.page, PageId::CodexSystem | PageId::CodexSlot);
-        // The final save must stop at Formation even if the free codex was
-        // provisional. Preparing its replacement belongs to the next round.
-        let quota_reached = frame.page == PageId::Formation
-            && matches!(self.entry.stop, Some(EntryStop::QualifiedSaves(_)));
+        // Finished runs take precedence over preparing the next codex.
         if !codex_back
-            && !quota_reached
+            && self.entry.stop.is_none()
             && let Some(plan) = self.codex.decide(context, &config.codex, &codex, id)
         {
             let plan = if view.feedback.fallback_ready(ActionTag::CodexEnter)
@@ -978,12 +1022,11 @@ impl ConfirmedRound<'_> {
             } else {
                 plan
             };
-            // 返回只尝试一次，未送达也不能把已用过的退出机会还原。
+            // 同一次详情复核只尝试一次滑动和返回，拒发也不能抹掉已读到的内容。
             if let RuleDecision::Offer(action) = plan.decision()
-                && !(frame.page == PageId::CodexSlot && action.tag() == ActionTag::RecoveryBack)
+                && !(frame.page == PageId::CodexSlot
+                    && matches!(action.tag(), ActionTag::RecoveryBack | ActionTag::Scroll))
             {
-                // 未发出的观测只撤销操作，保留本帧已读到的排除词条。
-                before_codex.season_excluded = self.codex.season_excluded;
                 output.flow_undo = Some(FlowChange::Codex(Box::new(before_codex), action.tag()));
             }
             output.rewards.commit = Some(plan.commit);
@@ -1098,6 +1141,39 @@ impl ConfirmedRound<'_> {
         {
             return Some((DecisionDomain::Route, decision));
         }
+        if frame.page == PageId::Event
+            && frame.is_complete()
+            && let Some(layout @ 1..=3) = frame.subtype
+            && season_config.season == Season::S5
+            && matches!(season_config.event_season, Season::Unspecified | Season::S5)
+            && !season_config.collecting
+            && !season.blocked_transaction
+            && !season.escaping
+            && !self.season.s5.child_selection_active()
+        {
+            let bonus = season.s5.event_bonus;
+            let prior = bonus.map(|_| RouteDomain::Event.capture(self.routes));
+            if let Some(decision) =
+                self.routes
+                    .events
+                    .scene_bonus(context, &original.route.event, bonus)
+            {
+                if matches!(decision, RuleDecision::Offer(_)) {
+                    output.route_undo = prior;
+                }
+                return Some((DecisionDomain::Route, decision));
+            }
+            if season.s5.child_title
+                && self.routes.events.has_pending_or_preferred_choice(
+                    &view.config.routes.event,
+                    &original.route.event,
+                    usize::from(layout),
+                )
+            {
+                // Let the event controller select or confirm the player's verified choice.
+                return None;
+            }
+        }
         if let Some(plan) = self
             .season
             .decide(context, season_config, season, self.goals, id)
@@ -1129,6 +1205,35 @@ impl ConfirmedRound<'_> {
         let frame = context.frame;
         let id = input.id;
         let mut route_cfg = config.routes.clone();
+        route_cfg.event.s3_event_gear_first = config.prioritize_s3_event_gear();
+        route.declaration_opportunity = frame.page == PageId::Route
+            && !route_cfg.event.collecting
+            && route_cfg.event.enabled
+            && route_cfg.gear_profiles.wants_opening_declaration(
+                config.run_map(),
+                self.routes.map.progress,
+                self.goals,
+                route_cfg.event.s3_event_gear_first,
+            );
+        // S5 的天幕事件「前往更深处」有具名奖励。零式带 S5 要素不等同于天幕。
+        if frame.page == PageId::Route
+            && config.run_season() == Season::S5
+            && config.run_map().map_or(
+                config.entry.chapter == crate::entry::Chapter::Season,
+                |map| map == "天幕",
+            )
+        {
+            let target = crate::GoalName::from("凝结的光辉残片");
+            if self
+                .goals
+                .gear_priority(crate::GearSlot::Weapon, &target)
+                .is_some()
+            {
+                route_cfg
+                    .gear_profiles
+                    .add_event_source(crate::GearSlot::Weapon, target);
+            }
+        }
         route_cfg.shop.desire_target = wants_desire;
         self.season.configure_route(
             context,

@@ -32,6 +32,19 @@ pub struct ShopWear {
     pub mark: Option<GoalName>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EquipmentReceiptText {
+    UnreadAward,
+    Unmatched,
+}
+
+#[derive(Clone, Debug)]
+pub struct FreeGearSelection {
+    pub slot: Option<crate::GearSlot>,
+    pub name: Option<GoalName>,
+    pub actor: Option<GoalActor>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RewardReadback {
     pub fact: Option<GoalFact>,
@@ -40,10 +53,13 @@ pub struct RewardReadback {
     pub unread_equipped_mask_actor: Option<GoalActor>,
     pub notice_name: Option<GoalName>,
     pub purchase_gear: Option<(crate::GearSlot, GoalName)>,
+    pub equipment_receipt_text: Option<EquipmentReceiptText>,
+    pub free_gear_selection: Option<FreeGearSelection>,
     pub shop_wear: Option<ShopWear>,
     pub removal_count: Option<u8>,
     pub removal_complete: bool,
     pub copy_notice: bool,
+    pub confirmed_copy: bool,
     pub removal_modal: Option<RemovalModal>,
     pub desire_stage_verified: bool,
     pub desire_receipt: Option<DesireReceipt>,
@@ -73,9 +89,17 @@ impl RewardReadback {
             .purchase_gear
             .take()
             .or_else(|| evidence.purchase_gear.clone());
+        self.equipment_receipt_text = self
+            .equipment_receipt_text
+            .or(evidence.equipment_receipt_text);
+        if self.free_gear_selection.is_none() {
+            self.free_gear_selection
+                .clone_from(&evidence.free_gear_selection);
+        }
         self.removal_count = self.removal_count.or(evidence.removal_count);
         self.removal_complete |= evidence.removal_complete;
         self.copy_notice |= evidence.copy_notice;
+        self.confirmed_copy |= evidence.confirmed_copy;
         self.removal_modal = self.removal_modal.or(evidence.removal_modal);
         self.desire_stage_verified |= evidence.desire_stage_verified;
         if self.desire_receipt.is_none() {
@@ -132,8 +156,8 @@ pub struct RewardCommit {
     pub shop_purchase: bool,
     pub gear_mark: Option<(crate::GearSlot, crate::TransactionId)>,
     pub assignment: Option<(crate::GoalKind, crate::TransactionId)>,
-    /// Index in the configured card list, never in the shrinking list of missing copies.
-    pub card_target: Option<usize>,
+    /// Index in the configured targets for the pending card or equipment assignment.
+    pub assignment_target: Option<usize>,
     pub replaces_free_card: Option<crate::TransactionId>,
     pub memory_exhausted: bool,
     pub workshop_finished: bool,
@@ -209,6 +233,13 @@ enum ShopFitting {
     Worn { mark_verified: bool },
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FreeGearNotice {
+    AwaitingTitle(crate::PageVisit),
+    UnnamedAward(crate::PageVisit),
+    Conflict,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct RewardFollowup {
     proof: RewardProof,
@@ -226,6 +257,7 @@ pub(crate) struct RewardFollowup {
 pub(crate) enum ReceiptMatch {
     Acknowledge,
     Credit,
+    EquipmentBody,
 }
 
 /// A single confirmed observation. No action or timer is owned by the reward rule.
@@ -288,13 +320,34 @@ impl RewardFollowup {
         page: PageId,
         readback: &RewardReadback,
     ) -> VerifiedReward {
+        let inferred_copy = matches!(self.proof, RewardProof::CopyReward(_))
+            && !(page == PageId::Notice
+                && readback.confirmed_copy
+                && readback.removal_count.is_none()
+                && !readback.removal_complete
+                && readback.purchase_gear.is_none()
+                && readback.fact.is_none()
+                && readback
+                    .notice_name
+                    .as_ref()
+                    .and_then(memory_card_name)
+                    .is_none());
         let facts = match outcome {
             ReceiptMatch::Acknowledge => Vec::new(),
-            ReceiptMatch::Credit => self
+            ReceiptMatch::Credit | ReceiptMatch::EquipmentBody => self
                 .facts
                 .iter()
-                .filter(|fact| self.proof_variant_allows_fact(fact, readback))
-                .cloned()
+                .filter(|fact| {
+                    if outcome == ReceiptMatch::EquipmentBody {
+                        matches!(fact, GoalFact::WornEquipment { unknown: false, .. })
+                    } else {
+                        self.proof_variant_allows_fact(fact, readback)
+                    }
+                })
+                .map(|fact| match fact {
+                    GoalFact::Copy(_) if inferred_copy => GoalFact::CopyQuota,
+                    _ => fact.clone(),
+                })
                 .collect(),
         };
         VerifiedReward {
@@ -327,7 +380,11 @@ impl RewardFollowup {
                 .is_some_and(|(expected, actual)| expected == actual)
     }
 
-    pub(crate) fn verify(&mut self, check: &ReceiptCheck<'_>) -> Option<ReceiptMatch> {
+    pub(crate) fn verify(
+        &mut self,
+        check: &ReceiptCheck<'_>,
+        free_gear_notice: &mut Option<FreeGearNotice>,
+    ) -> Option<ReceiptMatch> {
         use PageId::*;
         use ReceiptMatch::{Acknowledge, Credit};
         let ReceiptCheck {
@@ -355,15 +412,7 @@ impl RewardFollowup {
         };
         let verified = match self.proof {
             RewardProof::Pages(pages) if origin.page == EquipmentRecipient => {
-                // The banner may fade in after the input was released. Only a
-                // direct transition needs the original input context.
-                sent && ((!released && reached(pages))
-                    || matches!(page, Notice | ItemReceipt)
-                        && readback.purchase_gear.as_ref().is_some_and(|(slot, name)| {
-                            self.facts.iter().any(|fact| matches!(fact,
-                                GoalFact::WornEquipment {slot: expected, name: title, unknown:false,..}
-                                if expected == slot && title == name))
-                        }))
+                return self.free_equipment_completed(check, pages, free_gear_notice);
             }
             RewardProof::Pages(pages) | RewardProof::MemoryNotice(pages) => {
                 self.assignment_completed(check, pages)
@@ -515,6 +564,102 @@ impl RewardFollowup {
         verified.then_some(Credit)
     }
 
+    fn free_equipment_completed(
+        &self,
+        check: &ReceiptCheck<'_>,
+        pages: &[PageId],
+        notice: &mut Option<FreeGearNotice>,
+    ) -> Option<ReceiptMatch> {
+        use FreeGearNotice::*;
+        use PageId::*;
+        let ReceiptCheck {
+            frame,
+            origin,
+            readback,
+            visit,
+            released,
+            sent,
+        } = *check;
+        if !sent || *notice == Some(Conflict) {
+            return None;
+        }
+        let expected = self.facts.iter().find_map(|fact| match fact {
+            GoalFact::WornEquipment {
+                slot,
+                name,
+                unknown: false,
+                ..
+            } => Some((*slot, name)),
+            _ => None,
+        });
+        if frame.page == EquipmentRecipient {
+            if frame.subtype == Some(1)
+                || readback.free_gear_selection.as_ref().is_some_and(|seen| {
+                    seen.actor
+                        .zip(self.actor)
+                        .is_some_and(|(seen, target)| seen != target)
+                        || expected.is_some_and(|(slot, name)| {
+                            seen.slot.is_some_and(|seen| seen != slot)
+                                || seen.name.as_ref().is_some_and(|seen| seen != name)
+                        })
+                })
+            {
+                *notice = Some(Conflict);
+            } else {
+                // Returning to the assignment page breaks the banner-to-settlement link.
+                *notice = None;
+            }
+            return None;
+        }
+        if matches!(frame.page, Notice | ItemReceipt) {
+            let (slot, name) = expected?;
+            if let Some((seen_slot, seen_name)) = &readback.purchase_gear
+                && *seen_slot == slot
+                && seen_name == name
+            {
+                return Some(ReceiptMatch::Credit);
+            }
+            if readback.purchase_gear.is_some()
+                || readback.notice_name.is_some()
+                || readback.fact.is_some()
+                || readback.removal_complete
+                || readback.removal_count.is_some()
+                || readback.copy_notice
+            {
+                *notice = Some(Conflict);
+            } else if readback.equipment_receipt_text == Some(EquipmentReceiptText::Unmatched) {
+                // A fuzzy title cannot support the weaker link, but a later
+                // exact title is still valid receipt evidence.
+                *notice = None;
+            } else if !released || *notice == Some(AwaitingTitle(visit)) {
+                // A plain notification cannot prove wear. Only a positive
+                // equipment banner on this input's notice can bridge it.
+                *notice = Some(
+                    if self.actor.is_some()
+                        && readback.equipment_receipt_text
+                            == Some(EquipmentReceiptText::UnreadAward)
+                    {
+                        UnnamedAward(visit)
+                    } else {
+                        AwaitingTitle(visit)
+                    },
+                );
+            } else if *notice != Some(UnnamedAward(visit)) {
+                *notice = None;
+            }
+            return None;
+        }
+        if !released && frame.page != origin.page && pages.contains(&frame.page) {
+            return Some(ReceiptMatch::Credit);
+        }
+        let unnamed = matches!(*notice, Some(UnnamedAward(_)));
+        if frame.page != Loading {
+            *notice = None;
+        }
+        (unnamed && frame.page == Settlement && pages.contains(&Settlement))
+            .then_some(ReceiptMatch::EquipmentBody)
+    }
+
     fn checkout_completed(&mut self, check: &ReceiptCheck<'_>) -> bool {
         use PageId::*;
         let ReceiptCheck {
@@ -661,6 +806,6 @@ fn fact_name(fact: &GoalFact) -> Option<&GoalName> {
         | Mask(name)
         | Desire(name)
         | Taboo(name) => Some(name),
-        Remove(_) | Copy(_) => None,
+        Remove(_) | Copy(_) | CopyQuota => None,
     }
 }

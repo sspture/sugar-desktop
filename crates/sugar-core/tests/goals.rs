@@ -95,7 +95,11 @@ fn counted_card_and_quota_receipts_are_confirmed_and_globally_deduplicated() {
     } else {
         '0'
     });
-    assert_eq!(accepted, "01001100101");
+    assert_eq!(accepted, "01001110101");
+    assert_eq!(
+        ledger.confirmed_card_operations(),
+        EventQuotas { remove: 5, copy: 1 }
+    );
     let name = "梦之边境".into();
     assert_eq!(ledger.target_receipt_count(GoalKind::Card, &name), 2);
     assert!(!ledger.need_opening());
@@ -117,6 +121,7 @@ fn counted_card_and_quota_receipts_are_confirmed_and_globally_deduplicated() {
     assert_eq!(next.round(), 2);
     assert_eq!(next.checkpoint(), 0.0);
     assert_eq!(next.quota_remaining(), EventQuotas { remove: 3, copy: 1 });
+    assert_eq!(next.confirmed_card_operations(), EventQuotas::default());
     assert!(!next.has_receipt(&"card-1".into()));
     assert_eq!(next.target_receipt_count(GoalKind::Card, &name), 0);
     println!(

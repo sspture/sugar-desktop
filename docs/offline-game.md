@@ -8,9 +8,11 @@ cargo run --release --locked --offline -p sugar-runner --example offline_game --
 
 所有路径以情境文件所在目录为基准。省略 `settings` 使用桌面常规默认值。省略 `ocr` 使用纯视觉。需要真实 OCR 时，在 `ocr` 内填写本地 `directory`，以及 `detector`、`recognizer`、`dictionary`、`runtime` 四个 SHA-256。报告记录实际使用的后端。
 
+从当前结算仓库直接启动时，友纪会分解垃圾桶明确可用的存档。可以使用左槽可分解的原图和分解后无可用垃圾桶的原图验证，以下示例假设游戏已关闭分解确认弹窗。
+
 ```json
 {
-  "name": "仓库删档到道具通知",
+  "name": "从归属不明的结算仓库分解",
   "assets": "runtime-data.zip",
   "time_limit_ms": 15000,
   "start": "storage",
@@ -18,25 +20,21 @@ cargo run --release --locked --offline -p sugar-runner --example offline_game --
     "storage": {
       "image": "storage.png",
       "page": 41,
-      "ready_after_ms": 380,
       "inputs": [
         {
-          "input": {"kind": "tap", "area": [812, 560, 858, 607]},
+          "input": {"kind": "tap", "area": [405, 561, 449, 605]},
           "action": "StorageDelete",
-          "delay_ms": 750,
-          "swallowed": 1,
-          "next": "receipt"
+          "next": "cleared"
         }
       ]
     },
-    "receipt": {
-      "image": "receipt.png",
-      "page": 9,
-      "ready_after_ms": 550,
+    "cleared": {
+      "image": "storage-cleared.png",
+      "page": 41,
       "inputs": [
         {
-          "input": {"kind": "tap", "area": [530, 625, 800, 715]},
-          "action": "CloseNotice",
+          "input": {"kind": "tap", "area": [1080, 625, 1210, 715]},
+          "action": "StorageContinue",
           "next": null
         }
       ]

@@ -36,6 +36,16 @@ fn inspect(
     step: EngineStep,
     fallback_ordinal: Option<usize>,
 ) -> Option<DiagnosticIncident> {
+    let choice = fallback_ordinal.map(|ordinal| EventDecisionChoice {
+        ordinal,
+        label: None,
+        confirming: false,
+        fallback: true,
+        consensus: false,
+        preference_rank: None,
+        verified_default: false,
+        preference_conflict: false,
+    });
     trace.observe(IncidentObservation {
         now_ms: shot.diagnosis.frame.sequence * 500,
         season: Season::S3,
@@ -46,7 +56,7 @@ fn inspect(
         image: &shot.image,
         diagnosis: &shot.diagnosis,
         rules,
-        fallback_ordinal,
+        event_choice: choice.as_ref(),
     })
 }
 
@@ -161,6 +171,7 @@ fn waiting_sample_cannot_hide_a_later_confirmed_stall() {
     .expect("an earlier sample must not suppress recovery evidence");
     assert_ne!(blocked.key, sample.key);
     assert_eq!(sample.details["outcome"], "waiting");
+    assert_eq!(sample.title, "事件文字漏读 · 识别时采样");
     assert_eq!(blocked.details["outcome"], "blocked");
 }
 
@@ -250,6 +261,92 @@ fn fallback_keeps_first_sent_image_until_confirmed_departure_and_shares_the_even
         [3, 9]
     );
     assert!(inspect(&mut trace, &ocr_shot(10, PageId::Route), &rules, idle, None).is_none());
+}
+
+#[test]
+fn same_page_fallback_preserves_a_partial_preference_after_verified_new_choices() {
+    use sugar_core::route_events::{EventCandidate, EventOption, EventTextReview};
+
+    let option = |id: &str| EventOption {
+        key: id.into(),
+        available: Some(true),
+        ..Default::default()
+    };
+    let mut source = RoundObservation::default();
+    source.route.event.catalog_candidates = vec![EventCandidate {
+        stage: "stage1".into(),
+        options: vec![EventOption::default(), option("pull"), option("leave")],
+    }];
+    source.route.event.text_review = Some(EventTextReview {
+        title: Some("精灵".into()),
+        options: vec![None, Some("拉拽".into()), Some("离开".into())],
+        issue: Some(EventReviewIssue::IncompleteOptions),
+    });
+    let mut lifted = source.clone();
+    lifted.route.event.selected = SelectionProof::Selected;
+    lifted.route.event.title_folded = true;
+    let mut readable = source.clone();
+    let event = &mut readable.route.event;
+    event.identity = EventIdentity::Verified;
+    event.stage = Some("stage1".into());
+    event.board = Some(BoardFingerprint(11));
+    event.options = vec![option("look"), option("pull"), option("leave")];
+    event.text_review = None;
+    let mut next = readable.clone();
+    next.route.event.options[1] = option("pull-harder");
+    next.route.event.board = Some(BoardFingerprint(22));
+    for report in [DeliveryReport::Sent, DeliveryReport::NotSent] {
+        let mut trace = IncidentTrace::default();
+        assert!(
+            inspect(
+                &mut trace,
+                &ocr_shot(1, PageId::Event),
+                &source,
+                click(1, ActionTag::EventChoice, 640, 575),
+                None
+            )
+            .is_none()
+        );
+        assert!(
+            trace
+                .delivery(AttemptId(1), DeliveryReport::Sent, None)
+                .is_none()
+        );
+        assert!(
+            inspect(
+                &mut trace,
+                &ocr_shot(2, PageId::Event),
+                &lifted,
+                click(2, ActionTag::EventFallbackConfirm, 640, 683),
+                None
+            )
+            .is_none()
+        );
+        assert!(trace.delivery(AttemptId(2), report, None).is_none());
+        assert!(
+            inspect(
+                &mut trace,
+                &ocr_shot(3, PageId::Event),
+                &readable,
+                EngineStep::Wait(WaitReason::Idle),
+                None
+            )
+            .is_none()
+        );
+        let found = inspect(
+            &mut trace,
+            &ocr_shot(4, PageId::Event),
+            &next,
+            EngineStep::Wait(WaitReason::Idle),
+            None,
+        );
+        assert_eq!(found.is_some(), report == DeliveryReport::Sent);
+        if let Some(found) = found {
+            assert_eq!(found.details["unreadFields"], json!(["选项1"]));
+            assert_eq!(found.details["beforeSequence"], 1);
+            assert_eq!(found.details["afterSequence"], 4);
+        }
+    }
 }
 
 #[test]
@@ -482,7 +579,7 @@ fn recovering_the_original_event_does_not_finish_until_the_game_progresses() {
             image: &before.image,
             diagnosis: &before.diagnosis,
             rules: &rules,
-            fallback_ordinal: None,
+            event_choice: None,
         });
         let failure = shot(2, PageId::Unknown);
         let record = trace
@@ -525,7 +622,7 @@ fn recovering_the_original_event_does_not_finish_until_the_game_progresses() {
                     image: &current.image,
                     diagnosis: &current.diagnosis,
                     rules: &rules,
-                    fallback_ordinal: None,
+                    event_choice: None,
                 },
                 3,
                 false,
@@ -579,7 +676,7 @@ fn a_confirmed_receipt_can_finish_original_round_recovery_on_an_interrupt() {
         image: &notice.image,
         diagnosis: &notice.diagnosis,
         rules: &rules,
-        fallback_ordinal: None,
+        event_choice: None,
     };
     assert!(trace.progress(&view, 3, false, false).is_none());
     view.confirmed = true;
@@ -633,7 +730,7 @@ fn restarted_game_is_only_complete_after_verified_gameplay_in_the_new_round() {
                 image: &frame.image,
                 diagnosis: &frame.diagnosis,
                 rules: &rules,
-                fallback_ordinal: None,
+                event_choice: None,
             },
             round,
             false,
@@ -700,7 +797,7 @@ fn dispatch(
     assert!(
         trace
             .observe(IncidentObservation {
-                fallback_ordinal: None,
+                event_choice: None,
                 now_ms: sequence * 1_000,
                 season: Season::S4,
                 visit: PageVisit(1),
@@ -771,7 +868,7 @@ fn shop_cancel_loop_emits_one_key_with_matching_frames_and_real_changes_reset_it
                 image: &after.image,
                 diagnosis: &after.diagnosis,
                 rules: &shop,
-                fallback_ordinal: None,
+                event_choice: None,
             },
             3,
             false,
@@ -817,7 +914,7 @@ fn waiting_for_battle_loading_or_normal_event_never_archives() {
             assert!(
                 trace
                     .observe(IncidentObservation {
-                        fallback_ordinal: None,
+                        event_choice: None,
                         now_ms: tick * 1_000,
                         season: Season::S4,
                         visit: PageVisit(1),
@@ -849,7 +946,7 @@ fn blocked_event_has_bounded_recheck_windows_and_resets_on_recognition() {
     });
     let inspect = |trace: &mut IncidentTrace, event: &RoundObservation, now_ms: u64| {
         trace.observe(IncidentObservation {
-            fallback_ordinal: None,
+            event_choice: None,
             now_ms,
             season: Season::S4,
             visit: PageVisit(1),
@@ -913,7 +1010,7 @@ fn event_training_samples_classify_and_deduplicate_confirmed_boards() {
         let mut observe = |sequence, visit, now_ms, confirmed| {
             let frame = shot(sequence, PageId::Event);
             trace.observe(IncidentObservation {
-                fallback_ordinal: None,
+                event_choice: None,
                 now_ms,
                 season: Season::S4,
                 visit: PageVisit(visit),
@@ -943,6 +1040,250 @@ fn event_training_samples_classify_and_deduplicate_confirmed_boards() {
 }
 
 #[test]
+fn branch_consensus_keeps_real_ocr_misses_and_skips_unnecessary_capture() {
+    use sugar_core::route_events::EventTextReview;
+
+    let mut rules = RoundObservation::default();
+    let event = &mut rules.route.event;
+    event.identity = EventIdentity::Ambiguous;
+    event.title = EventTitle::OcrAttempted;
+    event.text_review = Some(EventTextReview {
+        title: Some("试验事件".into()),
+        options: vec![Some("观察".into()), Some("离开".into())],
+        issue: Some(EventReviewIssue::AmbiguousOrder),
+    });
+    let choice = EventDecisionChoice {
+        ordinal: 2,
+        label: Some("离开".into()),
+        confirming: false,
+        fallback: false,
+        consensus: true,
+        preference_rank: None,
+        verified_default: false,
+        preference_conflict: false,
+    };
+    let frame = ocr_shot(1, PageId::Event);
+    let step = click(1, ActionTag::EventChoice, 807, 575);
+    let observation = IncidentObservation {
+        now_ms: 0,
+        season: Season::S3,
+        visit: PageVisit(1),
+        confirmed: true,
+        postcondition: false,
+        step: &step,
+        image: &frame.image,
+        diagnosis: &frame.diagnosis,
+        rules: &rules,
+        event_choice: Some(&choice),
+    };
+    assert!(Fallback::detect(&observation, ActionTag::EventChoice).is_none());
+    assert!(EventSample::read(&rules.route.event, true).is_none());
+    let unresolved = IncidentObservation {
+        event_choice: None,
+        ..observation
+    };
+    assert!(Fallback::detect(&unresolved, ActionTag::EventChoice).is_some());
+    assert!(EventSample::read(&rules.route.event, false).is_some());
+    let mut missing = rules.clone();
+    missing.route.event.text_review.as_mut().unwrap().options[0] = None;
+    let unread = IncidentObservation {
+        rules: &missing,
+        ..observation
+    };
+    let fallback = Fallback::detect(&unread, ActionTag::EventChoice).unwrap();
+    assert_eq!(fallback.fields, ["选项1"]);
+    assert!(matches!(
+        EventSample::read(&missing.route.event, true),
+        Some(EventSample::MissedText)
+    ));
+}
+
+fn verified_variant(stage: &str, slots: &[u8]) -> EventEvidence {
+    use sugar_core::route_events::EventOption;
+
+    EventEvidence {
+        identity: EventIdentity::Verified,
+        title: EventTitle::Verified,
+        stage: Some(stage.into()),
+        option_variant: true,
+        require_verified_options: true,
+        text_review: Some(EventTextReview {
+            title: Some("事件".into()),
+            options: slots.iter().map(|n| Some(format!("选项{n}"))).collect(),
+            issue: None,
+        }),
+        options: slots
+            .iter()
+            .map(|n| EventOption {
+                key: format!("{stage}_s{n}").into(),
+                available: Some(true),
+                ..EventOption::default()
+            })
+            .collect(),
+        ..EventEvidence::default()
+    }
+}
+
+#[test]
+fn only_complete_verified_option_groups_skip_variant_sampling() {
+    for (stage, legal, illegal) in [
+        ("uk_sys_s02_01a", [13, 5, 1], [5, 9, 12]),
+        ("uk_300_s02_13b-1", [6, 4, 7], [4, 5, 7]),
+        ("uk_402_s01_12a", [4, 5, 2], [2, 3, 4]),
+        ("uk_904_s01_07b", [1, 2, 4], [1, 2, 3]),
+        ("uk_401_s01_10a", [1, 2, 4], [1, 2, 5]),
+        ("uk_401_s01_12d", [1, 3, 4], [1, 3, 5]),
+        ("uk_evt_s02_03a-1", [1, 5, 7], [1, 5, 8]),
+        ("uk_evt_s02_03b-1", [1, 5, 7], [1, 5, 8]),
+        ("uk_evt_s02_03c-1", [1, 5, 7], [1, 5, 8]),
+        ("uk_evt_s02_03d-1", [1, 5, 7], [1, 5, 8]),
+        ("uk_905_s02_14b", [3, 4, 1], [1, 4, 5]),
+    ] {
+        assert!(EventSample::read(&verified_variant(stage, &legal), false).is_none());
+        assert!(EventSample::read(&verified_variant(stage, &illegal), false).is_some());
+    }
+    assert!(EventSample::read(&verified_variant("uk_905_s02_14b", &[5, 2]), false).is_none());
+    for stage in ["uk_905_s02_14b", "uk_905_s02_14b-1"] {
+        assert!(EventSample::read(&verified_variant(stage, &[1, 2]), false).is_some());
+    }
+    assert!(EventSample::read(&verified_variant("uk_905_s02_14b-1", &[5, 2]), false).is_some());
+    assert!(EventSample::read(&verified_variant("uk_sys_s02_01", &[1, 4, 12]), false).is_some());
+
+    let legal = verified_variant("uk_sys_s02_01a", &[1, 4, 12]);
+    for update in [
+        (|e: &mut EventEvidence| e.identity = EventIdentity::Ambiguous) as fn(&mut EventEvidence),
+        |e| e.partial = true,
+        |e| e.stage = None,
+        |e| e.options[1].key = e.options[0].key.clone(),
+        |e| e.options[1].key = "uk_sys_s02_01_s4".into(),
+        |e| e.options[1].key = "uk_sys_s02_01a_s04".into(),
+        |e| e.options[1].available = None,
+        |e| {
+            e.options.pop();
+        },
+        |e| e.text_review.as_mut().unwrap().options[1] = None,
+        |e| {
+            e.title = EventTitle::OcrAttempted;
+            e.text_review.as_mut().unwrap().title = None;
+        },
+        |e| e.text_review.as_mut().unwrap().issue = Some(EventReviewIssue::UnverifiedBody),
+        |e| e.text_review.as_mut().unwrap().issue = Some(EventReviewIssue::ContradictingOrder),
+    ] {
+        let mut candidate = legal.clone();
+        update(&mut candidate);
+        assert!(
+            EventSample::read(&candidate, false).is_some(),
+            "{candidate:?}"
+        );
+    }
+}
+
+#[test]
+fn normal_option_group_still_keeps_same_page_misses_and_watchdog_evidence() {
+    let mut rules = RoundObservation::default();
+    rules.route.event = verified_variant("uk_sys_s02_01a", &[1, 4, 12]);
+    let mut trace = IncidentTrace::default();
+    let idle = EngineStep::Wait(WaitReason::Idle);
+    let confirm = click(2, ActionTag::EventConfirm, 640, 580);
+    for (seq, step) in [(1, idle.clone()), (2, confirm), (3, idle.clone())] {
+        assert!(
+            inspect(
+                &mut trace,
+                &ocr_shot(seq, PageId::Event),
+                &rules,
+                step,
+                None
+            )
+            .is_none()
+        );
+        if seq == 2 {
+            assert!(
+                trace
+                    .delivery(AttemptId(2), DeliveryReport::NotSent, None)
+                    .is_none()
+            );
+        }
+    }
+    let recovery = EngineStep::Recover(RecoveryIntent {
+        reason: Recovery::Watchdog,
+        ticket: Some(AttemptId(4)),
+    });
+    let record = inspect(
+        &mut trace,
+        &ocr_shot(4, PageId::Event),
+        &rules,
+        recovery,
+        None,
+    )
+    .unwrap();
+    assert_eq!(record.details["kind"], "recoveryRequested");
+
+    rules.route.event = verified_variant("uk_sys_s02_01a", &[1, 5, 13]);
+    rules.route.event.text_review.as_mut().unwrap().options[1] = None;
+    assert!(
+        inspect(
+            &mut trace,
+            &ocr_shot(5, PageId::Event),
+            &rules,
+            idle.clone(),
+            None
+        )
+        .is_none()
+    );
+    let record = inspect(
+        &mut trace,
+        &ocr_shot(6, PageId::Event),
+        &rules,
+        idle.clone(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(record.details["sample"], "missedText");
+    assert!(inspect(&mut trace, &ocr_shot(7, PageId::Event), &rules, idle, None).is_none());
+}
+
+#[test]
+fn preference_conflict_archives_once_when_the_default_is_actually_chosen() {
+    let mut rules = RoundObservation::default();
+    rules.route.event.name = Some("渴望的品鉴".into());
+    rules.route.event.title_folded = true;
+    let mut choice = EventDecisionChoice {
+        ordinal: 3,
+        label: None,
+        confirming: false,
+        fallback: false,
+        consensus: false,
+        preference_rank: None,
+        verified_default: true,
+        preference_conflict: false,
+    };
+    let mut trace = IncidentTrace::default();
+    let observe = |trace: &mut IncidentTrace, choice: &EventDecisionChoice, seq| {
+        let frame = ocr_shot(seq, PageId::Event);
+        let step = click(seq, ActionTag::EventChoice, 975, 575);
+        trace.observe(IncidentObservation {
+            now_ms: seq * 750,
+            season: Season::S3,
+            visit: PageVisit(1),
+            confirmed: true,
+            postcondition: false,
+            step: &step,
+            image: &frame.image,
+            diagnosis: &frame.diagnosis,
+            rules: &rules,
+            event_choice: Some(choice),
+        })
+    };
+    assert!(observe(&mut trace, &choice, 1).is_none());
+    choice.preference_conflict = true;
+    let sample = observe(&mut trace, &choice, 2).unwrap();
+    assert_eq!(sample.details["sample"], "preferenceConflict");
+    assert_eq!(sample.details["selectedPosition"], 3);
+    assert_eq!(sample.frames.len(), 1);
+    assert!(observe(&mut trace, &choice, 3).is_none());
+}
+
+#[test]
 fn event_variant_at_choice_is_not_a_wait_or_a_claim_of_progress() {
     let mut rules = RoundObservation::default();
     let event = &mut rules.route.event;
@@ -962,6 +1303,7 @@ fn event_variant_at_choice_is_not_a_wait_or_a_claim_of_progress() {
     let sample = inspect(&mut trace, &choice, &rules, tap, None).unwrap();
     assert_eq!(sample.details["sample"], "optionVariant");
     assert_eq!(sample.details["outcome"], "selecting");
+    assert_eq!(sample.title, "事件选项变体 · 选择时采样");
     assert_eq!(sample.frames[0].diagnosis.frame.sequence, 241);
     assert!(!sample.title.contains("等待"));
     assert!(
@@ -1003,7 +1345,7 @@ fn normal_event_confirmation_and_folding_do_not_archive() {
             issue: Some(EventReviewIssue::IncompleteOptions),
         });
         trace.observe(IncidentObservation {
-            fallback_ordinal: None,
+            event_choice: None,
             now_ms: sequence * 500,
             season: Season::S4,
             visit: PageVisit(1),
@@ -1042,7 +1384,7 @@ fn same_unadvanced_delivered_action_and_actual_driver_failure_have_distinct_keys
         let shot = shot(seq, PageId::Formation);
         let step = click(seq, ActionTag::TeamEnter, 100, 200);
         trace.observe(IncidentObservation {
-            fallback_ordinal: None,
+            event_choice: None,
             now_ms: seq * 1000,
             season: Season::S4,
             visit: PageVisit(1),

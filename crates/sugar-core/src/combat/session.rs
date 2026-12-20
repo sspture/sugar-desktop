@@ -549,7 +549,7 @@ impl CombatState {
                 return self.manual("当前出现游戏自律，请核对是否仍在出击中");
             }
             if view.manual_lock && cfg.strategy == Strategy::Auto {
-                return self.manual("本场游戏自律已锁定，可切换友纪出牌");
+                return self.manual(super::GAME_AUTO_UNAVAILABLE);
             }
             let Some(auto) = view.auto.or_else(|| view.manual_lock.then_some(false)) else {
                 return self.waiting(

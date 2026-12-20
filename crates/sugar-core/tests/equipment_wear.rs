@@ -256,6 +256,185 @@ fn delayed_free_gear_receipt_does_not_need_input_ownership() {
 }
 
 #[test]
+fn free_gear_verified_banner_can_credit_the_body_after_settlement_without_crediting_the_mark() {
+    use sugar_core::reward_flow::EquipmentReceiptText;
+
+    for heading_on_first_frame in [false, true] {
+        let mut round = game(true);
+        send_assignment(
+            &mut round,
+            0,
+            view(BEST, EngravingRead::Known(MARK.into())),
+            DeliveryReport::Sent,
+        );
+        let mut notice = RoundObservation::default();
+        for t in [1250, 1500, 1750, 2000] {
+            if heading_on_first_frame || t >= 1750 {
+                notice.recipient.readback.equipment_receipt_text =
+                    Some(EquipmentReceiptText::UnreadAward);
+            }
+            step(&mut round, t, PageId::Notice, &notice, DeliveryReport::Sent);
+            assert!(round.goals.worn_gear(SLOT).is_none());
+        }
+        for t in [2250, 2500, 2750] {
+            step(
+                &mut round,
+                t,
+                PageId::Settlement,
+                &RoundObservation::default(),
+                DeliveryReport::Sent,
+            );
+        }
+        assert_eq!(round.goals.worn_gear(SLOT).unwrap().name.as_str(), BEST);
+        assert_eq!(
+            round
+                .goals
+                .target_receipt_count(GoalKind::Gear(SLOT), &BEST.into()),
+            1
+        );
+        assert_eq!(
+            round
+                .goals
+                .target_receipt_count(GoalKind::Engraving, &MARK.into()),
+            0
+        );
+        assert_eq!(round.goals.slot_engraving(SLOT), None);
+    }
+}
+
+#[test]
+fn free_gear_banner_does_not_bridge_conflicts_or_a_different_flow() {
+    use sugar_core::reward_flow::EquipmentReceiptText;
+    use sugar_core::{ReceiptEvidence, TransactionId};
+
+    for case in [
+        "unmatched title",
+        "different item",
+        "different slot",
+        "cancel",
+        "actor changed",
+        "gear changed",
+        "different notice",
+        "foreign receipt",
+        "expired",
+        "unknown delivery",
+    ] {
+        let mut round = game(false);
+        let original = view(BEST, EngravingRead::Blank);
+        let tx = send_assignment(
+            &mut round,
+            0,
+            original.clone(),
+            if case == "unknown delivery" {
+                DeliveryReport::DeliveryUnknown
+            } else {
+                DeliveryReport::Sent
+            },
+        );
+        let blank = RoundObservation::default();
+        let mut at = 1250;
+        if matches!(case, "actor changed" | "gear changed") {
+            let mut changed = original;
+            if case == "actor changed" {
+                changed.recipient.selected = [Some(false), Some(true), Some(false)];
+            } else {
+                changed.equipment.recipient.name = Some(NEXT.into());
+                changed.recipient.selected[0] = Some(true);
+            }
+            step(
+                &mut round,
+                at,
+                PageId::EquipmentRecipient,
+                &changed,
+                DeliveryReport::Sent,
+            );
+            at += 250;
+        }
+        let mut notice = RoundObservation::default();
+        notice.recipient.readback.equipment_receipt_text = Some(EquipmentReceiptText::UnreadAward);
+        for offset in [0, 250] {
+            step(
+                &mut round,
+                at + offset,
+                PageId::Notice,
+                &notice,
+                DeliveryReport::Sent,
+            );
+        }
+        at += 500;
+        match case {
+            "unmatched title" => {
+                notice.recipient.readback.equipment_receipt_text =
+                    Some(EquipmentReceiptText::Unmatched);
+                step(
+                    &mut round,
+                    at,
+                    PageId::Notice,
+                    &notice,
+                    DeliveryReport::Sent,
+                );
+            }
+            "different item" | "different slot" => {
+                notice.recipient.readback.purchase_gear = if case == "different item" {
+                    Some((SLOT, NEXT.into()))
+                } else {
+                    Some((GearSlot::Weapon, BEST.into()))
+                };
+                step(
+                    &mut round,
+                    at,
+                    PageId::Notice,
+                    &notice,
+                    DeliveryReport::Sent,
+                );
+            }
+            "cancel" => {
+                round.control(at, EngineEvent::VerifiedCancel(tx));
+            }
+            "different notice" => {
+                for offset in [0, 250] {
+                    step(
+                        &mut round,
+                        at + offset,
+                        PageId::ItemReceipt,
+                        &blank,
+                        DeliveryReport::Sent,
+                    );
+                }
+                at += 250;
+            }
+            "foreign receipt" => {
+                let frame =
+                    FrameSnapshot::known(at + 1, PageId::Notice).with_receipt(ReceiptEvidence {
+                        action: ActionTag::FreeRewardConfirm,
+                        transaction: TransactionId(999),
+                    });
+                round.on_frame(at, frame, &blank);
+            }
+            "expired" => at = 11_500,
+            _ => {}
+        }
+        for offset in [250, 500, 750] {
+            step(
+                &mut round,
+                at + offset,
+                PageId::Settlement,
+                &blank,
+                DeliveryReport::Sent,
+            );
+        }
+        assert!(round.goals.worn_gear(SLOT).is_none(), "{case}");
+        assert_eq!(
+            round
+                .goals
+                .target_receipt_count(GoalKind::Gear(SLOT), &BEST.into()),
+            0,
+            "{case}"
+        );
+    }
+}
+
+#[test]
 fn delayed_free_gear_evidence_is_scoped_to_the_sent_assignment() {
     for case in [
         "wrong name",
@@ -324,6 +503,144 @@ fn battle_and_event_rewards_follow_the_same_assignment_path() {
             Some(BEST),
             "{origin:?}"
         );
+    }
+}
+
+#[test]
+fn s3_event_gear_is_worn_then_engraved_only_on_the_verified_phantom_theater_map() {
+    use sugar_core::{
+        PageVisit, RuleContext,
+        codex_entry::{CodexDetails, CodexMap},
+        reward_equipment::{EngravableSlot, EngravingOption},
+        route_map::RouteNode,
+        seasons::{Season, SeasonState},
+    };
+    let artifact = "无法理解的古物";
+    let seeks_event = |round: &Round| {
+        let mut rules = round.config.routes.clone();
+        rules.event.s3_event_gear_first = round.config.prioritize_s3_event_gear();
+        let mut route = Default::default();
+        let mut season = round.config.season.clone();
+        season.season = Season::S3;
+        season.farming = true;
+        SeasonState::default().configure_route(
+            &RuleContext {
+                frame: FrameSnapshot::known(1, PageId::Route),
+                now_ms: 0,
+                visit: PageVisit(1),
+                has_suspended: false,
+            },
+            &season,
+            &Default::default(),
+            &round.goals,
+            &mut rules,
+            &mut route,
+        );
+        let weights = route.map_signals.override_weights.unwrap().0;
+        weights[RouteNode::Event as usize - 1] > weights[RouteNode::Shop as usize - 1]
+    };
+    for (map, element, name, allowed) in [
+        (Some(1), 3, artifact, true),
+        (Some(2), 3, artifact, false),
+        (None, 3, artifact, false),
+        (Some(1), 5, artifact, false),
+        (Some(1), 3, BEST, false),
+        (Some(1), 3, "怪异之壳", false),
+    ] {
+        let mut round = configured(
+            &[name],
+            true,
+            Some(GoalTarget::legacy_marks(
+                MarkKind::Equipment,
+                MARK,
+                None,
+                3,
+                true,
+            )),
+            vec![],
+        );
+        round.config.neutral_event_map = Some("幻象剧场".into());
+        round.config.codex.maps = ["幻象剧场", "裁决之沼"]
+            .into_iter()
+            .map(|name| CodexMap {
+                name: name.into(),
+                fixed_element: None,
+            })
+            .collect();
+        round.config.entered_codex = Some(CodexDetails {
+            map,
+            element: Some(element),
+        });
+        let mut seen = view(name, EngravingRead::Blank);
+        seen.equipment.prior_page = Some(PageId::Battle);
+        if !allowed {
+            assert_eq!(
+                act(&mut round, 0, PageId::EquipmentRecipient, &seen).action,
+                ActionTag::RefineFreeEquipment,
+                "{map:?} {element} {name}"
+            );
+            assert!(round.goals.worn_gear(SLOT).is_none());
+            continue;
+        }
+        accept(&mut round, 0, seen, DeliveryReport::Sent, PageId::Story);
+        assert_eq!(round.goals.worn_gear(SLOT).unwrap().name.as_str(), artifact);
+        assert_eq!(
+            round
+                .goals
+                .item(GoalKind::Engraving)
+                .unwrap()
+                .required_remaining(),
+            3
+        );
+        assert_ne!(round.goals.status(), GoalStatus::Collected);
+        assert!(seeks_event(&round));
+
+        let mut scene = RoundObservation::default();
+        scene.equipment.engraving.options = Some(vec![EngravingOption {
+            name: MARK.into(),
+            x: 370,
+            y: 302,
+        }]);
+        scene.equipment.engraving.slots = [
+            EngravableSlot::Available(100, 200),
+            EngravableSlot::Available(400, 200),
+            EngravableSlot::Unavailable,
+        ];
+        assert_eq!(
+            act(&mut round, 3000, PageId::GearEngraving, &scene).input,
+            point(370, 302)
+        );
+        assert_eq!(
+            act(&mut round, 4800, PageId::GearEngraving, &scene).input,
+            point(410, 210)
+        );
+        scene.equipment.engraving.ready = Some(true);
+        assert_eq!(
+            act(&mut round, 6600, PageId::GearEngraving, &scene).action,
+            ActionTag::GearEngravingConfirm
+        );
+        assert!(round.goals.slot_engraving(SLOT).is_none());
+        for at in [8200, 8450, 8700] {
+            step(
+                &mut round,
+                at,
+                PageId::Route,
+                &Default::default(),
+                DeliveryReport::Sent,
+            );
+        }
+        assert_eq!(round.goals.worn_gear(SLOT).unwrap().name.as_str(), artifact);
+        assert_eq!(round.goals.slot_engraving(SLOT).unwrap().as_str(), MARK);
+        assert_eq!(
+            round
+                .goals
+                .item(GoalKind::Engraving)
+                .unwrap()
+                .required_remaining(),
+            2
+        );
+        assert_ne!(round.goals.status(), GoalStatus::Collected);
+        assert!(!seeks_event(&round));
     }
 }
 

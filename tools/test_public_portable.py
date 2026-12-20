@@ -31,3 +31,11 @@ class PublicPortableTests(unittest.TestCase):
     def test_private_outer_file(self):
         with self.assertRaisesRegex(ValueError, "便携包"):
             build.verify(zipped({build.NAME + "/statistics.json": b""}), {})
+
+    def test_release_notes_version_match_and_mismatch(self):
+        notes = "\ufeff友纪战力巡查终端 · 版本更新说明\n\nv0.2.23（2026-12-18）\n- 更新\n".encode("utf-8")
+        self.assertEqual(build.check_release_notes(notes, "0.2.23"), "2026-12-18")
+        with self.assertRaisesRegex(ValueError, "累计说明首个版本不匹配"):
+            build.check_release_notes(notes, "0.2.24")
+        with self.assertRaisesRegex(ValueError, "累计说明首个版本不匹配"):
+            build.check_release_notes("无版本号说明".encode("utf-8"), "0.2.23")

@@ -26,6 +26,7 @@ pub struct AdbDriver {
     serial: String,
     input_allowed: bool,
     reconnect_loopback: bool,
+    ld: Option<crate::LdAdbBinding>,
     verified: bool,
     capture_size: Option<[u32; 2]>,
     active_contact: Option<Point>,
@@ -55,6 +56,7 @@ impl AdbDriver {
             serial,
             input_allowed,
             reconnect_loopback: false,
+            ld: None,
             verified: false,
             capture_size: None,
             active_contact: None,
@@ -75,17 +77,25 @@ impl AdbDriver {
         self
     }
 
-    fn command(&self) -> Command {
+    pub(crate) fn with_ld_binding(mut self, binding: crate::LdAdbBinding) -> Self {
+        self.ld = Some(binding);
+        self
+    }
+
+    fn command(&self) -> DriverResult<Command> {
+        if let Some(binding) = &self.ld {
+            return binding.command();
+        }
         let mut command = Command::new(&self.adb);
         command.args(["-s", &self.serial]);
         command.kill_on_drop(true);
         #[cfg(windows)]
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        command
+        Ok(command)
     }
 
     async fn read(&self, args: &[&str], limit: u64) -> DriverResult<Vec<u8>> {
-        let mut command = self.command();
+        let mut command = self.command()?;
         command.args(args);
         read_stdout(command, limit).await
     }
@@ -93,6 +103,23 @@ impl AdbDriver {
     /// Explicitly check that the selected serial is a usable attached device.
     pub async fn verify_device(&mut self) -> DriverResult<()> {
         self.verified = false;
+        if self.ld.is_some() {
+            // A selected LDPlayer transport never reconnects by serial or by port.
+            let state = self
+                .read(&["get-state"], 128)
+                .await
+                .map_err(|error| match error {
+                    DriverError::Transport("ADB command exited unsuccessfully") => {
+                        DriverError::BackendUnavailable("LDPlayer ADB offline")
+                    }
+                    other => other,
+                })?;
+            if state.trim_ascii() != b"device" {
+                return Err(DriverError::BackendUnavailable("LDPlayer ADB offline"));
+            }
+            self.verified = true;
+            return Ok(());
+        }
         if !self.device_online().await {
             if !self.reconnect_loopback {
                 return Err(DriverError::BackendUnavailable("ADB serial not online"));
@@ -206,7 +233,9 @@ impl AdbDriver {
         self.ensure_device()
             .await
             .map_err(|_| not_sent("ADB serial not online"))?;
-        let mut command = self.command();
+        let mut command = self
+            .command()
+            .map_err(|_| not_sent("LDPlayer connection changed"))?;
         command.args(["shell", "-T", "sh"]);
         InputSession::launch(command).await
     }
@@ -428,7 +457,7 @@ impl InputSession {
     }
 }
 
-async fn read_stdout(mut command: Command, limit: u64) -> DriverResult<Vec<u8>> {
+pub(crate) async fn read_stdout(mut command: Command, limit: u64) -> DriverResult<Vec<u8>> {
     command
         .kill_on_drop(true)
         .stdin(Stdio::null())

@@ -97,21 +97,37 @@ fn delayed_login_outlasts_the_general_watchdog_but_only_on_login() {
 }
 
 #[test]
-fn flash_backdrop_preserves_choices_for_a_stable_preset_without_a_board_id() {
+fn flash_backdrop_allows_two_taps_and_yields_to_restored_evidence() {
     use sugar_core::reward_cards::FlashBadge;
-    for stable in [false, true] {
+    for (restores_at, preset, first_tap) in
+        [(7000, true, 7500), (11000, true, 0), (11000, false, 0)]
+    {
         let mut cfg = RoundConfig::default();
         cfg.cards.enabled = true;
         let mut round = run(cfg, vec![]);
-        let mut first = None;
-        for seq in 1..=20 {
+        round.engine = sugar_core::Engine::new(
+            EngineConfig {
+                watchdog: sugar_core::Watchdog::Recover,
+                ..Default::default()
+            },
+            0,
+        );
+        let mut taps = vec![];
+        for seq in 1..=40 {
             let now = (seq - 1) * 500;
             let mut view = RoundObservation::default();
+            view.cards.skip_ready = Some(true);
             view.cards.flash_right_skip_ready = Some(true);
-            if now == 7000 || (stable && now > 7000) {
+            let restored = now >= restores_at;
+            if restored {
                 view.cards.flash_visible = [Some(true); 3];
-                view.cards.flash_badges = [Some(FlashBadge::Ordinary); 3];
-                view.cards.recommendations[0] = Some(true);
+                view.cards.flash_badges = [
+                    Some(FlashBadge::Ordinary),
+                    Some(FlashBadge::Divine),
+                    Some(FlashBadge::Divine),
+                ];
+                view.cards.recommendations = [Some(false); 6];
+                view.cards.recommendations[0] = Some(preset);
             } else {
                 // Background colors alone can make two slots appear occupied.
                 view.cards.flash_visible = [Some(false), Some(true), Some(true)];
@@ -123,18 +139,114 @@ fn flash_backdrop_preserves_choices_for_a_stable_preset_without_a_board_id() {
             {
                 EngineStep::Wait(_) => {}
                 EngineStep::Act(intent) => {
-                    first = Some((now, intent.action, intent.input));
-                    break;
+                    assert_eq!(intent.action, ActionTag::FlashEffectChoose, "{now}");
+                    assert_eq!(
+                        intent.input,
+                        InputCommand::Tap([if restored { 323 } else { 646 }, 333].into()),
+                        "{now}"
+                    );
+                    taps.push(now);
+                    sent(&mut round, now + 1, &intent);
+                    if restored {
+                        break;
+                    }
                 }
                 other => panic!("{other:?}"),
             }
         }
-        let (at, action, input) = first.expect("blank frames must also reach a bounded exit");
-        if stable {
-            assert_eq!((at, action), (7500, ActionTag::FlashEffectChoose));
-            assert_eq!(input, InputCommand::Tap([323, 333].into()));
+        if first_tap > 0 {
+            assert_eq!(taps, [first_tap]);
         } else {
-            assert_eq!(action, ActionTag::FlashEffectSkip);
+            assert_eq!(taps.len(), 3);
+            assert!((8000..=9000).contains(&taps[0]));
+            assert!(taps[1] >= taps[0] + 1500);
+            assert!(taps[2] <= 13000);
+        }
+    }
+}
+
+#[test]
+fn flash_backdrop_retries_the_selected_slot_before_a_bounded_exit() {
+    use sugar_core::{Watchdog, reward_cards::FlashBadge};
+    for first_is_preset in [true, false] {
+        for (skip_point, watchdog) in [
+            (Some([915, 669]), Watchdog::Disabled),
+            (Some([1160, 669]), Watchdog::Disabled),
+            (None, Watchdog::Disabled),
+            (None, Watchdog::Recover),
+        ] {
+            let mut round = run(RoundConfig::default(), vec![]);
+            round.engine = sugar_core::Engine::new(
+                EngineConfig {
+                    watchdog,
+                    ..Default::default()
+                },
+                0,
+            );
+            let chosen = InputCommand::Tap([if first_is_preset { 323 } else { 646 }, 333].into());
+            let mut taps = Vec::new();
+            let mut skips = 0;
+            let mut finished = false;
+            for seq in 1..=40 {
+                let at = (seq - 1) * 500;
+                let mut view = RoundObservation::default();
+                let clear = first_is_preset && taps.is_empty();
+                view.cards.flash_blank_candidate = !clear;
+                view.cards.flash_visible = [Some(clear); 3];
+                if clear {
+                    view.cards.flash_badges = [Some(FlashBadge::Ordinary); 3];
+                    view.cards.recommendations[0] = Some(true);
+                }
+                view.cards.skip_ready = Some(skip_point == Some([915, 669]));
+                view.cards.flash_right_skip_ready = Some(skip_point == Some([1160, 669]));
+                let step = round
+                    .on_frame(at, frame(seq, PageId::FlashEffect, None), &view)
+                    .engine;
+                match step {
+                    EngineStep::Act(action) => {
+                        match action.action {
+                            ActionTag::FlashEffectChoose => {
+                                assert_eq!(action.input, chosen, "{at}");
+                                assert!(skips == 0 && taps.len() < 2, "{at}");
+                                taps.push(at);
+                            }
+                            ActionTag::FlashEffectSkip => {
+                                assert_eq!(
+                                    action.input,
+                                    InputCommand::Tap(skip_point.unwrap().into())
+                                );
+                                assert!(at >= taps[1] + 1500, "{at}");
+                                skips += 1;
+                            }
+                            ActionTag::RecoveryBack
+                                if watchdog == Watchdog::Recover && skip_point.is_none() =>
+                            {
+                                assert!(at >= taps[1] + 1500, "{at}");
+                                finished = true;
+                                break;
+                            }
+                            _ => panic!("{action:?} at {at}"),
+                        }
+                        sent(&mut round, at + 1, &action);
+                    }
+                    EngineStep::HoldForUser(PauseReason::ActionNeedsUser)
+                        if watchdog == Watchdog::Disabled =>
+                    {
+                        assert!(at >= taps[1] + 1500, "{at}");
+                        finished = true;
+                        break;
+                    }
+                    EngineStep::Wait(_) => {}
+                    other => panic!("{other:?} at {at}"),
+                }
+            }
+            let first = if first_is_preset { 1000 } else { 8500 };
+            assert_eq!(taps, [first, first + 1500]);
+            assert_eq!(skips, if skip_point.is_some() { 2 } else { 0 });
+            assert!(
+                finished,
+                "{first_is_preset:?}, {skip_point:?}, {watchdog:?}: {taps:?}"
+            );
         }
     }
 }
@@ -457,7 +569,7 @@ fn s5_last_unread_slot_only_credits_a_verified_assignment() {
         (None, Some("女子"), false, 1, true),
         (None, None, false, 1, false),
         (None, None, true, 0, true),
-        (Some("女子"), Some("王国"), false, 1, false),
+        (Some("女子"), Some("王国"), false, 0, true),
         (Some("王国"), Some("女子"), false, 1, false),
     ] {
         let mut config = RoundConfig::default();
@@ -556,6 +668,86 @@ fn frozen_s5_confirmation_has_a_bounded_exit_without_a_receipt() {
 }
 
 #[test]
+fn provisional_memory_pick_does_not_commit_failure_before_confirmation() {
+    use sugar_core::MemoryIdentity;
+    for late in [false, true] {
+        for report in [
+            DeliveryReport::Sent,
+            DeliveryReport::DeliveryUnknown,
+            DeliveryReport::NotSent,
+        ] {
+            let mut config = RoundConfig::default();
+            config.power.memory_enabled = true;
+            config.power.actor = Some(GoalActor::Top);
+            let mut round = run(
+                config,
+                vec![GoalTarget::memory("王国", true, MemoryIdentity::Target)],
+            );
+            let mut view = RoundObservation::default();
+            view.power.cards_ready = Some(true);
+            for (candidate, title) in view
+                .power
+                .candidates
+                .iter_mut()
+                .zip(["约定", "女子", "丧失"])
+            {
+                candidate.title = Some(title.into());
+                candidate.refresh_available = Some(false);
+                candidate.refresh_remaining = Some(0);
+            }
+            let mut seq = 0;
+            let mut drive = |round: &mut Round, view: &RoundObservation, action, delivery| {
+                for _ in 0..12 {
+                    seq += 1;
+                    let at = seq * 600;
+                    let step = round
+                        .on_frame(at, frame(seq, PageId::MemoryOffer, None), view)
+                        .engine;
+                    if matches!(step, EngineStep::Act(_)) {
+                        let intent = tap(step, action);
+                        round.control(at, EngineEvent::Delivery(intent.attempt, delivery));
+                        return intent.input;
+                    }
+                }
+                panic!("no {action:?}");
+            };
+            drive(
+                &mut round,
+                &view,
+                ActionTag::SelectCard,
+                DeliveryReport::Sent,
+            );
+            assert!(round.goals.wants(GoalKind::Memory, None));
+            assert!(!round.common.escape_requested);
+            view.power.confirmation_ready = Some(true);
+            view.power.selected_center = Some(324);
+            if late {
+                view.power.candidates[1].title = Some("王国".into());
+                assert_eq!(
+                    drive(
+                        &mut round,
+                        &view,
+                        ActionTag::SelectCard,
+                        DeliveryReport::Sent
+                    ),
+                    InputCommand::Tap(LogicalPoint::new(646, 311))
+                );
+                view.power.selected_center = Some(646);
+            }
+            drive(&mut round, &view, ActionTag::MemoryConfirm, report);
+            assert_eq!(
+                round.common.escape_requested,
+                !late && report == DeliveryReport::Sent
+            );
+            assert_eq!(
+                round.goals.wants(GoalKind::Memory, None),
+                late || report != DeliveryReport::Sent
+            );
+        }
+    }
+}
+
+#[test]
 fn sent_memory_confirm_losing_its_highlight_cannot_wait_forever() {
     check_stalled_confirmation(sugar_core::Watchdog::Disabled, true, DeliveryReport::Sent);
 }
@@ -643,6 +835,65 @@ fn check_stalled_confirmation(
 }
 
 #[test]
+fn s5_memory_recipient_uses_the_current_cultivation_position() {
+    use sugar_core::{GoalActor::*, MemoryIdentity};
+
+    for (cultivation, y) in [(Top, 215), (Middle, 375), (Bottom, 535)] {
+        for specified in [false, true] {
+            let mut config = RoundConfig::default();
+            config.season.season = sugar_core::seasons::Season::S5;
+            config.power.memory_enabled = specified;
+            config.recipient.enabled = true;
+            let targets = specified
+                .then(|| {
+                    GoalTarget::memory("单独费用", true, MemoryIdentity::AnyOf(vec!["王国".into()]))
+                })
+                .into_iter()
+                .collect();
+            let mut round = run(config, targets);
+            round.choose_cultivation(cultivation);
+            let mut sequence = 0;
+            let mut next_action = |page, view: &RoundObservation, tag| {
+                for _ in 0..12 {
+                    sequence += 1;
+                    let now = sequence * 600;
+                    let step = round
+                        .on_frame(now, frame(sequence, page, None), view)
+                        .engine;
+                    if matches!(step, EngineStep::Act(_)) {
+                        let action = tap(step, tag);
+                        sent(&mut round, now, &action);
+                        return action.input;
+                    }
+                }
+                panic!("missing {tag:?} for {cultivation:?}, specified={specified}");
+            };
+            let mut view = RoundObservation::default();
+            view.power.cards_ready = Some(true);
+            view.power.candidates[0].title = Some("王国".into());
+            view.power.candidates[0].recommended = Some(true);
+            assert_eq!(
+                next_action(PageId::MemoryOffer, &view, ActionTag::SelectCard),
+                InputCommand::Tap(LogicalPoint::new(324, 311))
+            );
+            view.power.confirmation_ready = Some(true);
+            view.power.selected_center = Some(324);
+            next_action(PageId::MemoryOffer, &view, ActionTag::MemoryConfirm);
+
+            view.recipient.memory_title = Some("王国".into());
+            assert_eq!(
+                next_action(PageId::CardRecipient, &view, ActionTag::SelectCard),
+                InputCommand::Tap(LogicalPoint::new(832, y)),
+                "cultivation={cultivation:?}, specified={specified}"
+            );
+            view.recipient.selected[usize::from((y - 215) / 160)] = Some(true);
+            view.recipient.free_ready = Some(true);
+            next_action(PageId::CardRecipient, &view, ActionTag::FreeRewardConfirm);
+        }
+    }
+}
+
+#[test]
 fn selected_memory_preset_bridges_unread_assignment_title_but_not_a_different_card() {
     use sugar_core::MemoryIdentity;
 
@@ -651,11 +902,15 @@ fn selected_memory_preset_bridges_unread_assignment_title_but_not_a_different_ca
         Normal,
         DifferentOffer,
         DifferentRecipientTitle,
+        RecoveredRecipientTitle,
+        LateRecipientTitle,
         AmbiguousActor,
         Cancelled,
         Banner(&'static str),
         UnreadThen(PageId, DeliveryReport),
         Transition(PageId, u64, DeliveryReport),
+        UnreadOffer(DeliveryReport),
+        RecoveredNeighbor,
         OtherReward,
         Delivery(DeliveryReport),
     }
@@ -667,7 +922,11 @@ fn selected_memory_preset_bridges_unread_assignment_title_but_not_a_different_ca
         (true, Some("王国"), Normal, true),
         (true, Some("压抑"), Normal, false),
         (true, None, DifferentRecipientTitle, false),
+        (true, Some("王国"), RecoveredRecipientTitle, true),
+        (false, Some("王国"), RecoveredRecipientTitle, true),
+        (false, Some("王国"), LateRecipientTitle, true),
         (false, None, Normal, false),
+        (false, None, Banner("记忆：王国"), true),
         (true, None, DifferentOffer, false),
         (true, None, AmbiguousActor, false),
         (true, None, Cancelled, false),
@@ -710,6 +969,10 @@ fn selected_memory_preset_bridges_unread_assignment_title_but_not_a_different_ca
         (true, None, UnreadThen(Route, NotSent), false),
         (true, None, UnreadThen(Route, DeliveryUnknown), false),
         (true, None, UnreadThen(Route, TimedOut), false),
+        (true, None, UnreadOffer(Sent), true),
+        (false, Some("王国"), UnreadOffer(Sent), true),
+        (true, None, UnreadOffer(DeliveryUnknown), false),
+        (true, Some("王国"), RecoveredNeighbor, true),
         (true, None, OtherReward, false),
         (true, None, Delivery(DeliveryReport::NotSent), false),
         (true, None, Delivery(DeliveryReport::DeliveryUnknown), false),
@@ -733,21 +996,42 @@ fn selected_memory_preset_bridges_unread_assignment_title_but_not_a_different_ca
         view.power.cards_ready = Some(true);
         view.power.candidates[0].title = Some("王国".into());
         view.power.candidates[0].recommended = Some(preset);
+        if matches!(case, UnreadOffer(_) | RecoveredNeighbor) {
+            view.power.candidates[0].title = None;
+            for candidate in &mut view.power.candidates {
+                candidate.refresh_available = Some(false);
+                candidate.refresh_remaining = Some(0);
+            }
+            for (candidate, title) in view.power.candidates[1..].iter_mut().zip(["女子", "丧失"])
+            {
+                candidate.title = Some(title.into());
+                candidate.recommended = Some(false);
+            }
+        }
         let mut seq = 0;
         let mut now = 0;
         let mut drive = |round: &mut Round, view: &RoundObservation, page, kind| {
-            if kind == ActionTag::FreeRewardConfirm && case == DifferentRecipientTitle {
+            if kind == ActionTag::FreeRewardConfirm
+                && matches!(
+                    case,
+                    DifferentRecipientTitle | RecoveredRecipientTitle | LateRecipientTitle
+                )
+            {
                 let mut before_ready = view.clone();
-                before_ready.recipient.free_ready = Some(false);
-                before_ready.recipient.card_title = Some("记忆：压抑".into());
+                before_ready.recipient.memory_title = None;
+                if case != LateRecipientTitle {
+                    before_ready.recipient.card_title = Some("记忆：压抑".into());
+                    before_ready.recipient.free_ready = Some(false);
+                }
                 seq += 1;
                 now += 900;
-                assert!(matches!(
-                    round
-                        .on_frame(now, frame(seq, page, None), &before_ready)
-                        .engine,
-                    EngineStep::Wait(_)
-                ));
+                let step = round
+                    .on_frame(now, frame(seq, page, None), &before_ready)
+                    .engine;
+                assert!(
+                    matches!(step, EngineStep::Wait(_)),
+                    "{case:?} preset={preset}: {step:?}"
+                );
             }
             for _ in 0..12 {
                 seq += 1;
@@ -757,7 +1041,10 @@ fn selected_memory_preset_bridges_unread_assignment_title_but_not_a_different_ca
                     let intent = tap(step, kind);
                     if let (
                         ActionTag::FreeRewardConfirm,
-                        Delivery(report) | UnreadThen(_, report) | Transition(_, _, report),
+                        Delivery(report)
+                        | UnreadThen(_, report)
+                        | Transition(_, _, report)
+                        | UnreadOffer(report),
                     ) = (kind, case)
                     {
                         round.control(now, EngineEvent::Delivery(intent.attempt, report));
@@ -773,7 +1060,7 @@ fn selected_memory_preset_bridges_unread_assignment_title_but_not_a_different_ca
                     return intent;
                 }
             }
-            panic!("missing {kind:?} for preset={preset}, title={title:?}");
+            panic!("missing {kind:?} on {page:?} for {case:?}, preset={preset}, title={title:?}");
         };
         drive(
             &mut round,
@@ -781,8 +1068,24 @@ fn selected_memory_preset_bridges_unread_assignment_title_but_not_a_different_ca
             PageId::MemoryOffer,
             ActionTag::SelectCard,
         );
+        assert!(round.goals.wants(GoalKind::Memory, None));
         view.power.confirmation_ready = Some(true);
         view.power.selected_center = Some(324);
+        if case == RecoveredNeighbor {
+            view.power.candidates[1].title = Some("王国".into());
+            let corrected = drive(
+                &mut round,
+                &view,
+                PageId::MemoryOffer,
+                ActionTag::SelectCard,
+            );
+            assert_eq!(
+                corrected.input,
+                InputCommand::Tap(LogicalPoint::new(646, 311))
+            );
+            assert!(round.goals.wants(GoalKind::Memory, None));
+            view.power.selected_center = Some(646);
+        }
         if case == DifferentOffer {
             // All three new names are known. An unread slot could still be the target.
             view.power.candidates[0].title = Some("压抑".into());
@@ -804,6 +1107,9 @@ fn selected_memory_preset_bridges_unread_assignment_title_but_not_a_different_ca
             ActionTag::MemoryConfirm,
         );
         let mut recipient = RoundObservation::default();
+        if case == RecoveredNeighbor {
+            recipient.recipient.memory_title = title.map(Into::into);
+        }
         let selected = drive(
             &mut round,
             &recipient,
@@ -857,7 +1163,7 @@ fn selected_memory_preset_bridges_unread_assignment_title_but_not_a_different_ca
                 round.on_frame(now, frame(seq, page, None), &RoundObservation::default());
             }
             assert_eq!(round.goals.required_complete(), wanted, "{case:?}");
-        } else if case != Normal {
+        } else if !matches!(case, Normal | RecoveredRecipientTitle | LateRecipientTitle) {
             let title = if let Banner(name) = case {
                 name
             } else {
@@ -909,15 +1215,17 @@ fn selected_memory_preset_bridges_unread_assignment_title_but_not_a_different_ca
         assert_eq!(
             round.goals.progress_known(GoalKind::Memory),
             wanted
-                || !matches!(
-                    case,
-                    Banner(_)
-                        | OtherReward
-                        | UnreadThen(_, Sent | DeliveryUnknown | TimedOut)
-                        | Transition(_, _, DeliveryUnknown | TimedOut)
-                        | Transition(_, 10200, Sent)
-                        | Delivery(DeliveryUnknown | TimedOut)
-                ),
+                || (preset || title.is_some())
+                    && !matches!(
+                        case,
+                        Banner(_)
+                            | OtherReward
+                            | UnreadThen(_, Sent | DeliveryUnknown | TimedOut)
+                            | Transition(_, _, DeliveryUnknown | TimedOut)
+                            | Transition(_, 10200, Sent)
+                            | Delivery(DeliveryUnknown | TimedOut)
+                            | UnreadOffer(DeliveryUnknown)
+                    ),
             "{case:?}"
         );
     }
@@ -1617,6 +1925,7 @@ fn copy_actor_fallback_confirms_after_two_unanswered_confirmations() {
 #[test]
 fn storage_retries_next_when_the_first_tap_does_not_change_the_page() {
     let mut round = run(RoundConfig::default(), Vec::new());
+    round.entry.begin_new_run(0);
     let mut view = RoundObservation::default();
     view.common.storage.qualified = true;
     view.common.storage.cultivation_slot = 1;

@@ -9,13 +9,35 @@
   <link rel="icon" type="image/png" href="app-icon.png">
   <link rel="stylesheet" href="theme.css">
   <link rel="stylesheet" href="app.css">
+  <link rel="stylesheet" href="catalog-art.css">
   <link rel="stylesheet" href="plan.css">
+  <link rel="stylesheet" href="profiles.css">
   <link rel="stylesheet" href="statistics.css">
   <link rel="stylesheet" href="battle.css">
   <link rel="stylesheet" href="battle-preview.css">
+  <link rel="stylesheet" href="mini.css">
   <script type="module" src="app.js"></script>
 </head>
 <body>
+  <section id="mini" aria-label="迷你模式" hidden>
+    <div class="mini-head">
+      <span id="mini-avatar" class="mini-avatar" hidden></span>
+      <div class="mini-identity"><strong id="mini-character">友纪</strong><span id="mini-map"></span></div>
+      <span class="pill neutral" id="mini-state"></span>
+      <time id="mini-elapsed" title="本次刷取">00:00:00</time>
+      <button type="button" class="action quiet" id="mini-pin" aria-pressed="false" aria-label="置顶" title="置顶"><svg class="icon" aria-hidden="true" viewBox="0 0 16 16"><path d="m6 2 8 8m-7-7-3 5-2 .5L7.5 14l.5-2 5-3M5 11l-3 3"/></svg></button>
+      <button type="button" class="action quiet" id="mini-expand" aria-label="还原主控台" title="还原主控台"><svg class="icon" aria-hidden="true" viewBox="0 0 16 16"><path d="M9 2h5v5m0-5L9 7M7 14H2V9m0 5 5-5"/></svg></button>
+    </div>
+    <div class="mini-plan"><span id="mini-limit"></span><span id="mini-device" hidden></span></div>
+    <progress id="mini-bar" aria-labelledby="mini-limit" hidden></progress>
+    <div class="mini-message">
+      <p id="mini-action" role="status"></p>
+      <button type="button" class="action primary" id="mini-choose-cultivation" hidden>还原并手选</button>
+    </div>
+    <div id="mini-footer">
+      <span id="mini-required"></span><span id="mini-count"></span>
+    </div>
+  </section>
   <a class="skip" href="#main">跳至主内容</a>
   <div class="workspace">
     <header class="top">
@@ -29,7 +51,7 @@
           <button type="button" data-page="battle" title="战斗"><svg class="icon" aria-hidden="true" viewBox="0 0 16 16"><path d="M4 12.5 1.7 4.7a1 1 0 0 1 .7-1.2l5.2-1.6"/><rect x="6" y="3.7" width="8" height="10.4" rx="1.3"/><path d="m10 6.6-1.7 2.3 1.7 2.3 1.7-2.3z"/></svg><span>战斗</span></button>
           <button type="button" data-page="settings" title="运行参数"><svg class="icon" aria-hidden="true" viewBox="0 0 16 16"><path d="M2.5 4.5h4.25m2.5 0h4.25m-11 7h7.25m2.5 0h1.25"/><circle cx="8" cy="4.5" r="1.25"/><circle cx="11" cy="11.5" r="1.25"/></svg><span>运行参数</span></button>
           <button type="button" data-page="statistics" title="统计"><svg class="icon" aria-hidden="true" viewBox="0 0 16 16"><path d="M2.5 2.5v11h11M5.75 10.75V8.5m3 2.25V5.75m3 5V3.75"/></svg><span>统计</span></button>
-          <button type="button" data-page="profiles" title="存档"><svg class="icon" aria-hidden="true" viewBox="0 0 16 16"><path d="M4 2.5h6l2 2v9H4zM6 2.5v4h4m-4 4h4"/></svg><span>存档</span></button>
+          <button type="button" data-page="profiles" title="方案"><svg class="icon" aria-hidden="true" viewBox="0 0 16 16"><path d="M4 2.5h6l2 2v9H4zM6 2.5v4h4m-4 4h4"/></svg><span>方案</span></button>
           <button type="button" data-page="resources" title="设置"><svg class="icon" aria-hidden="true" viewBox="0 0 16 16"><path d="M2 5.5V4.25A1.25 1.25 0 0 1 3.25 3H6l1.5 1.5h5.25A1.25 1.25 0 0 1 14 5.75v6A1.25 1.25 0 0 1 12.75 13h-9.5A1.25 1.25 0 0 1 2 11.75V5.5Z"/><path d="M5.25 9h5.5"/></svg><span>设置</span></button>
         </nav>
       </div>
@@ -53,9 +75,9 @@
       <section id="page-console" class="page console-page">
         <section class="surface connection" id="connection-panel" aria-label="模拟器连接">
           <div class="connection-controls">
-            <select id="connection-source" aria-label="连接方式"><option value="mumu">MuMu 模拟器</option><option value="adb">手动 ADB</option></select>
+            <select id="connection-source" aria-label="连接方式"><option value="mumu">MuMu 模拟器</option><option value="ldPlayer">雷电模拟器</option><option value="adb">手动 ADB</option></select>
             <div class="instance-control" id="mumu-picker">
-              <select id="mumu-instance" aria-label="MuMu 实例"><option value="">等待查找实例</option></select>
+              <select id="mumu-instance" aria-label="MuMu 实例" aria-describedby="mumu-hint"><option value="">等待查找实例</option></select>
               <button class="action icon-button" type="button" id="refresh-devices" aria-label="刷新实例" title="刷新实例"><svg class="icon" aria-hidden="true" viewBox="0 0 16 16"><path d="M13 6.5A5.25 5.25 0 1 0 13 9.5M13 3.5v3h-3"/></svg></button>
             </div>
             <div id="adb-picker" hidden>
@@ -63,50 +85,81 @@
             </div>
             <div id="connect-slot"><button class="action primary" type="button" id="connect" disabled>连接</button></div>
           </div>
+          <p class="connection-hint" id="mumu-hint" role="status" hidden></p>
+          <div class="mumu-directory-actions connection-help" id="mumu-help-actions" hidden>
+            <button type="button" class="action quiet" id="open-mumu-directory">选择安装目录</button>
+            <button type="button" class="action quiet" id="use-manual-adb">使用手动 ADB</button>
+          </div>
         </section>
 
-        <div class="surface monitor-grid" id="monitor-grid">
-          <section class="status-panel" aria-labelledby="status-title">
-            <div class="section-heading">
-              <h2 id="status-title">当前场景</h2>
+        <div class="monitor-grid" id="monitor-grid">
+          <section class="surface status-panel" aria-labelledby="page-name">
+            <div class="cultivation-heading">
+              <div class="cultivation-portrait" id="cultivation-portrait" hidden></div>
+              <div class="cultivation-identity">
+                <span class="cultivation-kicker" id="status-title">下次刷取</span>
+                <h2 id="page-name">等待识别</h2>
+                <p class="cultivation-style" id="cultivation-style" hidden></p>
+                <p class="cultivation-context" id="cultivation-context" hidden></p>
+              </div>
+              <div class="cultivation-actions">
+                <span id="run-state" class="pill neutral"><i></i>空闲</span>
+              <button type="button" class="action quiet" id="mini-open" title="切换到迷你模式"><svg class="icon" aria-hidden="true" viewBox="0 0 16 16"><rect x="1.5" y="2.5" width="13" height="11" rx="2"/><path d="M7 7h5v4H7z" fill="currentColor"/></svg>迷你模式</button>
+              </div>
             </div>
-            <div class="page-observation">
-              <strong id="page-name">等待识别</strong>
-              <span id="run-state" class="pill neutral"><i></i>空闲</span>
+            <div class="run-times">
+              <span>本次刷取 <time id="run-elapsed">00:00:00</time></span>
+              <span>本轮用时 <time id="round-elapsed">00:00:00</time></span>
             </div>
-            <dl class="metrics">
-              <div><dt id="checkpoint-label">当前楼层</dt><dd id="checkpoint">—</dd></div>
-              <div><dt id="remove-label">删卡剩额</dt><dd id="remove-quota">—</dd></div>
-              <div><dt id="copy-label">复制剩额</dt><dd id="copy-quota">—</dd></div>
-              <div><dt id="progress-label">本次通关</dt><dd id="progress-value">—</dd></div>
+            <div class="console-formation" id="formation-slot-panel" hidden>
+              <span id="formation-slot-label">编队</span>
+              <div class="formation-portraits" id="console-formation-portraits"></div>
+              <button type="button" class="action quiet" id="console-recommendations" hidden>选择推荐方案</button>
+              <button type="button" class="action quiet" id="console-edit-formation">编辑编队</button>
+            </div>
+            <p class="preset-reminder" id="preset-reminder">💡 开刷前，请在游戏内只为<span id="preset-reminder-character">当前培养角色</span>启用预设，其他两名队员请关闭预设。</p>
+            <dl class="plan-conditions" hidden>
+              <div id="plan-keep-row"><dt>留档</dt><dd id="plan-keep"></dd></div>
+            </dl>
+            <dl class="cultivation-metrics" id="cultivation-metrics">
+              <div><dt>本次通关</dt><dd id="cultivation-rounds">0 轮</dd></div>
+              <div><dt>达标留档</dt><dd id="cultivation-saves">0 份</dd></div>
+              <div><dt>停止条件</dt><dd><button type="button" class="plan-limit-link" id="plan-limit" title="调整下次运行的停止条件">—</button></dd></div>
             </dl>
           </section>
 
-          <section class="logs-panel" aria-labelledby="logs-title">
-            <div class="section-heading"><h2 id="logs-title">运行日志</h2><div class="log-tools"><button type="button" class="action quiet" id="open-diagnostic-records" aria-haspopup="dialog">诊断记录</button></div></div>
-            <div id="last-review" hidden>
-              <button type="button" class="review-link" id="review-link">
-                <span id="last-summary"></span>
-                <span id="last-outcomes" class="outcomes" aria-hidden="true"></span>
-                <span class="review-foot"><span id="last-caption"></span><span>查看统计<svg class="icon" aria-hidden="true" viewBox="0 0 16 16"><path d="M3 8h10m-4-4 4 4-4 4"/></svg></span></span>
-              </button>
+          <section class="surface goals-panel" aria-labelledby="goals-title">
+            <div class="section-heading">
+              <h2 id="goals-title">目标清单</h2>
+              <div class="goal-heading-tools">
+                <span class="goal-summary" id="goal-summary"></span>
+                <button class="action quiet plan-link" type="button" id="adjust-plan" hidden>调整目标</button>
+              </div>
             </div>
-            <div class="log-scroll" id="log-scroll" tabindex="0" aria-label="运行日志记录">
-              <table>
-                <thead><tr><th scope="col">时间</th><th scope="col">事件</th><th scope="col">详情</th></tr></thead>
-                <tbody id="log-entries"><tr id="log-empty"><td colspan="3"><div class="log-empty-copy"><svg class="icon" aria-hidden="true" viewBox="0 0 16 16"><rect x="1.75" y="3" width="12.5" height="10" rx="1.75"/><path d="m4.5 6 2 2-2 2m4.25 0h2.75"/></svg><span>暂无运行事件</span></div></td></tr></tbody>
-              </table>
-            </div>
+            <progress id="goals-bar" aria-label="毕业进度" hidden></progress>
+            <ul id="goals" class="goals"><li class="plain">暂无目标进度</li></ul>
           </section>
           <div class="runtime-alerts" id="runtime-alerts" hidden>
             <p id="pause-reason" class="pause-status" role="status"></p>
+            <div id="cultivation-choice" role="group" aria-label="仅本次刷取生效" hidden>
+              <button type="button" class="action" id="cultivate-top">上位</button>
+              <button type="button" class="action" id="cultivate-middle">中位</button>
+              <button type="button" class="action" id="cultivate-bottom">下位</button>
+              <span class="plain">选定后继续，仅本次刷取生效。点上方「继续」可重试自动定位。</span>
+            </div>
           </div>
         </div>
 
         <div class="console-activity">
           <section class="surface decision-panel" aria-labelledby="decision-title">
-            <div class="section-heading"><h2 id="decision-title">当前决策</h2><button class="action quiet plan-link" type="button" id="adjust-plan" hidden>调整目标</button></div>
+            <div class="section-heading"><h2 id="decision-title">当前决策</h2></div>
             <p class="decision-value" id="decision-value">友纪思考中</p>
+            <dl class="activity-metrics">
+              <div><dt id="checkpoint-label">当前楼层</dt><dd id="checkpoint">—</dd></div>
+              <div><dt id="remove-label">删卡剩额</dt><dd id="remove-quota">—</dd></div>
+              <div><dt id="copy-label">复制剩额</dt><dd id="copy-quota">—</dd></div>
+              <div id="task-metric" hidden><dt id="progress-label">本次通关</dt><dd><span id="progress-value">—</span></dd></div>
+            </dl>
             <dl class="decision-action" id="decision-scene" hidden></dl>
             <dl class="decision-action" id="decision-event" hidden>
               <div><dt>识别事件</dt><dd id="decision-event-name"></dd></div>
@@ -134,13 +187,9 @@
               <p id="plan-next"></p>
               <p id="plan-reason" class="plain"></p>
               <ul id="plan-upgrades" hidden></ul>
-              <dl class="plan-conditions">
-                <div id="plan-keep-row"><dt>留档</dt><dd id="plan-keep"></dd></div>
-                <div><dt id="plan-limit-label">停止</dt><dd><button type="button" class="plan-limit-link" id="plan-limit"></button></dd></div>
-              </dl>
             </section>
           </section>
-          <div class="route-and-goals">
+          <div class="console-observation">
             <section id="route-panel" class="surface route-panel" aria-labelledby="route-chart-title">
               <div class="section-heading">
                 <div class="route-heading">
@@ -161,9 +210,21 @@
                 <li class="legend-season-reward" hidden>赛季奖励</li>
               </ul>
             </section>
-            <section class="surface goals-panel" aria-labelledby="goals-title">
-              <div class="section-heading"><h2 id="goals-title">目标进度</h2><span class="goal-summary" id="goal-summary"></span></div>
-              <ul id="goals" class="goals"><li class="plain">暂无目标进度</li></ul>
+            <section class="surface logs-panel" aria-labelledby="logs-title">
+              <div class="section-heading"><h2 id="logs-title">运行日志</h2><div class="log-tools"><button type="button" class="action quiet" id="log-latest" hidden>回到最新</button><button type="button" class="action quiet" id="open-diagnostic-records" aria-haspopup="dialog">诊断记录</button></div></div>
+              <div id="last-review" hidden>
+                <button type="button" class="review-link" id="review-link">
+                  <span id="last-summary"></span>
+                  <span id="last-outcomes" class="outcomes" aria-hidden="true"></span>
+                  <span class="review-foot"><span id="last-caption"></span><span>查看统计<svg class="icon" aria-hidden="true" viewBox="0 0 16 16"><path d="M3 8h10m-4-4 4 4-4 4"/></svg></span></span>
+                </button>
+              </div>
+              <div class="log-scroll" id="log-scroll" tabindex="0" aria-label="运行日志记录">
+                <table>
+                  <thead><tr><th scope="col">时间</th><th scope="col">事件</th><th scope="col">详情</th></tr></thead>
+                  <tbody id="log-entries"><tr id="log-empty"><td colspan="3"><div class="log-empty-copy"><svg class="icon" aria-hidden="true" viewBox="0 0 16 16"><rect x="1.75" y="3" width="12.5" height="10" rx="1.75"/><path d="m4.5 6 2 2-2 2m4.25 0h2.75"/></svg><span>暂无运行事件</span></div></td></tr></tbody>
+                </table>
+              </div>
             </section>
           </div>
         </div>
@@ -177,17 +238,15 @@
             <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="2" width="13" height="12" rx="2"/><path d="m2 11 3-3 2 2 3-4 4 5"/><circle cx="5" cy="5" r="1"/></svg>
             离线看牌
           </button>
-          <button type="button" id="battle-assist" role="switch" aria-checked="false" disabled>智能辅助</button>
           <button type="button" id="battle-connect" class="action quiet">连接设备</button>
         </div>
         <div class="surface battle-board">
           <fieldset id="battle-config" aria-label="战斗设置">
             <span>战斗方式</span>
-            <div class="segmented" id="battle-strategies">
-              <label><input type="radio" name="battle-strategy" value="auto" checked><span>自律</span></label>
-              <label><input type="radio" name="battle-strategy" value="yuki"><span>友纪出牌</span></label>
+            <div id="battle-strategies">
+              <span class="pill neutral">游戏自律</span>
+              <p class="field-hint">战斗由游戏内置自律完成。</p>
             </div>
-            <span id="battle-sortie-only" hidden>出击 · 友纪出牌</span>
           </fieldset>
           <section id="battle-live" class="battle-readout" aria-labelledby="battle-live-title" hidden>
             <div class="section-heading">
@@ -220,192 +279,344 @@
         </div>
       </section>
 
-      <section id="page-statistics" class="page overview-page" aria-labelledby="statistics-title" hidden>
-        <div class="overview-heading">
-          <h2 id="statistics-title">留档复盘</h2>
-          <span id="statistics-active" class="plain"></span>
+      <section id="page-statistics" class="page overview-page" aria-label="刷取统计" hidden>
+        <div class="statistics-toolbar">
+          <nav class="profiles-tabs" aria-label="统计视图">
+            <button type="button" data-statistics-view="review" aria-pressed="true">留档复盘</button>
+            <button type="button" data-statistics-view="rounds" aria-pressed="false">每轮记录</button>
+            <button type="button" data-statistics-view="analysis" aria-pressed="false">目标与用时</button>
+          </nav>
           <div id="statistics-scope" class="segmented" role="radiogroup" aria-label="复盘范围" hidden>
-            <label><input type="radio" name="review-period" id="scope-latest"><span>最近一次运行</span></label>
-            <label><input type="radio" name="review-period" id="scope-all" checked><span>全部记录</span></label>
+            <label><input type="radio" name="review-period" id="scope-latest" checked><span>最近一次运行</span></label>
+            <label><input type="radio" name="review-period" id="scope-all"><span>全部记录</span></label>
           </div>
+          <button type="button" id="statistics-clear" class="action quiet" aria-haspopup="dialog">清空全部统计</button>
         </div>
         <p class="plain" id="statistics-error" role="status" hidden></p>
-        <section class="surface save-review" id="save-review" aria-label="存档对比" hidden></section>
-        <section class="surface statistics-report" aria-label="留档与效率">
-          <div class="report-lead">
-            <div>
-              <h3>存档达标率</h3>
-              <strong id="statistics-overall">—</strong>
-              <p class="plain" id="statistics-sample">通关后，有多少存档达标并保留了下来</p>
-            </div>
-            <div class="yield">
-              <h3>每小时达标留档</h3>
-              <strong id="statistics-yield">—</strong>
-              <p class="plain" id="statistics-recorded"></p>
+        <p class="plain" id="statistics-loading" role="status">正在读取刷取记录…</p>
+        <section id="statistics-live" class="surface statistics-live" aria-label="当前刷取" hidden>
+          <div class="live-stat-head">
+            <div id="statistics-portrait"></div>
+            <div class="live-stat-identity"><h3 id="statistics-character"></h3><p id="statistics-context" class="plain"></p></div>
+            <div class="live-stat-progress">
+              <span id="statistics-active"></span><span id="statistics-required"></span>
+              <span id="statistics-elapsed"></span><span id="statistics-consecutive"></span>
             </div>
           </div>
-          <dl class="statistics-metrics">
-            <div><dt>累计通关</dt><dd id="statistics-completed">—</dd></div>
-            <div><dt>平均通关用时</dt><dd id="statistics-average">—</dd></div>
-            <div><dt>累计重开 / 失败</dt><dd id="statistics-recovery">—</dd></div>
-            <div><dt>本次用时</dt><dd id="statistics-elapsed">—</dd></div>
-          </dl>
-          <p class="plain" id="statistics-consecutive" hidden></p>
-          <div class="recent-report" id="recent-report" hidden>
-            <div class="overview-heading"><h3 id="recent-heading">最近轮次</h3><span id="recent-legend"></span></div>
-            <div id="recent-rounds" role="group" aria-labelledby="recent-heading"></div>
-            <div class="recent-foot"><p id="recent-detail"></p><span>点击查看该轮</span></div>
-          </div>
+          <p id="statistics-pause" hidden></p>
+          <details id="statistics-live-goals"><summary>本轮目标</summary>
+            <ul id="statistics-goals" class="goals"><li class="plain">暂无目标进度</li></ul>
+          </details>
         </section>
-        <section class="surface statistics-report" aria-labelledby="stability-title" id="statistics-stability" hidden>
-          <h3 id="stability-title">运行稳定性</h3>
-          <p class="plain" id="stability-scope"></p>
-          <div id="stability-results" hidden>
-            <dl class="statistics-metrics">
-              <div><dt>自动尝试处理</dt><dd id="stability-automatic"></dd></div>
-              <div><dt>恢复原局</dt><dd id="stability-resumed"></dd></div>
-              <div><dt>重新开局</dt><dd id="stability-round"></dd></div>
-              <div><dt>重启游戏后恢复</dt><dd id="stability-game"></dd></div>
-              <div><dt>需要接管</dt><dd id="stability-manual"></dd></div>
-              <div><dt>结果未核实</dt><dd id="stability-unknown"></dd></div>
-              <div><dt>异常处理耗时</dt><dd id="stability-elapsed"></dd></div>
-              <div><dt>自动恢复率</dt><dd id="stability-rate"></dd></div>
-            </dl>
-            <p class="plain" id="stability-basis"></p>
-            <p id="stability-hotspot" hidden></p>
-          </div>
-        </section>
-        <section class="surface insight-grid" aria-label="时间分布与未达标原因" id="statistics-insights" hidden>
-          <div>
-            <h3>时间花在哪</h3>
-            <p id="time-insight"></p>
-            <div id="time-distribution" aria-hidden="true"></div>
-            <ul id="time-results"></ul>
-            <details id="exit-breakdown" hidden><summary>查看提前结束原因</summary><ul id="exit-reasons"></ul></details>
-          </div>
-          <div>
-            <h3>最常缺什么</h3>
-            <p id="gap-insight"></p>
-            <ol id="gap-list"></ol>
-            <p id="gap-note" class="plain"></p>
-          </div>
-        </section>
-        <section id="statistics-live" class="surface overview-goals" aria-labelledby="statistics-goals-title" hidden>
-          <h3 id="statistics-goals-title">当前目标进度</h3>
-          <ul id="statistics-goals" class="goals"><li class="plain">暂无目标进度</li></ul>
-        </section>
-        <details class="surface statistics-panel target-overview" id="target-overview">
-          <summary id="statistics-rates-title">目标获取记录</summary>
-          <p class="plain">只统计设了这个目标的对局。提前退出算一局，手动停止或结果不明不计。</p>
-          <table class="statistics-table" id="statistics-rate-table" hidden>
-            <thead><tr><th scope="col">目标</th><th scope="col">拿到的局数</th><th scope="col">累计获得</th></tr></thead>
-            <tbody id="statistics-rates"></tbody>
-          </table>
-        </details>
-        <section class="surface statistics-panel" aria-labelledby="statistics-rounds-title">
-          <div class="overview-heading">
-            <h3 id="statistics-rounds-title">每轮记录</h3>
-            <div class="profile-actions">
-              <button type="button" class="action quiet" id="statistics-newer" disabled>较新</button>
-              <span id="statistics-range" class="plain"></span>
-              <button type="button" class="action quiet" id="statistics-older" disabled>更早</button>
+        <div id="statistics-history" hidden>
+          <div id="statistics-view-review" class="statistics-view">
+            <section class="surface statistics-report" aria-labelledby="statistics-title">
+              <div class="overview-heading"><h2 id="statistics-title">留档复盘</h2><span id="statistics-recorded" class="plain"></span></div>
+              <dl class="review-metrics">
+                <div><dt>达标留档</dt><dd id="statistics-qualified">—</dd><small id="statistics-assessed"></small></div>
+                <div><dt>确认保留</dt><dd id="statistics-retained">—</dd><small id="statistics-pending"></small></div>
+                <div><dt>通关</dt><dd id="statistics-completed">—</dd><small id="statistics-average"></small></div>
+                <div><dt>累计局内用时</dt><dd id="statistics-duration">—</dd><small>含提前退出</small></div>
+                <div><dt>达标留档率</dt><dd id="statistics-overall">—</dd><small id="statistics-sample"></small></div>
+                <div><dt>每小时达标</dt><dd id="statistics-yield">—</dd><small>按累计局内用时</small></div>
+              </dl>
+              <details class="statistics-basis"><summary>统计口径</summary>
+                <p>达标率按必达目标和留档结果均已核实的通关轮次计算。确认保留包含当时已知保留、但目标结果待核实的记录。</p>
+                <p>每小时达标按当前范围的全部已结束轮次用时计算。确认保留反映当时的结算结果。</p>
+              </details>
+            </section>
+            <div class="statistics-columns">
+              <section class="surface save-review" id="save-review" aria-label="存档对比"></section>
+              <section class="surface statistics-gap" id="review-gap" aria-label="常缺的必达目标">
+                <div class="overview-heading"><h3>常缺的必达目标</h3><button type="button" class="action quiet" data-open-statistics="analysis">目标与用时</button></div>
+                <p class="plain" data-gap-summary></p><ol class="gap-list" data-gap-list></ol><div class="gap-note" data-gap-note></div>
+              </section>
             </div>
+            <section class="surface recent-report" id="recent-report" hidden>
+              <div class="overview-heading"><h3 id="recent-heading">最近轮次</h3><button type="button" class="action quiet" data-open-statistics="rounds">每轮记录</button></div>
+              <details id="recent-older" hidden><summary></summary><div class="recent-round-buttons" id="recent-older-rounds"></div></details>
+              <div class="recent-round-buttons" id="recent-rounds" role="group" aria-labelledby="recent-heading"></div>
+              <div class="recent-foot"><p id="recent-detail"></p></div>
+            </section>
           </div>
-          <div id="statistics-rounds"><p class="plain">还没有对局记录</p></div>
-        </section>
-      </section>
-
-      <section id="page-profiles" class="page overview-page" aria-labelledby="profiles-title" hidden>
-        <div class="overview-heading">
-          <h2 id="profiles-title">设置存档</h2>
-          <div class="profile-actions">
-            <button type="button" class="action" id="profiles-import">导入设置码</button>
-            <button type="button" class="action primary" id="profiles-save">保存当前</button>
+          <div id="statistics-view-analysis" class="statistics-view" hidden>
+              <section class="surface insight-grid" aria-label="时间分布与未达标原因" id="statistics-insights" hidden>
+                <div>
+                  <h3>局内用时分布</h3>
+                  <p id="time-insight"></p>
+                  <div id="time-distribution" aria-hidden="true"></div>
+                  <ul id="time-results"></ul>
+                  <details id="exit-breakdown" hidden><summary>查看提前结束原因</summary><ul id="exit-reasons"></ul></details>
+                </div>
+                <div class="statistics-gap" id="analysis-gap">
+                  <h3>常缺的必达目标</h3>
+                  <p class="plain" data-gap-summary></p><ol class="gap-list" data-gap-list></ol><div class="gap-note" data-gap-note></div>
+                </div>
+              </section>
+              <details class="surface statistics-panel target-overview" id="target-overview">
+                <summary id="statistics-rates-title">目标获取记录</summary>
+                <p class="plain">按设有该目标且获取结果可核实的轮次统计，含提前退出。手动停止、结果未核实的轮次不计，曾获得的装备也可能已经换下。</p>
+                <p id="statistics-no-targets" class="plain" hidden>暂无可核实的目标获取记录。</p>
+                <table class="statistics-table" id="statistics-rate-table" hidden>
+                  <thead><tr><th scope="col">目标</th><th scope="col">拿到的局数</th><th scope="col">累计获得</th></tr></thead>
+                  <tbody id="statistics-rates"></tbody>
+                </table>
+              </details>
+          </div>
+          <div id="statistics-view-rounds" class="statistics-view" hidden>
+              <section class="surface statistics-panel" aria-labelledby="statistics-rounds-title">
+                <div class="overview-heading">
+                  <h3 id="statistics-rounds-title">每轮记录</h3>
+                  <div class="profile-actions">
+                    <button type="button" class="action quiet" id="statistics-newer" disabled>较新</button>
+                    <span id="statistics-range" class="plain"></span>
+                    <button type="button" class="action quiet" id="statistics-older" disabled>更早</button>
+                  </div>
+                </div>
+                <div id="statistics-rounds"><p class="plain">还没有对局记录</p></div>
+              </section>
           </div>
         </div>
-        <ul class="surface profile-list" id="profiles-list" aria-label="设置存档列表"></ul>
+        <div id="statistics-stability-view">
+          <details class="surface statistics-report statistics-stability" aria-labelledby="stability-title" id="statistics-stability" hidden>
+            <summary id="stability-title">运行稳定性 <small>按仍保留的本地诊断统计</small></summary>
+            <p class="plain" id="stability-scope"></p>
+            <div id="stability-results" hidden>
+              <dl class="statistics-metrics">
+                <div><dt>自动尝试处理</dt><dd id="stability-automatic"></dd></div>
+                <div><dt>恢复原局</dt><dd id="stability-resumed"></dd></div>
+                <div><dt>重新开局</dt><dd id="stability-round"></dd></div>
+                <div><dt>重启游戏后恢复</dt><dd id="stability-game"></dd></div>
+                <div><dt>需要接管</dt><dd id="stability-manual"></dd></div>
+                <div><dt>结果未核实</dt><dd id="stability-unknown"></dd></div>
+                <div><dt>异常处理耗时</dt><dd id="stability-elapsed"></dd></div>
+                <div><dt>自动恢复率</dt><dd id="stability-rate"></dd></div>
+              </dl>
+              <p class="plain" id="stability-basis"></p>
+              <p id="stability-hotspot" hidden></p>
+            </div>
+          </details>
+        </div>
+      </section>
+
+      <section id="page-profiles" class="page profiles-page" aria-label="刷取方案" hidden>
+        <div class="profiles-toolbar">
+          <div class="profiles-tabs" role="group" aria-label="刷取方案">
+            <button type="button" id="show-recommendations" aria-controls="recommended-panel" aria-pressed="true">推荐方案</button>
+            <button type="button" id="show-personal-profiles" aria-controls="personal-profiles" aria-pressed="false">我的方案</button>
+          </div>
+          <div class="profile-actions">
+            <button type="button" class="action" id="profiles-import">导入友纪设置码</button>
+            <button type="button" class="action" id="profiles-save">保存当前方案</button>
+          </div>
+        </div>
+        <div id="recommended-panel" class="recommended-layout">
+          <section class="surface recommended-roster" aria-labelledby="recommended-roster-title">
+            <div class="section-heading">
+              <h2 id="recommended-roster-title">选择角色</h2>
+              <span class="plain" id="recommended-count" role="status"></span>
+            </div>
+            <label class="recommended-search">
+              <svg class="icon" aria-hidden="true" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 3 3"/></svg>
+              <input id="recommended-filter" type="search" placeholder="搜索角色、别名或流派" aria-label="搜索角色、别名或流派" autocomplete="off">
+            </label>
+            <div class="recommended-characters" id="recommended-characters" role="group" aria-label="角色"></div>
+          </section>
+          <article class="surface recommended-detail" id="recommended-detail" aria-labelledby="recommended-name" hidden>
+            <header class="recommended-hero">
+              <span id="recommended-avatar"></span>
+              <div class="recommended-identity">
+                <div class="recommended-name-row">
+                  <h2 id="recommended-name"></h2>
+                  <span class="plain" id="recommended-aliases" hidden></span>
+                </div>
+                <p id="recommended-location"></p>
+              </div>
+            </header>
+            <div class="recommended-body">
+              <h3 id="recommended-styles-title">选择流派</h3>
+              <div class="recommended-styles" id="recommended-styles" role="group" aria-labelledby="recommended-styles-title"></div>
+              <div class="section-heading recommended-gear-heading">
+                <h3 id="recommended-gear-title">毕业装备</h3>
+                <span class="plain" id="recommended-gear-count"></span>
+              </div>
+              <ul class="recommended-gear" id="recommended-gear" aria-labelledby="recommended-gear-title"></ul>
+              <p class="recommended-memory" id="recommended-memory"></p>
+            </div>
+            <footer class="recommended-footer">
+              <p>请在游戏中编队并导入预设码。友纪将在达标留档 1 份后停止。</p>
+              <div class="profile-actions" id="recommended-actions"></div>
+            </footer>
+          </article>
+          <div class="surface recommended-empty" id="recommended-empty">
+            <p id="recommended-state" role="status">正在读取推荐方案…</p>
+            <button type="button" class="action" id="recommended-recover" hidden></button>
+          </div>
+        </div>
+        <section id="personal-profiles" aria-label="我的方案" hidden>
+          <ul class="surface profile-list" id="profiles-list" aria-label="我的方案列表"></ul>
+          <p id="personal-copy-status" class="plain" role="status"></p>
+        </section>
         <p class="plain" id="profiles-status" role="status"></p>
       </section>
 
-      <section id="page-resources" class="page resources-page" hidden>
-        <section aria-labelledby="environment-title">
-          <h2 class="resource-group-title" id="environment-title">运行环境</h2>
-          <div class="surface resource-list">
-            <div class="resource-row">
-              <div class="resource-copy"><h3>游戏资源</h3><p id="asset-resolved" class="resource-path">等待定位 runtime-data.zip</p></div>
-              <span id="asset-status" class="pill neutral"><i></i>等待检查</span>
-            </div>
-            <div class="resource-row">
-              <div class="resource-copy"><h3>本地 OCR</h3><p id="ocr-note" class="field-hint">等待检查本地模型</p></div>
-              <span id="ocr-status" class="pill neutral"><i></i>纯视觉模式</span>
-            </div>
+      <section id="page-resources" class="page resources-page" aria-labelledby="desktop-settings-title" hidden>
+        <header class="resource-heading">
+          <h2 id="desktop-settings-title">设置</h2>
+          <div class="resource-actions">
+            <button class="action" type="button" id="reload-resources" title="重新读取已保存的本地设置">重新读取</button>
+            <button class="action primary" type="button" id="save-resources">保存并校验</button>
           </div>
-        </section>
-
-        <section aria-labelledby="strategy-title">
-          <h2 class="resource-group-title" id="strategy-title">运行策略</h2>
-          <div class="surface resource-list">
-            <div class="resource-row">
-              <div class="resource-copy"><h3 id="watchdog-title">卡住时</h3><p class="field-hint" id="watchdog-hint">重连后生效</p></div>
-              <div class="segmented watchdog-picker" role="group" aria-labelledby="watchdog-title" aria-describedby="watchdog-hint">
-                <label><input type="radio" name="watchdog" value="restart_round" checked><span>重开对局</span></label>
-                <label><input type="radio" name="watchdog" value="adb_restart"><span>重启游戏</span></label>
-                <label><input type="radio" name="watchdog" value="pause"><span>暂停提醒</span></label>
+        </header>
+        <div class="resource-grid">
+          <section class="resource-strategy" aria-labelledby="strategy-title">
+            <h3 class="resource-group-title" id="strategy-title">刷取控制</h3>
+            <div class="surface resource-list">
+              <div class="resource-row">
+                <div class="resource-copy"><h4><label for="complete-rounds">何时停止</label></h4><p class="field-hint" id="rounds-hint">填 0 按运行参数执行，下次开始生效。</p></div>
+                <div class="limit-fields">
+                  <select id="stop-basis" aria-label="按什么条件停止"><option value="consecutive">连续通关</option><option value="qualified_saves">达标留档</option></select>
+                  <input id="complete-rounds" type="number" min="0" max="65535" step="1" value="0" required aria-describedby="rounds-hint">
+                  <span id="limit-unit">轮</span>
+                </div>
+              </div>
+              <div class="resource-row recovery-row">
+                <div class="resource-copy"><h4 id="watchdog-title">卡住时怎么处理</h4><p class="field-hint" id="watchdog-hint">保存并重新连接后生效。</p></div>
+                <div class="segmented watchdog-picker" role="group" aria-labelledby="watchdog-title" aria-describedby="watchdog-hint watchdog-impact">
+                  <label><input type="radio" name="watchdog" value="restart_round" checked><span>重开对局</span></label>
+                  <label><input type="radio" name="watchdog" value="adb_restart"><span>重启游戏</span></label>
+                  <label><input type="radio" name="watchdog" value="pause"><span>暂停提醒</span></label>
+                </div>
+                <p class="setting-impact field-hint" id="watchdog-impact"><span data-recovery="restart_round">重开对局可能放弃本轮进度。</span><span data-recovery="adb_restart">重启游戏会关闭并重新打开游戏。</span><span data-recovery="pause">暂停后可回到主控台接管。</span></p>
+              </div>
+              <div class="resource-row" id="protect-qualified-row">
+                <div class="resource-copy">
+                  <h4><label for="protect-qualified">本局已达标时暂停保护</label></h4>
+                  <p class="field-hint" id="protect-qualified-hint">卡住并准备重开对局时，如果必达目标已经拿齐，友纪会暂停并提醒接管。只设置优先目标时，需全部拿齐。</p>
+                </div>
+                <label class="run-checkbox"><input id="protect-qualified" type="checkbox" checked aria-describedby="protect-qualified-hint">启用</label>
               </div>
             </div>
-            <div class="resource-row" id="protect-qualified-row">
-              <div class="resource-copy">
-                <h3><label for="protect-qualified">本局已达标时暂停保护</label></h3>
-                <p class="field-hint" id="protect-qualified-hint">拿齐必达目标后，卡住时暂停。只设优先时需全部拿齐，没设目标时照常重开。</p>
+          </section>
+          <section class="resource-connection" aria-labelledby="connection-settings-title">
+            <h3 class="resource-group-title" id="connection-settings-title">模拟器连接</h3>
+            <div class="surface resource-list">
+              <div class="resource-device">
+                <label class="field mumu-directory-field" for="mumu-directory">MuMu 安装目录
+                  <input id="mumu-directory" type="text" placeholder="自动查找 MuMu 安装目录" autocomplete="off" spellcheck="false" aria-describedby="mumu-directory-hint">
+                </label>
+                <div class="mumu-directory-actions">
+                  <button class="action" type="button" id="choose-mumu-directory">选择目录</button>
+                  <button class="action" type="button" id="save-mumu-directory" disabled>保存目录</button>
+                  <button class="action" type="button" id="reset-mumu-directory" hidden>恢复自动查找</button>
+                </div>
+                <p class="field-hint" id="mumu-directory-hint" role="status">通常无需设置。自动查找失败时，可选择或粘贴安装目录。</p>
               </div>
-              <label class="run-checkbox"><input id="protect-qualified" type="checkbox" checked aria-describedby="protect-qualified-hint">启用</label>
-            </div>
-            <div class="resource-row">
-              <div class="resource-copy"><h3><label for="complete-rounds">何时停止</label></h3><p class="field-hint" id="rounds-hint">下次开始时生效。填 0 使用运行参数原有规则。</p></div>
-              <div class="limit-fields">
-                <select id="stop-basis" aria-label="按什么条件停止"><option value="consecutive">连续通关</option><option value="qualified_saves">达标留档</option></select>
-                <input id="complete-rounds" type="number" min="0" max="65535" step="1" value="0" aria-describedby="rounds-hint">
-                <span id="limit-unit">轮</span>
+              <div class="resource-device">
+                <label class="field mumu-directory-field" for="ld-directory">雷电安装目录
+                  <input id="ld-directory" type="text" placeholder="自动查找雷电安装目录" autocomplete="off" spellcheck="false" aria-describedby="ld-directory-hint">
+                </label>
+                <div class="mumu-directory-actions">
+                  <button class="action" type="button" id="choose-ld-directory">选择目录</button>
+                  <button class="action" type="button" id="save-ld-directory" disabled>保存目录</button>
+                  <button class="action" type="button" id="reset-ld-directory" hidden>恢复自动查找</button>
+                </div>
+                <p class="field-hint" id="ld-directory-hint" role="status">通常无需设置。自动查找失败时，可选择或粘贴安装目录。</p>
               </div>
+              <div class="resource-device">
+                <p><strong>手动 ADB</strong><span>在主控台切换连接方式，填写设备序列号。</span></p>
+                <button class="action" type="button" id="open-connection-controls">前往主控台</button>
+              </div>
+              <details class="advanced-paths">
+                <summary><svg class="icon" aria-hidden="true" viewBox="0 0 16 16"><path d="m6 4 4 4-4 4"/></svg>自定义 ADB 路径</summary>
+                <div class="advanced-content">
+                  <label class="field" for="adb-path">ADB 可执行文件<input id="adb-path" type="text" placeholder="adb" autocomplete="off" spellcheck="false" aria-describedby="adb-path-hint"></label>
+                  <p class="field-hint" id="adb-path-hint">通常使用默认值。填写 adb.exe 的完整路径后，保存并重新连接。</p>
+                </div>
+              </details>
             </div>
-          </div>
-        </section>
-        <details class="surface advanced-paths" id="advanced-run-settings">
-          <summary><svg class="icon" aria-hidden="true" viewBox="0 0 16 16"><path d="m6 4 4 4-4 4"/></svg>操作节奏</summary>
-          <fieldset class="advanced-content run-settings-fields" id="advanced-run-fields" aria-label="操作节奏" disabled>
-            <label class="field" for="run-cadence">识别速度<select id="run-cadence"><option value="0">快速</option><option value="1">标准</option><option value="2">省资源</option></select></label>
-            <label class="field" for="run-delay">操作间隔<select id="run-delay"></select></label>
-          </fieldset>
-        </details>
-        <details class="surface advanced-paths" id="advanced-diagnostics">
-          <summary><svg class="icon" aria-hidden="true" viewBox="0 0 16 16"><path d="m6 4 4 4-4 4"/></svg>诊断与调试<span id="debug-status" hidden>调试中</span></summary>
-          <fieldset class="advanced-content run-settings-fields" id="advanced-debug-fields" aria-label="诊断与调试" disabled>
-            <label class="run-checkbox"><input id="run-debug" type="checkbox">调试模式</label>
-            <label class="run-checkbox" id="run-debug-recovery-row" hidden><input id="run-debug-recovery" type="checkbox">长时间无进展时暂停</label>
-          </fieldset>
-        </details>
-        <details class="surface advanced-paths" id="advanced-paths">
-          <summary><svg class="icon" aria-hidden="true" viewBox="0 0 16 16"><path d="m6 4 4 4-4 4"/></svg>路径与文件校验</summary>
-          <div class="advanced-content">
-            <p class="field-hint">截图目录在下次保存时使用。运行资源、ADB 和 OCR 路径需重新连接。更换 OCR 运行库后请重启软件。</p>
-            <div class="path-fields">
-              <label class="field" for="asset-path">runtime-data.zip 路径<input id="asset-path" type="text" placeholder="留空时自动定位" autocomplete="off" spellcheck="false"></label>
-              <label class="field" for="adb-path">ADB 可执行文件<input id="adb-path" type="text" placeholder="adb" autocomplete="off" spellcheck="false"></label>
-              <label class="field ocr-path" for="diagnostics-directory">截图诊断目录<input id="diagnostics-directory" type="text" placeholder="程序同级 diagnostics" autocomplete="off" spellcheck="false"></label>
-              <label class="field ocr-path" for="ocr-directory">PP-OCR 模型目录<input id="ocr-directory" type="text" placeholder="留空时查找程序同级 models/ppocr" autocomplete="off" spellcheck="false"></label>
-            </div>
-            <div id="ocr-files" class="ocr-files">
-              <div class="ocr-row"><div><label for="ocr-detector">det.onnx</label><span id="ocr-detector-status">未配置</span></div><input id="ocr-detector" type="text" placeholder="预期 SHA-256" maxlength="64" spellcheck="false" autocomplete="off"></div>
-              <div class="ocr-row"><div><label for="ocr-recognizer">rec.onnx</label><span id="ocr-recognizer-status">未配置</span></div><input id="ocr-recognizer" type="text" placeholder="预期 SHA-256" maxlength="64" spellcheck="false" autocomplete="off"></div>
-              <div class="ocr-row"><div><label for="ocr-dictionary">ppocr_keys_v1.txt</label><span id="ocr-dictionary-status">未配置</span></div><input id="ocr-dictionary" type="text" placeholder="预期 SHA-256" maxlength="64" spellcheck="false" autocomplete="off"></div>
-              <div class="ocr-row"><div><label for="ocr-runtime">onnxruntime.dll</label><span id="ocr-runtime-status">未配置</span></div><input id="ocr-runtime" type="text" placeholder="预期 SHA-256" maxlength="64" spellcheck="false" autocomplete="off"></div>
-            </div>
-          </div>
-        </details>
-        <div class="resource-actions">
-          <button class="action" type="button" id="reload-resources">重新读取</button>
-          <button class="action primary" type="button" id="save-resources">保存并校验</button>
+          </section>
+          <section class="resource-push" aria-labelledby="push-title">
+            <h3 class="resource-group-title" id="push-title">PushPlus 通知</h3>
+            <fieldset class="surface resource-list" id="push-panel" aria-labelledby="push-title" disabled>
+              <div class="resource-row push-overview">
+                <div class="resource-copy">
+                  <label class="run-checkbox" for="push-enabled"><input type="checkbox" id="push-enabled" aria-describedby="push-help">使用 PushPlus</label>
+                  <p class="field-hint" id="push-help">勾选后填写并保存，取消勾选立即停用。通知只发送文字。</p>
+                </div>
+                <span class="pill neutral" id="push-state">读取中</span>
+              </div>
+              <div id="push-fields" class="push-section" hidden>
+                <div class="push-options">
+                  <label class="field" for="push-token">消息 Token
+                    <input type="password" id="push-token" maxlength="256" autocomplete="off" spellcheck="false" aria-describedby="push-token-hint">
+                    <span class="field-hint" id="push-token-hint">在 PushPlus 获取消息 Token，本机加密保存。</span>
+                  </label>
+                  <fieldset class="push-events">
+                    <legend>什么时候通知</legend>
+                    <label class="run-checkbox"><input id="push-saved" type="checkbox">达标留档</label>
+                    <label class="run-checkbox"><input id="push-complete" type="checkbox">完成运行目标</label>
+                    <label class="run-checkbox"><input id="push-takeover" type="checkbox">需要手动接管</label>
+                  </fieldset>
+                </div>
+                <div class="push-actions">
+                  <button class="action" type="button" id="push-test">发送测试消息</button>
+                  <button class="action primary" type="button" id="push-save">保存推送设置</button>
+                </div>
+              </div>
+              <div id="push-credential" class="push-section resource-row" hidden>
+                <p class="setting-impact field-hint" id="push-forget-hint">清除后会停用推送，再次启用时需重新填写 Token。</p>
+                <button class="action quiet danger" type="button" id="push-forget" aria-describedby="push-forget-hint">清除凭据并关闭</button>
+              </div>
+              <p class="field-hint" role="status" id="push-status"></p>
+            </fieldset>
+          </section>
         </div>
+        <section class="resource-advanced" aria-labelledby="advanced-settings-title">
+          <h3 class="resource-group-title" id="advanced-settings-title">高级设置</h3>
+          <details class="surface advanced-paths" id="advanced-run-settings">
+            <summary><svg class="icon" aria-hidden="true" viewBox="0 0 16 16"><path d="m6 4 4 4-4 4"/></svg>操作节奏</summary>
+            <fieldset class="advanced-content run-settings-fields" id="advanced-run-fields" aria-label="操作节奏" disabled>
+              <label class="field" for="run-cadence">识别速度<select id="run-cadence"><option value="0">快速</option><option value="1">标准</option><option value="2">省资源</option></select></label>
+              <label class="field" for="run-delay">操作间隔<select id="run-delay"></select></label>
+            </fieldset>
+          </details>
+          <details class="surface advanced-paths" id="advanced-diagnostics">
+            <summary><svg class="icon" aria-hidden="true" viewBox="0 0 16 16"><path d="m6 4 4 4-4 4"/></svg>诊断与调试<span id="debug-status" hidden>调试中</span></summary>
+            <fieldset class="advanced-content run-settings-fields" id="advanced-debug-fields" aria-label="诊断与调试" disabled>
+              <p id="debug-impact" class="setting-impact field-hint">开启调试后，可选择卡住时暂停，方便保留现场。</p>
+              <label class="run-checkbox"><input id="run-debug" type="checkbox" aria-describedby="debug-impact">调试模式</label>
+              <label class="run-checkbox" id="run-debug-recovery-row" hidden><input id="run-debug-recovery" type="checkbox">长时间无进展时暂停</label>
+            </fieldset>
+          </details>
+          <details class="surface advanced-paths" id="advanced-paths">
+            <summary><svg class="icon" aria-hidden="true" viewBox="0 0 16 16"><path d="m6 4 4 4-4 4"/></svg>资源路径与文件校验</summary>
+            <div class="advanced-content">
+              <p class="setting-impact field-hint">路径或校验值填错可能导致资源无法加载。资源和 OCR 路径保存后需重新连接，更换 OCR 运行库后需重启友纪。</p>
+              <div class="resource-environment" role="group" aria-label="资源状态">
+                <div class="resource-row">
+                  <div class="resource-copy"><h4>游戏资源</h4><p id="asset-resolved" class="resource-path">等待定位 runtime-data.zip</p></div>
+                  <span id="asset-status" class="pill neutral"><i></i>等待检查</span>
+                </div>
+                <div class="resource-row">
+                  <div class="resource-copy"><h4>本地 OCR</h4><p id="ocr-note" class="field-hint">等待检查本地模型</p></div>
+                  <span id="ocr-status" class="pill neutral"><i></i>纯视觉模式</span>
+                </div>
+              </div>
+              <div class="path-fields">
+                <label class="field" for="asset-path">runtime-data.zip 路径<input id="asset-path" type="text" placeholder="留空时自动定位" autocomplete="off" spellcheck="false"></label>
+                <label class="field ocr-path" for="diagnostics-directory">截图诊断目录<input id="diagnostics-directory" type="text" placeholder="程序同级 diagnostics" autocomplete="off" spellcheck="false"></label>
+                <label class="field ocr-path" for="ocr-directory">PP-OCR 模型目录<input id="ocr-directory" type="text" placeholder="留空时查找程序同级 models/ppocr" autocomplete="off" spellcheck="false"></label>
+              </div>
+              <div id="ocr-files" class="ocr-files">
+                <div class="ocr-row"><div><label for="ocr-detector">det.onnx</label><span id="ocr-detector-status">未配置</span></div><input id="ocr-detector" type="text" placeholder="预期 SHA-256" maxlength="64" spellcheck="false" autocomplete="off"></div>
+                <div class="ocr-row"><div><label for="ocr-recognizer">rec.onnx</label><span id="ocr-recognizer-status">未配置</span></div><input id="ocr-recognizer" type="text" placeholder="预期 SHA-256" maxlength="64" spellcheck="false" autocomplete="off"></div>
+                <div class="ocr-row"><div><label for="ocr-dictionary">ppocr_keys_v1.txt</label><span id="ocr-dictionary-status">未配置</span></div><input id="ocr-dictionary" type="text" placeholder="预期 SHA-256" maxlength="64" spellcheck="false" autocomplete="off"></div>
+                <div class="ocr-row"><div><label for="ocr-runtime">onnxruntime.dll</label><span id="ocr-runtime-status">未配置</span></div><input id="ocr-runtime" type="text" placeholder="预期 SHA-256" maxlength="64" spellcheck="false" autocomplete="off"></div>
+              </div>
+            </div>
+          </details>
+        </section>
       </section>
     </main>
     <footer class="utility-bar" aria-label="诊断工具和交流群">
@@ -419,8 +630,12 @@
     <form id="profile-form">
       <h2 id="profile-dialog-title"></h2>
       <p id="profile-dialog-message" class="plain" hidden></p>
-      <label id="profile-name-field" class="field" hidden>存档名称<input id="profile-name" type="text" maxlength="40" autocomplete="off"></label>
-      <label id="profile-code-field" class="field" hidden>设置码<textarea id="profile-code" rows="4" spellcheck="false"></textarea></label>
+      <label id="profile-name-field" class="field" hidden>方案名称<input id="profile-name" type="text" maxlength="40" autocomplete="off"></label>
+      <label id="profile-code-field" class="field" hidden>友纪设置码<textarea id="profile-code" rows="4" spellcheck="false"></textarea></label>
+      <div id="profile-details" hidden>
+        <p id="profile-character" class="plain"></p>
+        <label class="field">游戏预设码（可选）<textarea id="profile-game-code" rows="2" maxlength="4096" spellcheck="false" autocomplete="off"></textarea></label>
+      </div>
       <p id="profile-dialog-error" role="alert" hidden></p>
       <div class="profile-actions">
         <button class="action" type="button" id="profile-cancel">取消</button>
@@ -440,67 +655,93 @@
   </dialog>
 
   <dialog class="diagnostic-dialog" id="diagnostic-records" aria-labelledby="diagnostic-title">
-    <div class="section-heading">
+    <header class="diagnostic-header">
       <h2 id="diagnostic-title">诊断记录</h2>
       <button class="action quiet" type="button" id="diagnostic-refresh">刷新</button>
-      <button class="action" type="button" id="log-export">导出全部日志</button>
-      <button class="action danger" type="button" id="log-clear" aria-haspopup="dialog">清理日志</button>
       <form method="dialog"><button class="action" autofocus>关闭</button></form>
-    </div>
-    <p class="profile-actions">
-      <span class="segmented" id="diagnostic-scope" role="radiogroup" aria-label="记录类型">
-        <label><input type="radio" name="record-type" id="scope-diagnostics" checked><span>诊断</span></label>
+    </header>
+    <div class="diagnostic-navigation">
+      <div class="segmented" id="diagnostic-scope" role="radiogroup" aria-label="记录类型">
+        <label><input type="radio" name="record-type" id="scope-diagnostics" checked><span>自动留证</span></label>
         <label><input type="radio" name="record-type" id="scope-collection"><span>采集样本</span></label>
-      </span>
-      <span class="profile-actions" id="collection-tools" hidden>
-        <label><select id="collection-category" aria-label="按采集类别筛选"></select></label>
-        <span class="plain" id="collection-coverage"></span>
-        <button type="button" id="collection-toggle" class="action route-toggle" role="switch" aria-label="采集稳定画面" aria-checked="false" aria-describedby="collection-note" disabled>开启采集</button>
-      </span>
-    </p>
+      </div>
+      <details class="diagnostic-log-tools">
+        <summary>日志与清理</summary>
+        <div class="profile-actions">
+          <button class="action" type="button" id="log-export">导出全部日志</button>
+          <button class="action danger" type="button" id="log-clear" aria-haspopup="dialog">清理记录</button>
+        </div>
+      </details>
+    </div>
+    <div class="profile-actions" id="collection-tools" hidden>
+      <select id="collection-category" aria-label="按采集类别筛选"></select>
+      <span class="plain" id="collection-coverage"></span>
+      <button type="button" id="collection-toggle" class="action route-toggle" role="switch" aria-label="采集稳定画面" aria-checked="false" aria-describedby="collection-note" disabled>开启采集</button>
+    </div>
     <p class="plain" id="collection-note" hidden>连接后即可采集，手动玩也能记录。</p>
-    <p id="diagnostic-list-status" role="status"></p>
+    <div class="diagnostic-feedback" id="diagnostic-export-status" hidden>
+      <p role="status"><span id="diagnostic-result"></span> <span id="diagnostic-path"></span></p>
+      <button class="action" type="button" id="copy-diagnostic-path" hidden>复制路径</button>
+    </div>
+    <p id="diagnostic-list-status" role="status">正在读取诊断记录…</p>
     <div class="diagnostic-layout" id="diagnostic-layout" hidden>
       <ul class="diagnostic-list" id="diagnostic-list" aria-label="自动留证记录"></ul>
-      <div class="diagnostic-evidence">
-        <div class="section-heading">
-          <h3 id="diagnostic-case-title"></h3>
-          <div class="profile-actions">
-            <button class="action" type="button" id="diagnostic-run-export" hidden>导出本次运行</button>
-            <button class="action primary" type="button" id="diagnostic-export">导出这次诊断</button>
-          </div>
-        </div>
+      <p class="diagnostic-unavailable" id="diagnostic-unavailable" role="status" hidden>这条诊断已被清理或不再保留，请选择其他记录。</p>
+      <section class="diagnostic-evidence" id="diagnostic-evidence" aria-labelledby="diagnostic-case-title" hidden>
+        <h3 id="diagnostic-case-title"></h3>
+        <p id="diagnostic-context" class="plain" hidden></p>
         <p id="diagnostic-case-meta" class="plain"></p>
-        <div id="diagnostic-overview" hidden>
-          <p id="diagnostic-context" class="plain"></p>
-          <p id="diagnostic-outcome" role="status"></p>
-          <ol id="diagnostic-attempts" class="plain" aria-label="尝试过的处理"></ol>
+        <div class="diagnostic-export-actions">
+          <button class="action primary" type="button" id="diagnostic-export">导出这次诊断</button>
+          <button class="action" type="button" id="diagnostic-run-export" hidden>导出该次运行</button>
         </div>
+        <dl class="diagnostic-resolution" id="diagnostic-overview" hidden>
+          <dt>处理结果</dt>
+          <dd id="diagnostic-outcome" role="status"></dd>
+          <dt>友纪做了什么</dt>
+          <dd>
+            <p id="diagnostic-no-attempts" class="plain" hidden>未记录处理步骤。</p>
+            <ol id="diagnostic-attempts" aria-label="尝试过的处理"></ol>
+          </dd>
+        </dl>
         <div class="diagnostic-frame">
+          <div class="diagnostic-frame-heading">
+            <h4>现场截图</h4>
+            <div class="diagnostic-frame-controls" id="diagnostic-frame-controls" hidden>
+              <span class="quiet-metadata" id="diagnostic-image-number"></span>
+              <button class="action quiet" type="button" id="diagnostic-previous">上一张</button>
+              <button class="action quiet" type="button" id="diagnostic-next">下一张</button>
+            </div>
+          </div>
           <p id="diagnostic-image-status" role="status"></p>
           <img id="diagnostic-image" alt="故障诊断原图" hidden>
-        </div>
-        <div class="diagnostic-frame-controls" id="diagnostic-frame-controls" hidden>
-          <button class="action quiet" type="button" id="diagnostic-previous">上一张</button>
-          <span class="quiet-metadata" id="diagnostic-image-number"></span>
-          <button class="action quiet" type="button" id="diagnostic-next">下一张</button>
         </div>
         <details id="diagnostic-technical" hidden>
           <summary>技术详情</summary>
           <pre id="diagnostic-technical-text"></pre>
         </details>
-      </div>
+      </section>
     </div>
-    <p id="diagnostic-export-status" class="plain" role="status" hidden>
-      <span id="diagnostic-result"></span>
-      <span id="diagnostic-path"></span>
-      <button class="action quiet" type="button" id="copy-diagnostic-path" hidden>复制路径</button>
-    </p>
   </dialog>
 
+  <dialog id="statistics-clear-dialog" aria-labelledby="statistics-clear-title">
+    <h2 id="statistics-clear-title">清空全部统计？</h2>
+    <p>将清空全部本地刷取记录、达标统计和历史复盘。查看范围不影响清空范围。</p>
+    <p>游戏存档、玩家设置、日志和诊断资料会保留。</p>
+    <form method="dialog" class="profile-more">
+      <button class="action" type="submit" autofocus>取消</button>
+      <button class="action danger" type="button" id="statistics-clear-confirm">确认清空</button>
+    </form>
+  </dialog>
   <dialog id="log-clear-dialog" aria-labelledby="log-clear-title" aria-describedby="log-clear-message">
-    <h2 id="log-clear-title">清理日志？</h2>
-    <p id="log-clear-message">只删除运行和性能日志。截图、设置、存档和统计都会保留。</p>
+    <h2 id="log-clear-title">清理记录</h2>
+    <div class="clear-options">
+      <label><input type="checkbox" name="logs" checked>运行及性能日志</label>
+      <label><input type="checkbox" name="automatic" checked>自动诊断记录及关联截图</label>
+      <label><input type="checkbox" name="manual">手动保存的诊断截图及说明</label>
+      <label><input type="checkbox" name="collection">采集素材</label>
+    </div>
+    <p id="log-clear-message">仅清理当前目录中选中的记录。导出包、刷取统计和设置会保留。</p>
     <form method="dialog" class="profile-more">
       <button class="action" type="submit" autofocus>取消</button>
       <button class="action danger" type="button" id="log-clear-confirm">确认清理</button>

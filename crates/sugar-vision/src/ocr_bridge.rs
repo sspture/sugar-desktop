@@ -5,6 +5,7 @@ use sugar_core::{GoalKind, GoalName, PageId, round::RoundObservation};
 
 use crate::{
     OcrLine, OcrProbe, OcrProvider, OcrResult, Pixels, Rect,
+    item_ocr::MEMORY_NAMES,
     m3_evidence::RoundVisionContext,
     mask_ocr_patterns::PATTERNS,
     power_evidence::{latest_mask_receipt, mark_slots},
@@ -146,21 +147,9 @@ fn memory_title(
         .filter(|line| within(line, 185.0, 29.0).is_some())
         .map(|line| engraving_text(&line.text))
         .collect();
-    let mut names = [
-        "丧失",
-        "强制",
-        "压抑",
-        "王国",
-        "金色",
-        "渴望",
-        "女子",
-        "贪婪",
-        "万花筒",
-        "埋怨",
-        "约定",
-    ]
-    .into_iter()
-    .filter(|name| words.contains(&engraving_text(&format!("记忆：{name}"))));
+    let mut names = MEMORY_NAMES
+        .into_iter()
+        .filter(|name| words.contains(&engraving_text(&format!("记忆：{name}"))));
     let name = names.next()?;
     names.next().is_none().then(|| name.into())
 }

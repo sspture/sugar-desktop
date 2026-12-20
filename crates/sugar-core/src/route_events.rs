@@ -3,15 +3,17 @@ mod selection;
 
 use crate::opening_neutral::NeutralRarity;
 use crate::reward_flow::{RewardPlan, RewardProof, TreasuryLayout, TreasuryWitness};
+use crate::season_s5::EventBonus;
 use crate::{
-    ActionSpec, ActionTag, BoardFingerprint, Completion, EngineStep, FrameSnapshot, GoalName,
-    InputCommand, LogicalPoint, PageId, PageVisit, PauseReason, Recovery, RuleContext,
-    RuleDecision,
+    ActionSpec, ActionTag, BoardFingerprint, Completion, EngineStep, FrameSnapshot, GearSlot,
+    GoalLedger, GoalName, InputCommand, LogicalPoint, PageId, PageVisit, PauseReason, Recovery,
+    RuleContext, RuleDecision,
 };
 use selection::{DialogueReturn, Selection};
 use std::collections::BTreeMap;
 
 const CENTERS: [&[u16]; 3] = [&[640], &[472, 807], &[305, 640, 975]];
+const DECLARATION_POINT: LogicalPoint = LogicalPoint::new(1185, 599);
 const FIXED_POINTS: [[u16; 3]; 3] = [[723, 0, 0], [388, 890, 0], [388, 723, 890]];
 const OPENING_STAGES: &[&str] = &[
     "uk_sys_s01_01",
@@ -110,10 +112,14 @@ pub struct EventOption {
     pub repeats: bool,
     pub risk: u8,
     pub direct: EventRewards,
+    /// Catalog equipment which depends on a dice result or a merged option variant.
+    pub conditional_equipment: Vec<GoalName>,
     pub downstream: EventRewards,
     pub next_stages: Vec<EventStageId>,
     pub card_priority: Option<(usize, bool)>,
     pub automatic_cards: Vec<GoalName>,
+    /// A direct equipment reward read on this slot, without a verified catalog stage.
+    pub visible_equipment: Option<GoalName>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -127,6 +133,10 @@ pub struct EventConfig {
     pub remove_remaining: u16,
     pub copy_remaining: u16,
     pub prefer_engraving: bool,
+    #[doc(hidden)]
+    pub s3_event_gear_first: bool,
+    #[doc(hidden)]
+    pub s3_declaration_before_engraving: bool,
     pub preferred: BTreeMap<EventStageId, Vec<EventOptionId>>,
     pub reward_order: Option<Vec<RewardKind>>,
     // Ranks are keyed by the canonical equipment name from the goal ledger.
@@ -180,6 +190,8 @@ pub enum EventReviewIssue {
 pub struct EventEvidence {
     pub escaping: bool,
     pub can_declare_battle: Option<bool>,
+    /// Fixed rewards for the current declaration, after resolving the event stage.
+    pub declaration_equipment: Vec<GoalName>,
     pub tunnel_record_ready: bool,
     pub other_transaction_pending: bool,
     pub messenger: bool,
@@ -196,10 +208,12 @@ pub struct EventEvidence {
     pub panel_text: Vec<EventPanelRead>,
     pub panel_boards: Vec<Option<BoardFingerprint>>,
     pub catalog_candidates: Vec<EventCandidate>,
+    /// Catalog stages sharing the heading of a readable direct equipment option.
+    /// This only scopes preferences on an otherwise unbound board.
+    pub equipment_preference_scope: Option<Vec<EventStageId>>,
     pub event_id: Option<EventId>,
     pub stage: Option<EventStageId>,
     pub board: Option<BoardFingerprint>,
-    pub route_preference_applies: bool,
     pub options: Vec<EventOption>,
     // Ordinals are one-based, in physical order on the verified layout.
     pub fixed: Option<usize>,
@@ -213,6 +227,8 @@ pub struct EventEvidence {
     pub partial: bool,
     pub configured_followup: bool,
     pub seasonal: Vec<usize>,
+    /// Season suggestions in the legacy scoring order, separate from saved preferences.
+    pub suggested: Vec<usize>,
     pub blocked: Vec<usize>,
     pub outside: Vec<usize>,
     /// Independently read option panels in display order, for the formal recognition fallback.
@@ -275,11 +291,75 @@ pub struct EventDecision {
     pub title: EventTitle,
     pub name: Option<String>,
     pub choice: Option<EventDecisionChoice>,
+    pub declaration_reason: Option<String>,
+    pub declaration_stage: Option<EventStageId>,
     pub text_review: Option<EventTextReview>,
     pub fallback_ocr_lines: Option<Vec<Vec<String>>>,
     /// Available options independently verified as exits, when only such exits are allowed.
     pub safe_exits: Option<usize>,
     pub recovery_reason: Option<&'static str>,
+}
+
+impl EventDecision {
+    pub(crate) fn annotate_declaration(
+        &mut self,
+        step: &EngineStep,
+        view: &EventEvidence,
+        config: &EventConfig,
+        ledger: &GoalLedger,
+        s3_event_gear_first: bool,
+    ) {
+        let EngineStep::Act(intent) = step else {
+            return;
+        };
+        if intent.action != ActionTag::EventChoice
+            || self
+                .choice
+                .as_ref()
+                .is_some_and(|choice| choice.preference_rank.is_some())
+        {
+            return;
+        }
+        let target = || {
+            ledger
+                .event_equipment_targets(s3_event_gear_first)
+                .filter(|(name, _)| view.declaration_equipment.contains(name))
+                .min_by_key(|(_, rank)| *rank)
+                .map(|(name, _)| name)
+        };
+        self.declaration_reason = if intent.input == InputCommand::Tap(DECLARATION_POINT) {
+            Some(if config.declare_battle {
+                "已设置优先战斗，选择宣战".into()
+            } else {
+                target().map_or_else(
+                    || "为目标装备选择宣战".into(),
+                    |name| format!("缺少{}，选择宣战", name.as_str()),
+                )
+            })
+        } else if self.choice.is_some() && !view.declaration_equipment.is_empty() {
+            match (view.can_declare_battle, target()) {
+                (Some(true), None)
+                    if GearSlot::ALL.into_iter().any(|slot| {
+                        ledger.mark_reserved(slot)
+                            && ledger
+                                .gear_targets(slot)
+                                .into_iter()
+                                .any(|name| view.declaration_equipment.contains(name))
+                    }) =>
+                {
+                    Some("为必达刻印预留部位，选择普通选项".into())
+                }
+                (Some(false), Some(_)) => Some("当前宣战按钮不可用，选择普通选项".into()),
+                (None, Some(_)) => Some("宣战按钮尚未核实，选择普通选项".into()),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if self.declaration_reason.is_some() {
+            self.declaration_stage.clone_from(&view.stage);
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -288,6 +368,11 @@ pub struct EventDecisionChoice {
     pub label: Option<String>,
     pub confirming: bool,
     pub fallback: bool,
+    pub consensus: bool,
+    /// One-based position in the player's saved preference list.
+    pub preference_rank: Option<usize>,
+    pub verified_default: bool,
+    pub preference_conflict: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -307,13 +392,34 @@ pub struct EventChain {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SelectionKind {
     Fixed,
-    VerifiedFixed,
+    VerifiedFixed { preference_conflict: bool },
     Catalog,
     OpeningGlyph,
     OpeningNeutral,
     Preset,
     Fallback(FallbackPanel),
     TextChoice,
+    Consensus,
+    VisibleEquipment,
+}
+
+impl SelectionKind {
+    fn is_verified_fixed(self) -> bool {
+        matches!(self, Self::VerifiedFixed { .. })
+    }
+
+    fn is_text_choice(self) -> bool {
+        matches!(
+            self,
+            Self::TextChoice | Self::Consensus | Self::VisibleEquipment
+        )
+    }
+}
+
+enum BoardPreference {
+    Default,
+    Shared(usize, usize),
+    Conflict,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -330,6 +436,17 @@ struct EventHeading {
     board: Option<BoardFingerprint>,
     title: Option<String>,
     options: Vec<Option<String>>,
+    declaration_rechecks: Option<(PageVisit, u8)>,
+}
+
+#[derive(Clone, Debug)]
+struct EventBonusAttempt {
+    event: Option<EventId>,
+    stage: Option<EventStageId>,
+    sent_at: u64,
+    divine: bool,
+    retried: bool,
+    closed: bool,
 }
 
 impl EventHeading {
@@ -378,6 +495,7 @@ pub struct RouteEvents {
     automatic_cards: Vec<GoalName>,
     opening_neutral: Option<NeutralTransition>,
     review_retry: Option<ReviewRetry>,
+    event_bonus: Option<EventBonusAttempt>,
 }
 
 #[derive(Clone, Debug)]
@@ -418,6 +536,66 @@ impl RouteEvents {
 
     pub fn selection_active(&self) -> bool {
         self.selected.is_some()
+    }
+
+    pub(crate) fn has_pending_or_preferred_choice(
+        &self,
+        cfg: &EventConfig,
+        view: &EventEvidence,
+        layout: usize,
+    ) -> bool {
+        self.selection_active()
+            || cfg.enabled
+                && !view.partial
+                && self.preferred_board_choice(cfg, view, layout).is_some()
+    }
+
+    pub(crate) fn scene_bonus(
+        &mut self,
+        ctx: &RuleContext,
+        view: &EventEvidence,
+        bonus: Option<EventBonus>,
+    ) -> Option<RuleDecision> {
+        if self.selection_active()
+            || view.selected_ordinal.is_some()
+            || view.escaping
+            || view.other_transaction_pending
+            || ctx.has_suspended
+        {
+            return None;
+        }
+        let divine = matches!(bonus, Some(EventBonus::DivineFlash(_)));
+        if let Some(attempt) = &mut self.event_bonus {
+            if attempt.closed {
+                return None;
+            }
+            if bonus.is_none() && !attempt.divine {
+                attempt.closed = true;
+                return None;
+            }
+            if ctx.now_ms.saturating_sub(attempt.sent_at)
+                < ActionTag::EventBadge.policy().timeout_ms
+            {
+                return Some(RuleDecision::Idle);
+            }
+            if attempt.retried || bonus.is_none() || divine != attempt.divine {
+                attempt.closed = true;
+                return None;
+            }
+            attempt.sent_at = ctx.now_ms;
+            attempt.retried = true;
+        } else {
+            bonus?;
+            self.event_bonus = Some(EventBonusAttempt {
+                event: view.event_id.clone(),
+                stage: view.stage.clone(),
+                sent_at: ctx.now_ms,
+                divine,
+                retried: false,
+                closed: false,
+            });
+        }
+        bonus.map(|bonus| offer(ActionTag::EventBadge, bonus.point(), Completion::SamePage))
     }
 
     pub fn chain(&self) -> Option<&EventChain> {
@@ -596,7 +774,16 @@ impl RouteEvents {
         {
             return action;
         }
-        if let Some(ordinal) = view.verified_fixed_choice {
+        if let Some(default) = view.verified_fixed_choice {
+            let preferred = if cfg.enabled && !cfg.collecting {
+                self.fixed_board_preference(cfg, view)
+            } else {
+                BoardPreference::Default
+            };
+            let ordinal = match preferred {
+                BoardPreference::Shared(ordinal, _) => ordinal,
+                _ => default,
+            };
             return if view.other_transaction_pending || ctx.has_suspended {
                 RuleDecision::Idle
             } else if !view.partial
@@ -607,14 +794,20 @@ impl RouteEvents {
                 && !self.rejected.contains(&ordinal)
             {
                 self.review_retry = None;
-                self.select(
+                let decision = self.select(
                     ctx,
                     view,
                     layout,
                     ordinal,
-                    SelectionKind::VerifiedFixed,
+                    SelectionKind::VerifiedFixed {
+                        preference_conflict: matches!(preferred, BoardPreference::Conflict),
+                    },
                     None,
-                )
+                );
+                if let BoardPreference::Shared(_, rank) = preferred {
+                    self.mark_preferred(rank);
+                }
+                decision
             } else {
                 self.guard(ctx, cfg, view, "固定事件选项未核实推进")
             };
@@ -690,17 +883,82 @@ impl RouteEvents {
                 return self.guard(ctx, cfg, view, "开局中立卡事件未核实");
             }
         }
+        if evidence_conflicts(self.rejected_id.as_ref(), view.event_id.as_ref()) {
+            self.rejected.clear();
+            self.rejected_id = None;
+        } else if !self.rejected.is_empty() && self.rejected_id.is_none() {
+            self.rejected_id.clone_from(&view.event_id);
+        }
+        let can_choose = !cfg.collecting
+            && !view.partial
+            && !view.other_transaction_pending
+            && !ctx.has_suspended
+            && (!view.needs_waypoint || view.waypoint_active)
+            && (!view.messenger || cfg.opening_policy == OpeningPolicy::Auto);
+        if can_choose {
+            if let Some(((ordinal, rank), candidate)) =
+                self.preferred_board_choice(cfg, view, layout)
+            {
+                return match candidate {
+                    Some(candidate) => self.select_readable_preference(
+                        ctx,
+                        view,
+                        layout,
+                        (ordinal, rank),
+                        candidate,
+                    ),
+                    None => self.select_preferred(ctx, view, layout, ordinal, rank),
+                };
+            }
+            if !verified
+                && !cfg.debug
+                && !view.messenger
+                && !view.configured_followup
+                && view.fixed.is_none()
+                && matches!(view.catalog_candidates.as_slice(), [_, _, ..])
+                && let BoardPreference::Shared(ordinal, rank) =
+                    self.fixed_board_preference(cfg, view)
+            {
+                let choice =
+                    self.select(ctx, view, layout, ordinal, SelectionKind::Consensus, None);
+                self.mark_preferred(rank);
+                return choice;
+            }
+        }
+        let declare = || {
+            offer(
+                ActionTag::EventChoice,
+                DECLARATION_POINT,
+                Completion::Departed,
+            )
+        };
         if cfg.declare_battle && !neutral_messenger {
             match view.can_declare_battle {
                 None => return RuleDecision::Idle,
-                Some(true) => {
-                    return offer(
-                        ActionTag::EventChoice,
-                        LogicalPoint::new(1185, 599),
-                        Completion::Departed,
-                    );
-                }
+                Some(true) => return declare(),
                 Some(false) => {}
+            }
+        }
+        if can_choose
+            && !view.messenger
+            && view.fixed.is_none()
+            && view.title_preset.is_none()
+            && self.declaration_improves_choice(cfg, view)
+        {
+            if view.can_declare_battle == Some(true) {
+                return declare();
+            }
+            // A previous read can justify rereading this board, but only a
+            // currently available button authorizes the tap.
+            if let Some(heading) = &mut self.heading
+                && heading.board.is_some()
+                && heading.board == view.board
+                && let Some((visit, remaining)) = &mut heading.declaration_rechecks
+                && *visit == ctx.visit
+                && *remaining > 0
+            {
+                *remaining -= 1;
+                return RuleDecision::Recover(Recovery::RecheckFrame);
             }
         }
         if let Some(ordinal) = view.fixed {
@@ -822,13 +1080,23 @@ impl RouteEvents {
             return self.guard(ctx, cfg, view, reason);
         }
         if view.identity != EventIdentity::Verified {
-            if !cfg.debug
-                && !view.partial
-                && !view.other_transaction_pending
-                && !ctx.has_suspended
-                && let Some(ordinal) = self.consensus(cfg, view)
+            if !cfg.debug && !view.partial && !view.other_transaction_pending && !ctx.has_suspended
             {
-                return self.select(ctx, view, layout, ordinal, SelectionKind::TextChoice, None);
+                if !view.messenger
+                    && let Some(ordinal) = self.visible_equipment_option(cfg, view, layout)
+                {
+                    return self.select(
+                        ctx,
+                        view,
+                        layout,
+                        ordinal,
+                        SelectionKind::VisibleEquipment,
+                        None,
+                    );
+                }
+                if let Some(ordinal) = self.consensus(cfg, view) {
+                    return self.select(ctx, view, layout, ordinal, SelectionKind::Consensus, None);
+                }
             }
             return self.fallback(ctx, cfg, view, layout);
         }
@@ -838,12 +1106,6 @@ impl RouteEvents {
             } else {
                 self.guard(ctx, cfg, view, "事件选项数量或可用状态冲突")
             };
-        }
-        if evidence_conflicts(self.rejected_id.as_ref(), view.event_id.as_ref()) {
-            self.rejected.clear();
-            self.rejected_id = None;
-        } else if !self.rejected.is_empty() && self.rejected_id.is_none() {
-            self.rejected_id.clone_from(&view.event_id);
         }
         if remove_two {
             if layout != 3 {
@@ -906,7 +1168,7 @@ impl RouteEvents {
             .as_deref()
     }
 
-    fn observe_heading(&mut self, layout: u16, view: &EventEvidence) {
+    fn observe_heading(&mut self, layout: u16, visit: PageVisit, view: &EventEvidence) {
         if self
             .heading
             .as_ref()
@@ -919,11 +1181,15 @@ impl RouteEvents {
             board: None,
             title: None,
             options: vec![None; usize::from(layout)],
+            declaration_rechecks: None,
         });
         if heading.title.is_none() && !view.folded() {
             heading.title = view.observed_title().map(str::to_owned);
         }
         heading.board = heading.board.or(view.board);
+        if view.board.is_some() && view.can_declare_battle == Some(true) {
+            heading.declaration_rechecks = Some((visit, REVIEW_RETRIES));
+        }
         for (prior, current) in heading.options.iter_mut().zip(view.observed_options()) {
             if prior.is_none() {
                 prior.clone_from(current);
@@ -1167,14 +1433,41 @@ impl RouteEvents {
     }
 
     fn consensus(&self, cfg: &EventConfig, view: &EventEvidence) -> Option<usize> {
+        if !matches!(view.catalog_candidates.as_slice(), [_, _, ..]) {
+            return None;
+        }
         let mut choices = view.catalog_candidates.iter();
         let proposal = |candidate: &EventCandidate| {
-            self.rank_options(cfg, view, Some(&candidate.stage), &candidate.options)
+            self.preferred_option(cfg, view, Some(&candidate.stage), &candidate.options)
+                .map(|(ordinal, _)| ordinal)
+                .or_else(|| self.rank_options(cfg, view, &candidate.options))
         };
         let first = proposal(choices.next()?)?;
         choices
             .all(|candidate| proposal(candidate) == Some(first))
             .then_some(first)
+    }
+
+    fn fixed_board_preference(&self, cfg: &EventConfig, view: &EventEvidence) -> BoardPreference {
+        let mut choices = view.catalog_candidates.iter().filter_map(|candidate| {
+            self.preferred_option(cfg, view, Some(&candidate.stage), &candidate.options)
+        });
+        let Some((ordinal, mut rank)) = choices.next() else {
+            return BoardPreference::Default;
+        };
+        let mut matched = 1;
+        for (other, other_rank) in choices {
+            if other != ordinal {
+                return BoardPreference::Conflict;
+            }
+            rank = rank.max(other_rank);
+            matched += 1;
+        }
+        if matched == view.catalog_candidates.len() {
+            BoardPreference::Shared(ordinal, rank)
+        } else {
+            BoardPreference::Default
+        }
     }
 
     fn fixed(
@@ -1188,17 +1481,156 @@ impl RouteEvents {
     }
 
     fn best_option(&self, cfg: &EventConfig, view: &EventEvidence) -> Option<usize> {
-        self.rank_options(cfg, view, view.stage.as_ref(), &view.options)
+        self.rank_options(cfg, view, &view.options)
+    }
+
+    fn preferred_board_choice<'a>(
+        &self,
+        cfg: &EventConfig,
+        view: &'a EventEvidence,
+        layout: usize,
+    ) -> Option<((usize, usize), Option<&'a EventCandidate>)> {
+        if view.identity == EventIdentity::Verified {
+            if view.options.len() != layout {
+                return None;
+            }
+            return self
+                .preferred_option(cfg, view, view.stage.as_ref(), &view.options)
+                .map(|choice| (choice, None));
+        }
+        let [candidate] = view.catalog_candidates.as_slice() else {
+            return None;
+        };
+        if candidate.options.len() != layout
+            || view.messenger
+            || view.configured_followup
+            || !matches!(
+                view.text_review.as_ref().and_then(|review| review.issue),
+                Some(EventReviewIssue::IncompleteOptions | EventReviewIssue::AmbiguousOrder)
+            )
+        {
+            return None;
+        }
+        self.readable_preference(cfg, view, candidate)
+            .map(|choice| (choice, Some(candidate)))
+    }
+
+    fn preferred_option(
+        &self,
+        cfg: &EventConfig,
+        view: &EventEvidence,
+        stage: Option<&EventStageId>,
+        options: &[EventOption],
+    ) -> Option<(usize, usize)> {
+        let preferred = cfg.preferred.get(stage?)?;
+        preferred.iter().enumerate().find_map(|(rank, id)| {
+            options.iter().enumerate().find_map(|(index, option)| {
+                let ordinal = index + 1;
+                (option.key == *id
+                    && option.available == Some(true)
+                    && !self.rejected.contains(&ordinal)
+                    && !view.blocked.contains(&ordinal)
+                    && (!cfg.smart || !option.repeats || view.outside.contains(&ordinal)))
+                .then_some((ordinal, rank + 1))
+            })
+        })
+    }
+
+    fn readable_preference(
+        &self,
+        cfg: &EventConfig,
+        view: &EventEvidence,
+        candidate: &EventCandidate,
+    ) -> Option<(usize, usize)> {
+        let (ordinal, rank) =
+            self.preferred_option(cfg, view, Some(&candidate.stage), &candidate.options)?;
+        if view
+            .text_review
+            .as_ref()
+            .is_some_and(|review| review.issue == Some(EventReviewIssue::AmbiguousOrder))
+            && view.panel_safety(ordinal) == EventPanelSafety::Unread
+        {
+            return None;
+        }
+        let prior = &cfg.preferred.get(&candidate.stage)?[..rank - 1];
+        prior
+            .iter()
+            .all(|key| {
+                candidate.options.iter().enumerate().any(|(i, option)| {
+                    option.key == *key
+                        && (option.available == Some(false)
+                            || self.rejected.contains(&(i + 1))
+                            || view.blocked.contains(&(i + 1)))
+                })
+            })
+            .then_some((ordinal, rank))
+    }
+
+    fn visible_equipment_option(
+        &self,
+        cfg: &EventConfig,
+        view: &EventEvidence,
+        layout: usize,
+    ) -> Option<usize> {
+        let has_preference = |stage: &EventStageId| {
+            cfg.preferred
+                .get(stage)
+                .is_some_and(|list| !list.is_empty())
+        };
+        if cfg.equipment_targets.is_empty()
+            || cfg.collecting
+            || view.options.len() != layout
+            || !view.outside.is_empty()
+            || !view.seasonal.is_empty()
+            || if view.catalog_candidates.is_empty() {
+                view.equipment_preference_scope.as_ref().map_or_else(
+                    || !cfg.preferred.is_empty(),
+                    |stages| stages.iter().any(has_preference),
+                )
+            } else {
+                view.catalog_candidates
+                    .iter()
+                    .any(|candidate| has_preference(&candidate.stage))
+            }
+        {
+            return None;
+        }
+        view.options
+            .iter()
+            .enumerate()
+            .filter_map(|(i, option)| {
+                let ordinal = i + 1;
+                let wanted = cfg
+                    .equipment_targets
+                    .get(option.visible_equipment.as_ref()?)?;
+                (option.available == Some(true)
+                    && view.panel_safety(ordinal) == EventPanelSafety::Ordinary
+                    && view.panel_boards.get(i).is_some_and(Option::is_some)
+                    && !view.blocked.contains(&ordinal)
+                    && !self.rejected.contains(&ordinal))
+                .then_some((*wanted, ordinal))
+            })
+            .min()
+            .map(|(_, ordinal)| ordinal)
     }
 
     fn rank_options(
         &self,
         cfg: &EventConfig,
         view: &EventEvidence,
-        stage: Option<&EventStageId>,
         options: &[EventOption],
     ) -> Option<usize> {
-        let preferred = stage.and_then(|stage| cfg.preferred.get(stage));
+        self.ranked_option(cfg, view, options, false)
+            .map(|(_, ordinal)| ordinal)
+    }
+
+    fn ranked_option(
+        &self,
+        cfg: &EventConfig,
+        view: &EventEvidence,
+        options: &[EventOption],
+        defer_seasonal: bool,
+    ) -> Option<([i64; 7], usize)> {
         let blocked = !cfg.smart
             || options.iter().enumerate().any(|(index, option)| {
                 let ordinal = index + 1;
@@ -1215,14 +1647,44 @@ impl RouteEvents {
             {
                 continue;
             }
-            let Some(rank) = score(cfg, view, preferred.map(Vec::as_slice), option, ordinal) else {
+            let Some(rank) = score(cfg, view, option, ordinal, defer_seasonal) else {
                 continue;
             };
             if best.as_ref().is_none_or(|(current, _)| rank < *current) {
                 best = Some((rank, ordinal));
             }
         }
-        best.map(|(_, ordinal)| ordinal)
+        best
+    }
+
+    fn declaration_improves_choice(&self, cfg: &EventConfig, view: &EventEvidence) -> bool {
+        let Some(&priority) = view
+            .declaration_equipment
+            .iter()
+            .filter_map(|name| cfg.equipment_targets.get(name))
+            .min()
+        else {
+            return false;
+        };
+        // At the same equipment tier, keep a direct ordinary choice ahead of combat.
+        let declaration_rank = equipment_score(priority, EquipmentAccess::Followup, 0);
+        let better_than = |options| {
+            self.ranked_option(cfg, view, options, cfg.s3_declaration_before_engraving)
+                .is_none_or(|(rank, _)| declaration_rank < rank)
+        };
+        if view.identity == EventIdentity::Verified {
+            better_than(&view.options)
+        } else {
+            !cfg.debug
+                && !view.configured_followup
+                && matches!(view.catalog_candidates.as_slice(), [_, _, ..])
+                && view.catalog_candidates.iter().all(|candidate| {
+                    cfg.preferred
+                        .get(&candidate.stage)
+                        .is_none_or(Vec::is_empty)
+                        && better_than(&candidate.options)
+                })
+        }
     }
 }
 
@@ -1246,12 +1708,35 @@ fn waypoint_activation(view: &EventEvidence, option: &EventOption, index: usize)
         && matches!(option.map(str::trim), Some("激活航路点" | "激活传送点"))
 }
 
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum EquipmentAccess {
+    Direct,
+    Followup,
+    Conditional,
+}
+
+fn equipment_score(
+    (priority, tier): (u8, usize),
+    access: EquipmentAccess,
+    ordinal: i64,
+) -> [i64; 7] {
+    [
+        2,
+        i64::from(priority),
+        tier as i64,
+        access as i64,
+        ordinal,
+        0,
+        0,
+    ]
+}
+
 fn score(
     cfg: &EventConfig,
     view: &EventEvidence,
-    preferred: Option<&[EventOptionId]>,
     row: &EventOption,
     ordinal: usize,
+    defer_seasonal: bool,
 ) -> Option<[i64; 7]> {
     let ord = ordinal as i64;
     if let Some(rank) = view.outside.iter().position(|index| *index == ordinal) {
@@ -1260,27 +1745,36 @@ fn score(
     if cfg.smart && row.repeats {
         return None;
     }
-    if let Some(rank) = view.seasonal.iter().position(|index| *index == ordinal) {
+    if !defer_seasonal && let Some(rank) = view.seasonal.iter().position(|index| *index == ordinal)
+    {
         return Some([1, rank as i64, ord, 0, 0, 0, 0]);
     }
-    if let Some((priority, later)) = row
+    if let Some((priority, access)) = row
         .direct
         .equipment
         .iter()
-        .map(|name| (name, false))
-        .chain(row.downstream.equipment.iter().map(|name| (name, true)))
-        .filter_map(|(name, later)| cfg.equipment_targets.get(name).map(|value| (*value, later)))
+        .map(|name| {
+            let access = if row.conditional_equipment.contains(name) {
+                EquipmentAccess::Conditional
+            } else {
+                EquipmentAccess::Direct
+            };
+            (name, access)
+        })
+        .chain(
+            row.downstream
+                .equipment
+                .iter()
+                .map(|name| (name, EquipmentAccess::Followup)),
+        )
+        .filter_map(|(name, access)| {
+            cfg.equipment_targets
+                .get(name)
+                .map(|value| (*value, access))
+        })
         .min()
     {
-        return Some([
-            2,
-            i64::from(priority.0),
-            priority.1 as i64,
-            i64::from(later),
-            ord,
-            0,
-            0,
-        ]);
+        return Some(equipment_score(priority, access, ord));
     }
     if let Some((rank, later)) = row.card_priority {
         return Some([2, 3, rank as i64, i64::from(later), ord, 0, 0]);
@@ -1292,9 +1786,8 @@ fn score(
     {
         return Some([3, 0, ord, 0, 0, 0, 0]);
     }
-    if (!cfg.smart || view.route_preference_applies)
-        && let Some(rank) =
-            preferred.and_then(|options| options.iter().position(|key| row.key == *key))
+    if !cfg.smart
+        && let Some(rank) = view.suggested.iter().position(|index| *index == ordinal)
     {
         return Some([3, 1, rank as i64, ord, 0, 0, 0]);
     }

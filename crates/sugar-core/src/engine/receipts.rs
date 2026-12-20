@@ -244,6 +244,7 @@ impl Engine {
             },
             reward: spec.reward.take(),
             inference_conflicted: false,
+            free_gear_notice: None,
         })
     }
 
@@ -301,9 +302,14 @@ impl Engine {
             let Some(transaction) = pending.transaction.as_mut() else {
                 continue;
             };
-            if explicit.is_some_and(|token| token != transaction.token)
-                || explicit.is_none() && transaction.inference_conflicted
-            {
+            if explicit.is_some_and(|token| token != transaction.token) {
+                if transaction.free_gear_notice.is_some() {
+                    transaction.free_gear_notice =
+                        Some(crate::reward_flow::FreeGearNotice::Conflict);
+                }
+                continue;
+            }
+            if explicit.is_none() && transaction.inference_conflicted {
                 continue;
             }
 
@@ -311,14 +317,17 @@ impl Engine {
                 let Some(view) = readback.as_ref() else {
                     continue;
                 };
-                let Some(outcome) = reward.verify(&ReceiptCheck {
-                    frame: *frame,
-                    origin: pending.origin,
-                    readback: view.evidence,
-                    visit: self.visit,
-                    released,
-                    sent: pending.delivery == DeliveryState::Sent,
-                }) else {
+                let Some(outcome) = reward.verify(
+                    &ReceiptCheck {
+                        frame: *frame,
+                        origin: pending.origin,
+                        readback: view.evidence,
+                        visit: self.visit,
+                        released,
+                        sent: pending.delivery == DeliveryState::Sent,
+                    },
+                    &mut transaction.free_gear_notice,
+                ) else {
                     continue;
                 };
                 outcome

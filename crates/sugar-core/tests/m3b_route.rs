@@ -19,6 +19,144 @@ fn ctx(sequence: u64, time: u64, visit: u64, page: PageId) -> RuleContext {
 }
 
 #[test]
+fn declarations_compete_with_ordinary_rewards_using_existing_equipment_ranks() {
+    use sugar_core::{InputCommand, LogicalPoint};
+
+    let declaration = InputCommand::Tap(LogicalPoint::new(1185, 599));
+    let mut cfg = EventConfig {
+        enabled: true,
+        equipment_targets: [("ring".into(), (0, 1)), ("quill".into(), (0, 0))].into(),
+        ..Default::default()
+    };
+    let mut view = EventEvidence {
+        identity: EventIdentity::Verified,
+        stage: Some("vendor".into()),
+        can_declare_battle: Some(true),
+        declaration_equipment: vec!["ring".into()],
+        options: vec![
+            EventOption {
+                available: Some(true),
+                ..Default::default()
+            };
+            3
+        ],
+        ..Default::default()
+    };
+    let choose = |cfg: &EventConfig, view: &EventEvidence| {
+        let RuleDecision::Offer(action) =
+            RouteEvents::default().decide(&ctx(1, 750, 1, PageId::Event), cfg, view)
+        else {
+            panic!("expected an event choice")
+        };
+        action.input_command().clone()
+    };
+    assert_eq!(choose(&cfg, &view), declaration);
+    view.options[0].direct.equipment.push("quill".into());
+    assert_ne!(choose(&cfg, &view), declaration);
+    view.options[0].available = Some(false);
+    assert_eq!(choose(&cfg, &view), declaration);
+    view.options[1].direct.equipment.push("ring".into());
+    assert_ne!(choose(&cfg, &view), declaration);
+    view.options[1].conditional_equipment.push("ring".into());
+    assert_eq!(choose(&cfg, &view), declaration);
+    view.can_declare_battle = Some(false);
+    assert_eq!(
+        choose(&cfg, &view),
+        InputCommand::Tap(LogicalPoint::new(640, 575))
+    );
+    view.can_declare_battle = Some(true);
+    view.options[1].direct.equipment.clear();
+    cfg.equipment_targets.remove(&"ring".into());
+    assert_ne!(choose(&cfg, &view), declaration);
+}
+
+#[test]
+fn declaration_recheck_requires_the_same_board_and_a_current_equipment_need() {
+    use sugar_core::{BoardFingerprint, InputCommand, LogicalPoint, Recovery};
+
+    let declare = InputCommand::Tap(LogicalPoint::new(1185, 599));
+    let ordinary = InputCommand::Tap(LogicalPoint::new(305, 575));
+    let config = EventConfig {
+        enabled: true,
+        equipment_targets: [("ring".into(), (0, 0))].into(),
+        ..Default::default()
+    };
+    let available = EventEvidence {
+        identity: EventIdentity::Verified,
+        title: EventTitle::Verified,
+        stage: Some("vendor".into()),
+        board: Some(BoardFingerprint(1)),
+        require_verified_options: true,
+        can_declare_battle: Some(true),
+        declaration_equipment: vec!["ring".into()],
+        options: ["left", "center", "right"]
+            .into_iter()
+            .map(|key| EventOption {
+                key: key.into(),
+                available: Some(true),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    for scenario in [
+        "same board",
+        "changed option group",
+        "changed stage",
+        "new visit",
+        "after battle",
+        "no eligible target",
+        "direct reward",
+        "player choice",
+    ] {
+        let mut events = RouteEvents::default();
+        let mut cfg = config.clone();
+        let mut view = available.clone();
+        events.observe_transition(&ctx(1, 750, 1, PageId::Event), &available);
+        view.can_declare_battle = Some(false);
+        let mut visit = 1;
+        match scenario {
+            "changed option group" => view.selected = SelectionProof::ChangedBoard,
+            "changed stage" => {
+                view.stage = Some("another vendor".into());
+                view.board = Some(BoardFingerprint(2));
+            }
+            "new visit" => visit = 2,
+            "after battle" => {
+                events.observe_transition(&ctx(2, 1000, 2, PageId::Battle), &Default::default());
+            }
+            "no eligible target" => cfg.equipment_targets.clear(),
+            "direct reward" => view.options[0].direct.equipment.push("ring".into()),
+            "player choice" => {
+                cfg.preferred.insert("vendor".into(), vec!["left".into()]);
+            }
+            _ => {}
+        }
+        let decision = events.decide(&ctx(3, 1250, visit, PageId::Event), &cfg, &view);
+        if scenario == "same board" {
+            assert!(matches!(
+                decision,
+                RuleDecision::Recover(Recovery::RecheckFrame)
+            ));
+            let RuleDecision::Offer(intent) =
+                events.decide(&ctx(4, 1500, visit, PageId::Event), &cfg, &available)
+            else {
+                panic!("recovered button should be clicked");
+            };
+            assert_eq!(intent.input_command(), &declare);
+        } else {
+            let RuleDecision::Offer(intent) = decision else {
+                panic!("{scenario} should choose normally");
+            };
+            assert_ne!(intent.input_command(), &declare, "{scenario}");
+            if matches!(scenario, "direct reward" | "player choice") {
+                assert_eq!(intent.input_command(), &ordinary, "{scenario}");
+            }
+        }
+    }
+}
+
+#[test]
 fn treasury_equipment_releases_only_an_unentered_event_removal() {
     let config = EventConfig {
         enabled: true,

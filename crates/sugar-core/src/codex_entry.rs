@@ -3,8 +3,8 @@ use crate::{
     ActionSpec, ActionTag, BoardFingerprint, Completion, InputCommand, LogicalPoint, PageId,
     PauseReason, RuleContext, RuleDecision, TransactionId,
     codex_affixes::{
-        AffixCard, AffixEvidence, AffixExclusions, AffixScan, AffixSignature, CandidateBase,
-        ScanContext, ScanStep,
+        AffixAssessment, AffixCard, AffixEvidence, AffixExclusions, AffixRules, AffixScan,
+        AffixSignature, AffixThresholds, CandidateBase, ScanContext, ScanStep,
     },
     is_interrupt_page,
     reward_flow::{RewardPlan, RewardProof},
@@ -51,7 +51,7 @@ pub enum CodexSlot {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum CodexTarget {
     #[default]
-    Existing,
+    Unconfigured,
     Map(u8),
     Remembered {
         element: Option<u8>,
@@ -74,10 +74,13 @@ pub struct CodexConfig {
     pub target: CodexTarget,
     pub regular_element: u8,
     pub maps: Vec<CodexMap>,
-    pub allow_god: bool,
     pub filter_free_map: bool,
     pub codex_exclusions: AffixExclusions,
     pub season_exclusions: AffixExclusions,
+    pub codex_minimum_pt: u16,
+    pub season_minimum_pt: u16,
+    pub codex_requirements: AffixThresholds,
+    pub season_requirements: AffixThresholds,
 }
 
 impl Default for CodexConfig {
@@ -88,18 +91,66 @@ impl Default for CodexConfig {
             debug: false,
             currency: CodexCurrency::Gold,
             slot: CodexSlot::Current,
-            target: CodexTarget::Existing,
+            target: CodexTarget::Unconfigured,
             regular_element: 0,
             maps: Vec::new(),
-            allow_god: false,
             filter_free_map: false,
             codex_exclusions: AffixExclusions::default(),
             season_exclusions: AffixExclusions::default(),
+            codex_minimum_pt: 0,
+            season_minimum_pt: 0,
+            codex_requirements: AffixThresholds::default(),
+            season_requirements: AffixThresholds::default(),
         }
     }
 }
 
 impl CodexConfig {
+    pub fn checks_codex_entry(&self) -> bool {
+        self.codex_minimum_pt != 0 || self.checks_codex_affixes()
+    }
+
+    pub fn checks_season_entry(&self) -> bool {
+        self.season_minimum_pt != 0 || self.checks_season_affixes()
+    }
+
+    pub fn checks_codex_affixes(&self) -> bool {
+        self.codex_affix_rules().active()
+    }
+
+    pub fn checks_season_affixes(&self) -> bool {
+        self.season_affix_rules().active()
+    }
+
+    fn codex_affix_rules(&self) -> AffixRules<'_> {
+        AffixRules {
+            excluded: &self.codex_exclusions,
+            required: &self.codex_requirements,
+        }
+    }
+
+    fn season_affix_rules(&self) -> AffixRules<'_> {
+        AffixRules {
+            excluded: &self.season_exclusions,
+            required: &self.season_requirements,
+        }
+    }
+
+    fn target_details(&self) -> CodexDetails {
+        match self.target {
+            CodexTarget::Map(map) => CodexDetails {
+                map: Some(map),
+                element: Some(
+                    self.map(map)
+                        .and_then(|row| row.fixed_element)
+                        .unwrap_or(self.regular_element),
+                ),
+            },
+            CodexTarget::Remembered { element } => CodexDetails { map: None, element },
+            CodexTarget::Unconfigured => CodexDetails::default(),
+        }
+    }
+
     fn map(&self, id: u8) -> Option<&CodexMap> {
         self.maps.get(usize::from(id.checked_sub(1)?))
     }
@@ -123,6 +174,7 @@ pub enum StorageClass {
 pub struct CodexCandidate {
     pub details: CodexDetails,
     pub storage: StorageClass,
+    pub pt: Option<u16>,
     pub highlighted: Option<bool>,
     pub signature: Option<AffixSignature>,
     pub affixes: Option<AffixEvidence>,
@@ -148,6 +200,9 @@ pub struct CodexEvidence {
     pub slot_empty: Option<bool>,
     pub slot_enter_ready: Option<bool>,
     pub slot_details: CodexDetails,
+    pub slot_affixes: Option<AffixEvidence>,
+    pub slot_pt: Option<u16>,
+    pub slot_storage: StorageClass,
     pub synthesis: SynthesisEvidence,
     pub candidates: [CodexCandidate; 3],
     pub candidate_details: CodexDetails,
@@ -185,6 +240,58 @@ struct SlotSelection {
     at: u64,
     sequence: u64,
     retries: u8,
+}
+
+// The season heading can leave the viewport before the last affix becomes visible.
+#[derive(Clone, Debug, Default)]
+struct SlotRead {
+    slot: u8,
+    details: CodexDetails,
+    pt: Option<u16>,
+    affixes: Option<AffixEvidence>,
+    scrolled: bool,
+}
+
+impl SlotRead {
+    fn changed(&self, ev: &CodexEvidence) -> bool {
+        ev.changed_from(Some(self.slot), self.details)
+            || self.pt.zip(ev.slot_pt).is_some_and(|(a, b)| a != b)
+            || self
+                .affixes
+                .as_ref()
+                .zip(ev.slot_affixes.as_ref())
+                .is_some_and(|(old, new)| {
+                    old.visible.iter().any(|a| {
+                        new.visible
+                            .iter()
+                            .any(|b| a.family == b.family && a.tier != b.tier)
+                    })
+                })
+    }
+
+    fn observe(&mut self, ev: &CodexEvidence) {
+        self.details.map = ev.slot_details.map.or(self.details.map);
+        self.details.element = ev.slot_details.element.or(self.details.element);
+        self.pt = ev.slot_pt.or(self.pt);
+        let Some(current) = &ev.slot_affixes else {
+            return;
+        };
+        let Some(old) = &mut self.affixes else {
+            self.affixes = Some(current.clone());
+            return;
+        };
+        if old.bottom_clear
+            && old.unread_rows == 0
+            && current.visible.iter().all(|a| old.visible.contains(a))
+        {
+            return;
+        }
+        current.extend_visible(&mut old.visible);
+        old.bottom_clear = current.bottom_clear;
+        old.unread_rows = current.unread_rows;
+        old.unread_full_rows = current.unread_full_rows;
+        old.unread_tiers.clone_from(&current.unread_tiers);
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -261,9 +368,10 @@ pub struct CodexState {
     slot_exit_attempted: bool,
     enter_rejections: u8,
     slot: Option<SlotSelection>,
+    slot_read: Option<SlotRead>,
     verified_slot: Option<u8>,
-    prepared_slot: Option<(u8, CodexDetails, bool)>,
-    remembered_map: Option<u8>,
+    prepared_slot: Option<(u8, CodexDetails)>,
+    remembered_details: CodexDetails,
     synthesis_at: Option<u64>,
     map_scan: ListScan,
     element_scan: ListScan,
@@ -275,7 +383,6 @@ pub struct CodexState {
     season: Option<Observation>,
     rejected: Option<(BoardFingerprint, u64, u64)>,
     season_unread: Option<u64>,
-    pub(crate) season_excluded: bool,
     candidate_review_at: u64,
     candidate_unread: Option<u64>,
     choice: Option<CandidateSelection>,
@@ -290,8 +397,11 @@ impl CodexState {
     }
 
     pub(crate) fn entry_details(&self, ev: &CodexEvidence) -> CodexDetails {
-        let actual = ev.slot_details;
-        let Some((slot, stored, _)) = self.prepared_slot else {
+        let actual = self
+            .slot_read
+            .as_ref()
+            .map_or(ev.slot_details, |r| r.details);
+        let Some((slot, stored)) = self.prepared_slot else {
             return actual;
         };
         if ev.selected_slot != Some(slot) || details_match(actual, stored).conflict {
@@ -300,6 +410,15 @@ impl CodexState {
         CodexDetails {
             map: actual.map.or(stored.map),
             element: actual.element.or(stored.element),
+        }
+    }
+
+    pub(crate) fn resume_slot(&mut self, now_ms: u64) {
+        if self.page == Some(PageId::CodexSlot) {
+            self.entered_at = now_ms;
+            if let Some(read) = &mut self.slot_read {
+                read.scrolled = false;
+            }
         }
     }
 
@@ -313,12 +432,6 @@ impl CodexState {
 
     pub(crate) fn god_claim_pending(&self) -> bool {
         self.store.is_some_and(|store| store.god)
-    }
-
-    pub(crate) fn entering_god_codex(&self) -> bool {
-        // Only a synthesized codex matched back to its slot establishes this.
-        // An existing slot and a free reward need not be the codex we enter.
-        matches!(self.prepared_slot, Some((_, _, true)))
     }
 
     pub fn verified_cancel(&mut self, tag: ActionTag) {
@@ -393,7 +506,6 @@ impl CodexState {
             self.currency_unavailable = None;
             self.candidate_unread = None;
             self.season_unread = None;
-            self.season_excluded = false;
             if self
                 .expired
                 .is_some_and(|tag| !expired_owns_page(tag, page))
@@ -432,6 +544,7 @@ impl CodexState {
                 self.coordinate_resets = 0;
             } else {
                 self.prepared_slot = None;
+                self.slot_read = None;
             }
             if let Some(store) = self.store
                 && store.free
@@ -483,6 +596,20 @@ impl CodexState {
             );
         }
         let zero = cfg.enabled && cfg.zero_chapter;
+        if zero
+            && cfg.target == CodexTarget::Unconfigured
+            && matches!(
+                page,
+                PageId::CodexSystem
+                    | PageId::CodexSlot
+                    | PageId::CodexSynthesis
+                    | PageId::CodexChoice
+            )
+        {
+            return Some(RewardPlan::plain(RuleDecision::Hold(
+                PauseReason::CodexSlotBlocked("请在刷取设置中选择目标地图"),
+            )));
+        }
         if !cfg.debug
             && self.expired.is_some_and(|tag| {
                 matches!(
@@ -617,8 +744,7 @@ fn swipe(tag: ActionTag, x: u16, from: u16, to: u16, duration_ms: u32) -> Reward
 
 impl CodexState {
     fn replacement_slot(&self, cfg: &CodexConfig) -> Option<u8> {
-        if !cfg.enabled || !cfg.zero_chapter || cfg.allow_god || cfg.target == CodexTarget::Existing
-        {
+        if !cfg.enabled || !cfg.zero_chapter || cfg.target == CodexTarget::Unconfigured {
             return None;
         }
         let candidate = self.replacement.map(|replacement| replacement.slot);
@@ -681,10 +807,13 @@ impl CodexState {
         {
             return hold();
         }
-        if let Some((slot, stored, _)) = self.prepared_slot
+        if let Some((slot, stored)) = self.prepared_slot
             && ev.changed_from(Some(slot), stored)
         {
             self.prepared_slot = None;
+        }
+        if self.slot_read.as_ref().is_some_and(|read| read.changed(ev)) {
+            self.slot_read = None;
         }
         let override_slot = self
             .replacement
@@ -713,7 +842,8 @@ impl CodexState {
             return hold();
         }
         let selected = ev.selected_slot;
-        if let Some(active) = self.slot.filter(|s| s.slot == slot) {
+        let active = self.slot.filter(|s| s.slot == slot);
+        if let Some(active) = active {
             let age = ctx.now_ms.saturating_sub(active.at);
             if age < 1000 || ctx.frame.sequence == active.sequence {
                 return idle();
@@ -751,9 +881,28 @@ impl CodexState {
                 sequence: ctx.frame.sequence,
                 retries: 0,
             });
+        }
+        if ev.slot_empty == Some(false) {
+            self.slot_read
+                .get_or_insert_with(|| SlotRead {
+                    slot,
+                    ..Default::default()
+                })
+                .observe(ev);
+        }
+        if active.is_none() && override_slot.is_none() {
             return idle();
         }
         self.verified_slot = Some(slot);
+        let read = self.slot_read.as_ref();
+        let criteria = assess_entry(
+            cfg.codex_affix_rules(),
+            read.and_then(|r| r.affixes.as_ref())
+                .or(ev.slot_affixes.as_ref()),
+            cfg.codex_minimum_pt,
+            read.and_then(|r| r.pt).or(ev.slot_pt),
+            ev.slot_storage,
+        );
         // 到限才读清也允许首击和短暂拒发。驱动连续拒发时无需再向它发送返回。
         let mut enter = || {
             if expired && self.enter_rejections >= 3 {
@@ -774,9 +923,10 @@ impl CodexState {
             )
         };
         if let Some(store) = self.store.filter(|store| !store.free) {
-            let DetailsMatch { conflict, .. } = details_match(ev.slot_details, store.details);
+            let conflict = details_match(ev.slot_details, store.details).conflict
+                || criteria == AffixAssessment::Rejected;
             if ev.slot_enter_ready == Some(true) && !conflict {
-                self.prepared_slot = Some((slot, store.details, store.god));
+                self.prepared_slot = Some((slot, store.details));
                 self.payment = None;
                 self.store = None;
                 self.replacement = None;
@@ -796,10 +946,13 @@ impl CodexState {
             return hold();
         }
         let empty = ev.slot_empty == Some(true);
-        if let Some((prepared, _, _)) = self.prepared_slot
+        if let Some((prepared, _)) = self.prepared_slot
             && prepared == slot
             && self.replacement.is_none()
         {
+            if criteria == AffixAssessment::Rejected {
+                return self.blocked_slot(cfg, expired, "法典已不满足入场条件，请检查当前法典");
+            }
             if ev.slot_enter_ready == Some(true) {
                 return enter();
             }
@@ -807,45 +960,33 @@ impl CodexState {
                 return self.blocked_slot(cfg, expired, BUTTON);
             }
         }
-        let d = ev.slot_details;
-        let wanted = match cfg.target {
-            CodexTarget::Existing => CodexDetails::default(),
-            CodexTarget::Map(id) => CodexDetails {
-                map: Some(id),
-                element: Some(
-                    cfg.map(id)
-                        .and_then(|map| map.fixed_element)
-                        .unwrap_or(cfg.regular_element),
-                ),
-            },
-            CodexTarget::Remembered { element } => CodexDetails { map: None, element },
-        };
+        let d = read.map_or(ev.slot_details, |r| r.details);
+        let wanted = cfg.target_details();
         if !empty && d.map.is_none() {
             return self.blocked_slot(cfg, expired, MAP);
         }
-        if !empty && wanted.element.is_some() && d.element.is_none() {
+        let identity = details_match(d, wanted);
+        if !empty && !identity.conflict && identity.unread {
             return self.blocked_slot(cfg, expired, "未读清法典赛季要素，请检查当前法典");
         }
-        let matching = !empty && !details_match(d, wanted).conflict;
-        if matching && self.replacement.is_none() {
+        let matching = !empty && !identity.conflict;
+        if matching && criteria == AffixAssessment::Unread {
+            if !expired
+                && let Some(read) = &mut self.slot_read
+                && !read.scrolled
+                && ev
+                    .slot_affixes
+                    .as_ref()
+                    .is_some_and(|a| a.needs_scroll(cfg.codex_affix_rules()))
+            {
+                read.scrolled = true;
+                return swipe(ActionTag::Scroll, 1080, 527, 436, 350);
+            }
+            return self.blocked_slot(cfg, expired, "未读清法典入场条件，请检查词条和 PT");
+        }
+        if matching && criteria == AffixAssessment::Passed && self.replacement.is_none() {
             return if ev.slot_enter_ready == Some(true) {
                 enter()
-            } else {
-                self.blocked_slot(cfg, expired, BUTTON)
-            };
-        }
-        if cfg.target == CodexTarget::Existing {
-            return if empty {
-                let plan = self.blocked_slot(cfg, true, "当前槽位为空，请选择已有法典");
-                if cfg.slot == CodexSlot::Current
-                    && override_slot.is_none()
-                    && matches!(plan.decision(), RuleDecision::Hold(_))
-                {
-                    // 交还玩家后，以继续时实际选中的法典为准。
-                    self.slot = None;
-                    self.verified_slot = None;
-                }
-                plan
             } else {
                 self.blocked_slot(cfg, expired, BUTTON)
             };
@@ -857,15 +998,21 @@ impl CodexState {
                 Completion::Page(PageId::CodexSynthesis),
             );
         }
-        if matches!(cfg.target, CodexTarget::Remembered { element: Some(_) }) {
+        if let CodexTarget::Remembered { element } = cfg.target {
             let map = d.map.and_then(|id| cfg.map(id));
             let Some(map) = map else {
                 return self.blocked_slot(cfg, expired, MAP);
             };
-            if map.fixed_element.is_some() {
+            if map
+                .fixed_element
+                .is_some_and(|fixed| element.is_some_and(|wanted| fixed != wanted))
+            {
                 return hold();
             }
-            self.remembered_map = d.map;
+            if d.element.is_none() && element.is_none() {
+                return self.blocked_slot(cfg, expired, "未读清法典赛季要素，请检查当前法典");
+            }
+            self.remembered_details = d;
         }
         if self.replacement.is_some() && ev.slot_enter_ready != Some(true) {
             return self.blocked_slot(cfg, expired, BUTTON);
@@ -898,7 +1045,7 @@ impl CodexState {
         }
         let details = ev.synthesis.details;
         let (map, element) = match cfg.target {
-            CodexTarget::Existing => return hold(),
+            CodexTarget::Unconfigured => return hold(),
             CodexTarget::Map(id) => {
                 let Some(map) = cfg.map(id) else {
                     return hold();
@@ -908,7 +1055,10 @@ impl CodexState {
                     Some(map.fixed_element.unwrap_or(cfg.regular_element)),
                 )
             }
-            CodexTarget::Remembered { element } => (self.remembered_map, element),
+            CodexTarget::Remembered { element } => (
+                self.remembered_details.map,
+                element.or(self.remembered_details.element),
+            ),
         };
         let since = self.synthesis_at.unwrap_or(self.entered_at);
         if !cfg.debug
@@ -1128,7 +1278,7 @@ impl CodexState {
             return idle();
         }
         if let Some(mut selected) = self.choice {
-            if !cfg.codex_exclusions.is_empty()
+            if cfg.checks_codex_entry()
                 && selected.signature != ev.candidates[selected.index].signature
                 && !(selected.fallback
                     && selected
@@ -1142,12 +1292,20 @@ impl CodexState {
             }
             let age = ctx.now_ms.saturating_sub(selected.at);
             let card = &ev.candidates[selected.index];
-            if selected.fallback
-                && !free
+            let settling_free_reward = free && selected.fallback;
+            if !settling_free_reward
+                && pt_requirement(cfg.codex_minimum_pt, card.pt) == AffixAssessment::Rejected
+            {
+                self.choice = None;
+                self.affixes.reset();
+                return idle();
+            }
+            if !settling_free_reward
+                && cfg.checks_codex_affixes()
                 && card
                     .affixes
                     .as_ref()
-                    .is_some_and(|read| read.hits(&cfg.codex_exclusions).next().is_some())
+                    .is_some_and(|read| cfg.codex_affix_rules().excluded_hit(&read.visible))
             {
                 self.choice = None;
                 return idle();
@@ -1168,13 +1326,13 @@ impl CodexState {
                 self.choice = Some(selected);
                 return select_candidate(selected.index, free);
             }
-            if selected.fallback && free && card.storage == StorageClass::GodNoStorage {
+            if settling_free_reward
+                && !cfg.checks_codex_entry()
+                && card.storage == StorageClass::GodNoStorage
+            {
                 selected.god = true;
             }
-            if selected.god
-                && !cfg.allow_god
-                && selected.provisional_slot.is_none()
-                && !selected.fallback
+            if selected.god && selected.provisional_slot.is_none() && !selected.fallback
                 || matches!(
                     (selected.god, card.storage),
                     (true, StorageClass::Ordinary) | (false, StorageClass::GodNoStorage)
@@ -1226,7 +1384,9 @@ impl CodexState {
             return self.choose_fallback(ctx, cfg, ev, [CandidateBase::Unread; 3], true, tx);
         }
         let replacement = self.replacement_slot(cfg);
-        let expected = if free && cfg.filter_free_map {
+        let expected = if cfg.checks_codex_entry() && matches!(cfg.target, CodexTarget::Map(_)) {
+            Some(cfg.target_details())
+        } else if free && cfg.filter_free_map {
             let mut target = ev.candidate_details;
             if let Some(fixed) = target
                 .map
@@ -1248,70 +1408,69 @@ impl CodexState {
         };
         let bases: [CandidateBase; 3] = std::array::from_fn(|index| {
             let card = &ev.candidates[index];
-            classify(
-                card,
-                cfg,
-                if free { None } else { self.payment },
-                expected,
-                free,
-            )
+            classify(card, cfg, if free { None } else { self.payment }, expected)
         });
+        if !free
+            && cfg.checks_codex_entry()
+            && bases.contains(&CandidateBase::WrongMap)
+            && bases
+                .iter()
+                .all(|base| matches!(base, CandidateBase::WrongMap | CandidateBase::NoStorage))
+        {
+            // Regenerating this board cannot change the selected synthesis map.
+            return back();
+        }
         if !cfg.debug && self.expired == Some(ActionTag::CodexReroll) {
+            if cfg.checks_codex_entry() {
+                return back();
+            }
             return self.choose_fallback(ctx, cfg, ev, bases, false, tx);
         }
-        if !cfg.codex_exclusions.is_empty() {
+        if cfg.checks_codex_affixes() {
             let cards = std::array::from_fn(|index| {
                 let card = &ev.candidates[index];
                 AffixCard {
                     signature: card.signature,
                     affixes: card.affixes.as_ref(),
                     base: bases[index],
-                    ordinary: card.storage == StorageClass::Ordinary,
-                    no_storage: card.storage == StorageClass::GodNoStorage,
                 }
             });
             match self.affixes.scan(
                 cards,
-                &cfg.codex_exclusions,
+                cfg.codex_affix_rules(),
                 ScanContext {
                     now: ctx.now_ms,
                     sequence: ctx.frame.sequence,
-                    free,
                     debug: cfg.debug,
-                    provisional_god: replacement.is_some(),
                 },
             ) {
-                ScanStep::Wait => {
+                ScanStep::Wait if !fallback_due => return idle(),
+                ScanStep::Scroll(index) if !fallback_due => {
                     self.rejected = None;
-                    return if fallback_due {
-                        self.choose_fallback(ctx, cfg, ev, bases, free, tx)
-                    } else {
-                        idle()
-                    };
-                }
-                ScanStep::Hold => {
-                    self.rejected = None;
-                    return if cfg.debug {
-                        hold()
-                    } else {
-                        self.choose_fallback(ctx, cfg, ev, bases, free, tx)
-                    };
-                }
-                ScanStep::Scroll(index) => {
-                    self.rejected = None;
-                    if fallback_due {
-                        return self.choose_fallback(ctx, cfg, ev, bases, free, tx);
-                    }
                     return swipe(ActionTag::Scroll, 238 + 400 * index as u16, 552, 339, 470);
                 }
-                ScanStep::Choose { index, fallback } => {
+                ScanStep::Choose(index) => {
                     self.rejected = None;
-                    let slot = if free && fallback { replacement } else { None };
-                    return self.choose_candidate(ctx, ev, index, free, slot);
+                    return self.choose_candidate(ctx, ev, index, free, None);
                 }
-                ScanStep::Rejected => {}
+                ScanStep::Rejected if !free => {}
+                _ if free => return self.choose_fallback(ctx, cfg, ev, bases, true, tx),
+                _ => return hold(),
             }
         } else if free {
+            if cfg.codex_minimum_pt != 0 {
+                if let Some(index) = ORDER
+                    .into_iter()
+                    .find(|&index| bases[index] == CandidateBase::Eligible)
+                {
+                    return self.choose_candidate(ctx, ev, index, true, None);
+                }
+                return if bases.contains(&CandidateBase::Unread) && !fallback_due {
+                    idle()
+                } else {
+                    self.choose_fallback(ctx, cfg, ev, bases, true, tx)
+                };
+            }
             if cfg.filter_free_map {
                 if let Some(index) = (0..3).find(|index| bases[*index] == CandidateBase::Eligible) {
                     return self.choose_candidate(ctx, ev, index, true, None);
@@ -1330,7 +1489,7 @@ impl CodexState {
                     idle()
                 };
             }
-            if !cfg.allow_god && bases[1] == CandidateBase::NoStorage {
+            if bases[1] == CandidateBase::NoStorage {
                 if let Some(index) = [0, 2]
                     .into_iter()
                     .find(|index| bases[*index] == CandidateBase::Eligible)
@@ -1363,7 +1522,11 @@ impl CodexState {
             self.rejected = None;
             let since = *self.candidate_unread.get_or_insert(ctx.now_ms);
             return if !cfg.debug && ctx.now_ms.saturating_sub(since) >= 2500 {
-                self.choose_fallback(ctx, cfg, ev, bases, false, tx)
+                if cfg.checks_codex_entry() {
+                    hold()
+                } else {
+                    self.choose_fallback(ctx, cfg, ev, bases, false, tx)
+                }
             } else {
                 idle()
             };
@@ -1413,20 +1576,22 @@ impl CodexState {
         free: bool,
         tx: Option<TransactionId>,
     ) -> RewardPlan {
-        let excluded = |index: usize| {
-            let card = &ev.candidates[index];
-            self.affixes.excluded_on_candidate(index, card.signature)
-                || card
-                    .affixes
-                    .as_ref()
-                    .is_some_and(|read| read.hits(&cfg.codex_exclusions).next().is_some())
-        };
-        let index = if free {
+        let index = if free && cfg.checks_codex_entry() {
+            // An ordinary reward can close this round without authorizing
+            // the next entry. Keep the existing god-codex policy separate.
+            let Some(index) = ORDER
+                .into_iter()
+                .filter(|&index| ev.candidates[index].storage == StorageClass::Ordinary)
+                .min_by_key(|&index| bases[index] == CandidateBase::WrongMap)
+            else {
+                return hold();
+            };
+            Some(index)
+        } else if free {
             ORDER
                 .into_iter()
                 .min_by_key(|&index| match ev.candidates[index].storage {
-                    StorageClass::Ordinary if !excluded(index) => 0,
-                    StorageClass::Ordinary => 1,
+                    StorageClass::Ordinary => 0,
                     StorageClass::Unread => 2,
                     StorageClass::GodNoStorage => 3,
                 })
@@ -1437,7 +1602,7 @@ impl CodexState {
                     matches!(
                         bases[index],
                         CandidateBase::Eligible | CandidateBase::Unread
-                    ) && !excluded(index)
+                    )
                 })
                 .min_by_key(|&index| bases[index] != CandidateBase::Eligible)
         };
@@ -1476,10 +1641,11 @@ impl CodexState {
         }
         if let Some(observation) = self.reroll.as_mut() {
             let payment = self.payment;
-            let loaded =
-                ev.candidates.iter().any(|card| {
-                    classify(card, cfg, payment, None, false) == CandidateBase::Eligible
-                }) || ev
+            let loaded = ev
+                .candidates
+                .iter()
+                .any(|card| classify(card, cfg, payment, None) == CandidateBase::Eligible)
+                || ev
                     .candidates
                     .iter()
                     .all(|card| card.storage != StorageClass::Unread);
@@ -1586,8 +1752,7 @@ impl CodexState {
         match ev.modal {
             Some(CodexModal::Observation) => {
                 if !cfg.enabled
-                    || self.season.is_some()
-                        && (cfg.zero_chapter || cfg.season_exclusions.is_empty())
+                    || self.season.is_some() && (cfg.zero_chapter || !cfg.checks_season_entry())
                     || self.reroll.is_some() && !cfg.zero_chapter
                 {
                     return Some(hold());
@@ -1629,7 +1794,7 @@ impl CodexState {
                 let authorized = if self.replacement.is_some() {
                     self.replacement_slot(cfg).is_some()
                 } else {
-                    cfg.allow_god || !cfg.debug && self.store.is_some_and(|store| store.free)
+                    !cfg.debug && self.store.is_some_and(|store| store.free)
                 };
                 if !authorized {
                     return Some(hold());
@@ -1688,7 +1853,6 @@ impl CodexState {
                 match observation.follow(ctx, ev.season_fingerprint, Some(6000)) {
                     Fresh::Stable => {
                         self.season = None;
-                        self.season_excluded = false;
                         idle()
                     }
                     Fresh::Expired if cfg.debug => hold(),
@@ -1702,7 +1866,7 @@ impl CodexState {
         }
         if !cfg.enabled
             || cfg.zero_chapter
-            || cfg.season_exclusions.is_empty()
+            || !cfg.checks_season_entry()
             || !ev.season_detail_verified
         {
             return None;
@@ -1713,14 +1877,14 @@ impl CodexState {
         {
             return Some(idle());
         }
-        let affixes = ev.season_affixes.as_ref();
-        let hit = affixes.is_some_and(|read| read.hits(&cfg.season_exclusions).next().is_some());
-        if !hit
-            && affixes.is_some_and(|read| {
-                read.bottom_clear && !read.has_unread(&cfg.season_exclusions, false)
-            })
-        {
-            self.season_excluded = false;
+        let criteria = assess_entry(
+            cfg.season_affix_rules(),
+            ev.season_affixes.as_ref(),
+            cfg.season_minimum_pt,
+            ev.season_pt,
+            StorageClass::Unread,
+        );
+        if criteria == AffixAssessment::Passed {
             self.season_unread = None;
             return None;
         }
@@ -1729,10 +1893,10 @@ impl CodexState {
         if self.expired == Some(ActionTag::SeasonObservation) {
             return Some(hold());
         }
-        self.season_excluded |= hit;
+        let rejected = criteria == AffixAssessment::Rejected;
         if let Some(fingerprint) = ev
             .season_fingerprint
-            .filter(|_| hit && ev.season_refresh_ready == Some(true))
+            .filter(|_| rejected && ev.season_refresh_ready == Some(true))
         {
             self.season_unread = None;
             if tx.is_none() {
@@ -1751,10 +1915,8 @@ impl CodexState {
         let start = *self.season_unread.get_or_insert(ctx.now_ms);
         if ctx.now_ms.saturating_sub(start) < 5500 {
             Some(idle())
-        } else if cfg.debug || self.season_excluded {
-            Some(hold())
         } else {
-            None
+            Some(hold())
         }
     }
 }
@@ -1770,7 +1932,6 @@ fn classify(
     cfg: &CodexConfig,
     payment: Option<PaidCodex>,
     expected: Option<CodexDetails>,
-    free: bool,
 ) -> CandidateBase {
     if let Some(remembered) = payment.filter(|payment| payment.remembered)
         && card
@@ -1779,24 +1940,14 @@ fn classify(
             .zip(remembered.details.element)
             .is_some_and(|(actual, expected)| actual != expected)
     {
-        return CandidateBase::Rejected;
+        return CandidateBase::WrongMap;
     }
-    if card.storage == StorageClass::Unread {
-        return CandidateBase::Unread;
-    }
-    if free && card.storage == StorageClass::GodNoStorage {
+    if card.storage == StorageClass::GodNoStorage {
         return CandidateBase::NoStorage;
     }
-    if !free {
-        return if (card.storage == StorageClass::GodNoStorage) == cfg.allow_god {
-            CandidateBase::Eligible
-        } else if card.storage == StorageClass::GodNoStorage {
-            CandidateBase::NoStorage
-        } else {
-            CandidateBase::Rejected
-        };
-    }
-    if let Some(expected) = expected {
+    if let Some(expected) =
+        expected.or_else(|| cfg.checks_codex_entry().then(|| cfg.target_details()))
+    {
         let mut details = card.details;
         if details.element.is_none() {
             details.element = details
@@ -1804,15 +1955,71 @@ fn classify(
                 .and_then(|id| cfg.map(id))
                 .and_then(|map| map.fixed_element);
         }
+        // A verified synthesis authorizes its own map and element. A new
+        // observation can still contradict it, and a manually opened choice
+        // with no payment context must supply its own evidence.
+        if let Some(payment) = payment {
+            details.map = details.map.or(payment.details.map);
+            details.element = details.element.or(payment.details.element);
+        }
         let matched = details_match(details, expected);
+        if matched.conflict {
+            return CandidateBase::WrongMap;
+        }
         if matched.unread {
             return CandidateBase::Unread;
         }
-        if matched.conflict {
-            return CandidateBase::Rejected;
-        }
     }
-    CandidateBase::Eligible
+    if cfg
+        .codex_affix_rules()
+        .excluded_hit(card.affixes.as_ref().map_or(&[], |read| &read.visible))
+    {
+        return CandidateBase::Rejected;
+    }
+    if cfg.checks_codex_entry() && card.signature.is_none() {
+        return CandidateBase::Unread;
+    }
+    match pt_requirement(cfg.codex_minimum_pt, card.pt) {
+        AffixAssessment::Rejected => CandidateBase::Rejected,
+        AffixAssessment::Passed if card.storage == StorageClass::Ordinary => {
+            CandidateBase::Eligible
+        }
+        _ => CandidateBase::Unread,
+    }
+}
+
+fn pt_requirement(minimum: u16, pt: Option<u16>) -> AffixAssessment {
+    if minimum == 0 {
+        return AffixAssessment::Passed;
+    }
+    match pt {
+        Some(pt) if pt >= minimum => AffixAssessment::Passed,
+        Some(_) => AffixAssessment::Rejected,
+        None => AffixAssessment::Unread,
+    }
+}
+
+fn assess_entry(
+    rules: AffixRules<'_>,
+    affixes: Option<&AffixEvidence>,
+    minimum_pt: u16,
+    pt: Option<u16>,
+    storage: StorageClass,
+) -> AffixAssessment {
+    use AffixAssessment::{Passed, Rejected, Unread};
+    if storage == StorageClass::GodNoStorage {
+        return Rejected;
+    }
+    let affix_match = if rules.active() {
+        affixes.map_or(Unread, |read| read.assess(rules))
+    } else {
+        Passed
+    };
+    match (affix_match, pt_requirement(minimum_pt, pt)) {
+        (Rejected, _) | (_, Rejected) => Rejected,
+        (Passed, Passed) => Passed,
+        _ => Unread,
+    }
 }
 
 fn bounded_wait(since: &mut Option<u64>, now: u64, debug: bool, timeout: u64) -> RewardPlan {
@@ -1875,6 +2082,54 @@ impl Observation {
 }
 
 #[test]
+fn y05_slot_evidence_ends_at_a_new_slot_new_codex_or_synthesis() {
+    let original = SlotRead {
+        slot: 0,
+        details: CodexDetails {
+            map: Some(4),
+            element: Some(5),
+        },
+        pt: Some(140),
+        scrolled: true,
+        ..Default::default()
+    };
+    for (slot, map, element, pt) in [
+        (1, Some(4), None, None),
+        (0, Some(2), None, None),
+        (0, None, Some(3), None),
+        (0, None, None, Some(160)),
+    ] {
+        let mut state = CodexState {
+            slot_read: Some(original.clone()),
+            ..Default::default()
+        };
+        let ev = CodexEvidence {
+            selected_slot: Some(slot),
+            slot_empty: Some(false),
+            slot_details: CodexDetails { map, element },
+            slot_pt: pt,
+            ..Default::default()
+        };
+        state.zero(
+            &codex_frame(PageId::CodexSlot, 1000),
+            &CodexConfig::default(),
+            &ev,
+        );
+        assert_eq!(state.entry_details(&ev), ev.slot_details);
+        assert_eq!(state.slot_read.unwrap().pt, pt);
+    }
+    let mut state = CodexState {
+        slot_read: Some(original),
+        ..Default::default()
+    };
+    state.observe_confirmed(
+        &codex_frame(PageId::CodexSynthesis, 2000),
+        &CodexEvidence::default(),
+    );
+    assert!(state.slot_read.is_none());
+}
+
+#[test]
 fn z03_a_changed_slot_or_codex_invalidates_prepared_details_even_if_text_later_fades() {
     let stored = CodexDetails {
         map: Some(4),
@@ -1882,7 +2137,7 @@ fn z03_a_changed_slot_or_codex_invalidates_prepared_details_even_if_text_later_f
     };
     for (slot, map, element) in [(0, None, None), (1, Some(2), None), (1, None, Some(0))] {
         let mut state = CodexState {
-            prepared_slot: Some((1, stored, false)),
+            prepared_slot: Some((1, stored)),
             ..Default::default()
         };
         let ctx = RuleContext {
@@ -1966,28 +2221,116 @@ fn z04_excluded_season_never_falls_through_to_enter_for_an_unread_button() {
         for t in [0, 1000] {
             step(&mut unread, t, &ev);
         }
-        assert!(step(&mut unread, 6500, &ev).is_none());
+        assert!(matches!(
+            step(&mut unread, 6500, &ev),
+            Some(RuleDecision::Hold(_))
+        ));
     }
+}
+
+#[test]
+fn y05_candidates_keep_pt_and_affixes_on_their_own_card() {
+    use crate::codex_affixes::{
+        AffixFamily::{Anxiety, Elite},
+        VisibleAffix,
+    };
+    let cfg = CodexConfig {
+        zero_chapter: true,
+        target: CodexTarget::Remembered { element: None },
+        codex_minimum_pt: 150,
+        codex_requirements: AffixThresholds::new([(Elite, 2)]),
+        codex_exclusions: AffixExclusions::new([(Anxiety, 1)]),
+        ..Default::default()
+    };
+    let tag = |family, tier| VisibleAffix { family, tier };
+    let evidence = |pt, tags, id| CodexCandidate {
+        storage: StorageClass::Ordinary,
+        pt,
+        signature: Some(AffixSignature {
+            header: BoardFingerprint(id),
+            body: BoardFingerprint(id),
+        }),
+        affixes: Some(AffixEvidence {
+            visible: tags,
+            bottom_clear: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut ev = CodexEvidence {
+        candidates: [
+            evidence(Some(140), vec![tag(Elite, 3)], 1),
+            evidence(Some(160), vec![tag(Elite, 1)], 2),
+            evidence(None, vec![tag(Elite, 3)], 3),
+        ],
+        reroll_ready: [Some(true), None],
+        candidate_batch: Some(BoardFingerprint(1)),
+        ..Default::default()
+    };
+    let step = |s: &mut CodexState, t, e: &CodexEvidence| {
+        s.decide(
+            &codex_frame(PageId::CodexChoice, t),
+            &cfg,
+            e,
+            Some(TransactionId(1)),
+        )
+        .unwrap()
+        .into_decision()
+    };
+    let mut unknown = CodexState::default();
+    let mut held = false;
+    for now in (0..=9000).step_by(250) {
+        match step(&mut unknown, now, &ev) {
+            RuleDecision::Offer(action) => assert_eq!(action.tag(), ActionTag::Scroll),
+            RuleDecision::Hold(_) => held = true,
+            _ => {}
+        }
+    }
+    assert!(
+        held,
+        "An unread value on the third card must not authorize a choice or payment"
+    );
+    ev.candidates[2].pt = Some(150);
+    let mut fresh = CodexState::default();
+    let mut chosen = false;
+    let mut stored = false;
+    for now in (0..=9000).step_by(250) {
+        if let RuleDecision::Offer(action) = step(&mut fresh, now, &ev) {
+            match action.tag() {
+                ActionTag::Scroll => {}
+                ActionTag::CodexRewardSelect => {
+                    assert_eq!(
+                        action.input_command(),
+                        &InputCommand::Tap(LogicalPoint::new(1038, 536))
+                    );
+                    ev.candidates[2].highlighted = Some(true);
+                    chosen = true;
+                }
+                ActionTag::CodexStore => {
+                    stored = true;
+                    break;
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+    assert!(chosen && stored);
 }
 
 #[test]
 fn z05_only_stable_replacements_get_a_fresh_review_without_another_payment() {
     use crate::codex_affixes::AffixFamily::Elite;
-    for god in [false, true] {
+    {
         let cfg = CodexConfig {
             zero_chapter: true,
-            allow_god: god,
+            target: CodexTarget::Remembered { element: None },
             codex_exclusions: AffixExclusions::new([(Elite, 1)]),
             ..Default::default()
         };
         let mut state = CodexState::default();
         let mut ev = CodexEvidence {
             candidates: std::array::from_fn(|_| CodexCandidate {
-                storage: if god {
-                    StorageClass::Ordinary
-                } else {
-                    StorageClass::GodNoStorage
-                },
+                storage: StorageClass::GodNoStorage,
                 signature: Some(AffixSignature {
                     header: BoardFingerprint(1),
                     body: BoardFingerprint(2),
@@ -2024,11 +2367,7 @@ fn z05_only_stable_replacements_get_a_fresh_review_without_another_payment() {
         assert!(unsent.reroll.is_none());
         assert_eq!(same.candidate_review_at, unsent.candidate_review_at);
         ev.candidate_batch = Some(BoardFingerprint(3));
-        ev.candidates[1].storage = if god {
-            StorageClass::GodNoStorage
-        } else {
-            StorageClass::Ordinary
-        };
+        ev.candidates[1].storage = StorageClass::Ordinary;
         for t in [9500, 10000, 10250] {
             assert!(matches!(step(&mut state, t, &ev), RuleDecision::Idle));
         }
@@ -2040,7 +2379,7 @@ fn z05_only_stable_replacements_get_a_fresh_review_without_another_payment() {
             matches!(step(&mut state,10500,&ev),RuleDecision::Offer(a) if a.tag()==ActionTag::Scroll)
         );
         assert_eq!(state.candidate_review_at, 10000);
-        if !god {
+        {
             let mut free = CodexState::default();
             let free_cfg = CodexConfig::default();
             for t in [0, 1250] {

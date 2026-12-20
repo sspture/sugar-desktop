@@ -474,6 +474,7 @@ pub struct RouteNeeds {
     pub removal_remaining: u8,
     pub copying_remaining: u8,
     pub no_preset_removal: bool,
+    pub declaration_opportunity: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -552,7 +553,7 @@ impl Default for MapConfig {
 }
 
 impl MapConfig {
-    fn custom_weights(&self) -> Option<(RouteWeightSource, [u8; 8])> {
+    pub(crate) fn custom_weights(&self) -> Option<(RouteWeightSource, [u8; 8])> {
         if self.collection || !self.use_saved_order {
             return None;
         }
@@ -635,7 +636,11 @@ pub fn route_weights(needs: &RouteNeeds, cfg: &MapConfig, opening: bool) -> Rout
         add(&[1, 6], combat);
         add(&[1, 6], union(|p| p.elite, false).bonus(1800.0, 900.0));
     }
-    add(&[2, 7], union(|p| p.event, true).bonus(800.0, 400.0));
+    let event_gear = union(|p| p.event, true);
+    add(&[2, 7], event_gear.bonus(800.0, 400.0));
+    if needs.declaration_opportunity && !event_gear.wanted {
+        add(&[2, 7], 60.0);
+    }
     let shop = union(|p| p.shop, false);
     let shop = Demand {
         wanted: shop.wanted || needs.card_shop.wanted,

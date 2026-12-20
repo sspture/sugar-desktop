@@ -252,8 +252,8 @@ fn category(page: PageId) -> Option<&'static str> {
     Some(match page {
         Loading | Unknown | Login => return None,
         Home | HomeAlternate | EntryBranch | OldEntry | OldEntryAlternate | CodexSystem
-        | CodexSlot | Formation | NightmarePrompt | SeasonActivity | SeasonList | CodexEntry
-        | CodexSynthesis | CodexChoice | CodexReward => "入口与法典",
+        | CodexSlot | Formation | TeamDetail | NightmarePrompt | SeasonActivity | SeasonList
+        | CodexEntry | CodexSynthesis | CodexChoice | CodexReward => "入口与法典",
         Route | TunnelMap | ExpandedMap => "地图路线",
         Event | Story | Dice => "事件剧情",
         Battle | Sortie => "战斗",
@@ -364,7 +364,7 @@ mod tests {
         let mut samples = Sampler::default();
         let image = frame();
         let mut groups = std::collections::HashSet::new();
-        for id in 1..=75 {
+        for id in 1..=76 {
             let page = PageId::from_raw(id).unwrap();
             let mut view = diagnosis(3 * u64::from(id), page);
             assert!(samples.observe(true, &view, &image).is_none());

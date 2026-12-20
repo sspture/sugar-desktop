@@ -39,10 +39,32 @@ static PARAMETERS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\{cal\}[^\n]+?\{/\}|#[a-z0-9_]+#").expect("fixed numeric templates")
 });
 
-#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
+// OCR can read a national title even when no matching glyph sample exists.
+pub(crate) const MEMORY_NAMES: [&str; 11] = [
+    "压抑",
+    "王国",
+    "金色",
+    "渴望",
+    "女子",
+    "贪婪",
+    "万花筒",
+    "埋怨",
+    "丧失",
+    "强制",
+    "约定",
+];
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct GearName {
     pub name: GoalName,
     pub slot: GearSlot,
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum EquipmentReceiptReading {
+    Named(GearName),
+    UnreadAward,
+    Unmatched,
 }
 
 #[derive(Default)]
@@ -66,6 +88,9 @@ fn register<T: Ord>(rows: &mut BTreeMap<String, BTreeSet<T>>, visible: &str, val
 impl ItemCatalog {
     pub(crate) fn new(assets: &Assets) -> Self {
         let mut result = Self::default();
+        for name in MEMORY_NAMES {
+            register(&mut result.memory, &format!("记忆:{name}"), name.into());
+        }
         for name in TEXT.cards.iter().map(String::as_str) {
             register(&mut result.card, name, name.into());
         }
@@ -292,14 +317,15 @@ impl<'a> ItemReader<'a> {
         self.read_gear(pixels, area, false)
     }
 
-    pub(crate) fn equipment_receipt(self, pixels: Pixels<'_>) -> Option<GearName> {
+    pub(crate) fn equipment_receipt(self, pixels: Pixels<'_>) -> Option<EquipmentReceiptReading> {
         let heading = Rect {
             x: 573,
             y: 62,
             w: 135,
             h: 39,
         };
-        let area = match title(pixels, self.provider, heading)?.as_str() {
+        let heading = title(pixels, self.provider, heading)?;
+        let area = match heading.as_str() {
             "获得装备" => Rect {
                 x: 566,
                 y: 170,
@@ -314,17 +340,35 @@ impl<'a> ItemReader<'a> {
             },
             _ => return None,
         };
-        self.gear(pixels, area)
+        let title = self.gear_title(pixels, area, false);
+        if let Some(name) = title.as_deref().filter(|title| !title.is_empty()) {
+            return Some(self.gear_name(name).map_or(
+                EquipmentReceiptReading::Unmatched,
+                EquipmentReceiptReading::Named,
+            ));
+        }
+        Some(if heading == "获得装备" {
+            EquipmentReceiptReading::UnreadAward
+        } else {
+            EquipmentReceiptReading::Unmatched
+        })
     }
 
     fn read_gear(self, pixels: Pixels<'_>, area: Rect, shelf: bool) -> Option<GearName> {
+        self.gear_name(&self.gear_title(pixels, area, shelf)?)
+    }
+
+    fn gear_title(self, pixels: Pixels<'_>, area: Rect, shelf: bool) -> Option<String> {
         let area = if shelf {
             area
         } else {
             without_title_badge(pixels, area)?
         };
-        let read = title_at(pixels, self.provider, area, shelf, true)?;
-        one(&self.catalog.gear, read.trim_end_matches(['🎆', '★', '✦'])).cloned()
+        title_at(pixels, self.provider, area, shelf, true)
+    }
+
+    fn gear_name(self, title: &str) -> Option<GearName> {
+        one(&self.catalog.gear, title.trim_end_matches(['🎆', '★', '✦'])).cloned()
     }
 
     pub(crate) fn shop_card(self, pixels: Pixels<'_>, area: Rect) -> Option<GoalName> {
@@ -982,7 +1026,8 @@ mod tests {
     }
 
     #[test]
-    fn equipment_receipt_requires_the_equipment_heading_and_a_known_item() {
+    fn equipment_receipt_distinguishes_an_unread_name_from_an_unmatched_title() {
+        use EquipmentReceiptReading::*;
         let frame = RgbaFrame::new(vec![255; FRAME_BYTES]).unwrap();
         let pixels = frame.view(Rotation::Normal, None);
         let mut catalog = ItemCatalog::default();
@@ -994,14 +1039,22 @@ mod tests {
                 slot: GearSlot::Weapon,
             },
         );
-        for (header, name, accepted) in [
-            ("获得装备", "黑曜石剑", true),
-            ("已继承。", "黑曜石剑", true),
-            ("已继承", "黑曜石剑", true),
-            ("已继承。", "未知装备", false),
-            ("获得卡牌", "黑曜石剑", false),
-            ("获得装备", "未知装备", false),
-            ("", "黑曜石剑", false),
+        let sword = || {
+            Named(GearName {
+                name: "黑曜石剑".into(),
+                slot: GearSlot::Weapon,
+            })
+        };
+        for (header, name, expected) in [
+            ("获得装备", "黑曜石剑", Some(sword())),
+            ("已继承。", "黑曜石剑", Some(sword())),
+            ("已继承", "黑曜石剑", Some(sword())),
+            ("已继承。", "未知装备", Some(Unmatched)),
+            ("获得卡牌", "黑曜石剑", None),
+            ("获得装备", "未知装备", Some(Unmatched)),
+            ("获得装备", "", Some(UnreadAward)),
+            ("已继承", "", Some(Unmatched)),
+            ("", "黑曜石剑", None),
         ] {
             let provider = ReadsByCrop(vec![
                 (
@@ -1037,11 +1090,47 @@ mod tests {
                 provider: &provider,
             };
             assert_eq!(
-                reader
-                    .equipment_receipt(pixels)
-                    .map(|gear| (gear.slot, gear.name)),
-                accepted.then(|| (GearSlot::Weapon, "黑曜石剑".into()))
+                reader.equipment_receipt(pixels),
+                expected,
+                "{header} {name}"
             );
+        }
+    }
+
+    #[test]
+    fn national_memory_titles_match_without_glyphs() {
+        let catalog = ItemCatalog::new(&Assets {
+            entries: [(
+                "model_data.json".into(),
+                Asset::Models(sugar_assets::Models {
+                    files: Default::default(),
+                    groups: Vec::new(),
+                }),
+            )]
+            .into(),
+            json_fields: 0,
+        });
+        let frame = RgbaFrame::new(vec![255; FRAME_BYTES]).unwrap();
+        let pixels = frame.view(Rotation::Normal, None);
+        let area = Rect {
+            x: 12,
+            y: 20,
+            w: 185,
+            h: 29,
+        };
+        let read = |text: &str| {
+            let provider = ReadsByCrop(vec![(area, vec![boxed(text, [0.; 4])])]);
+            ItemReader {
+                catalog: &catalog,
+                provider: &provider,
+            }
+            .memory(pixels, area)
+        };
+        for name in MEMORY_NAMES {
+            assert_eq!(read(&format!("记忆：{name}")), Some(name.into()));
+        }
+        for text in ["", "强制", "记忆：强", "记忆：强袭", "记忆：强制伤害"] {
+            assert_eq!(read(text), None, "{text}");
         }
     }
 

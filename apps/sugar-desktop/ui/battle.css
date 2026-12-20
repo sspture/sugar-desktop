@@ -17,26 +17,11 @@
 .battle-heading { display: flex; align-items: center; gap: 12px; min-height: 34px; margin-bottom: 12px; }
 .battle-heading h2 { flex: none; font-size: 21px; font-weight: 680; }
 #battle-preview-open { margin-left: auto; }
-#battle-assist {
-  display: inline-flex; align-items: center; gap: 9px; min-height: 34px;
-  padding: 0 3px; background: transparent; border: 0; font-weight: 600; color: var(--text);
-}
-#battle-assist::after {
-  content: ""; width: 34px; height: 20px; border-radius: 12px;
-  background: radial-gradient(circle at 10px 10px, var(--surface) 6.7px, transparent 7.5px) var(--faint);
-}
-#battle-assist[aria-checked="true"]::after {
-  background: radial-gradient(circle at 24px 10px, var(--surface) 6.7px, transparent 7.5px) var(--good);
-}
-#battle-assist:disabled { color: var(--muted); cursor: default; }
-#battle-assist:not(:disabled) { cursor: pointer; }
 .battle-board { overflow: hidden; }
 .battle-page fieldset { min-width: 0; padding: 0; border: 0; }
 #battle-config, .battle-readout { padding: var(--panel-inset); }
 #battle-config { display: flex; justify-content: space-between; align-items: center; gap: 12px; font-weight: 600; }
-#battle-strategies { display: flex; width: min(320px, 65%); padding: 3px; }
-#battle-strategies label { position: relative; flex: 1; }
-#battle-strategies span { min-height: 33px; padding: 4px; font-size: 15px; font-weight: 550; }
+#battle-strategies { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .battle-readout h3, #battle-detail h3 { font-size: 16px; font-weight: 650; line-height: 26px; }
 .battle-readout { min-width: 0; }
 #battle-reason { margin-top: 4px; color: var(--muted); overflow-wrap: anywhere; }

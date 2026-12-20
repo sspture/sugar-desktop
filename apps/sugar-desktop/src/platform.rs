@@ -35,7 +35,7 @@ pub enum StopBasis {
     QualifiedSaves,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RunLimit {
     pub basis: StopBasis,
     pub count: u16,
@@ -68,6 +68,8 @@ impl OcrHashes {
 pub struct DesktopPreferences {
     pub assets_path: Option<PathBuf>,
     pub adb_path: String,
+    pub mumu_home: Option<PathBuf>,
+    pub ld_home: Option<PathBuf>,
     pub diagnostics_directory: Option<PathBuf>,
     pub ocr_directory: Option<PathBuf>,
     pub ocr_hashes: OcrHashes,
@@ -82,6 +84,8 @@ impl Default for DesktopPreferences {
         Self {
             assets_path: None,
             adb_path: "adb".into(),
+            mumu_home: None,
+            ld_home: None,
             diagnostics_directory: None,
             ocr_directory: None,
             ocr_hashes: OcrHashes::default(),
@@ -94,6 +98,11 @@ impl Default for DesktopPreferences {
 }
 
 impl DesktopPreferences {
+    pub(crate) fn set_run_limit(&mut self, limit: RunLimit) {
+        self.complete_rounds = limit.count;
+        self.stop_basis = limit.basis;
+    }
+
     pub fn run_limit(&self) -> RunLimit {
         RunLimit {
             basis: self.stop_basis,
@@ -168,7 +177,7 @@ impl DesktopPreferences {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct PreferencesView {
-    preferences: DesktopPreferences,
+    pub(crate) preferences: DesktopPreferences,
     effective_assets: Option<PathBuf>,
     asset_error: Option<String>,
     data_directory: PathBuf,
@@ -285,11 +294,65 @@ impl PlatformStore {
             prefs.ocr_hashes = OcrHashes::default();
         }
         let mut active = self.prefs.lock().map_err(|_| "无法保存桌面设置")?;
-        let encoded = serde_json::to_vec_pretty(&prefs).map_err(|error| error.to_string())?;
-        write_json_atomic(&self.path, &encoded)?;
+        prefs.mumu_home.clone_from(&active.mumu_home);
+        prefs.ld_home.clone_from(&active.ld_home);
+        self.write_preferences(&prefs)?;
         *active = prefs;
         drop(active);
         self.view()
+    }
+
+    fn write_preferences(&self, prefs: &DesktopPreferences) -> Result<(), String> {
+        let encoded = serde_json::to_vec_pretty(prefs).map_err(|error| error.to_string())?;
+        write_json_atomic(&self.path, &encoded)
+    }
+
+    pub fn set_mumu_home(&self, path: Option<PathBuf>) -> Result<Option<PathBuf>, String> {
+        let path = path
+            .map(|path| {
+                if !path.is_absolute() {
+                    return Err("请填写 MuMu 安装目录的完整路径。");
+                }
+                sugar_driver::MuMuInstallation::discover_at(&path)
+                    .map(|installation| installation.root().to_owned())
+                    .map_err(|error| match error {
+                        sugar_driver::DriverError::BackendUnavailable("mumu-cli.exe") => {
+                            "未找到 MuMu 管理工具，请检查安装目录。"
+                        }
+                        _ => "MuMu 安装目录不存在或无法访问。",
+                    })
+            })
+            .transpose()?;
+        self.save_emulator_directory(path, |prefs| &mut prefs.mumu_home)
+    }
+
+    pub fn set_ld_home(&self, path: Option<PathBuf>) -> Result<Option<PathBuf>, String> {
+        let path = path
+            .map(|path| {
+                sugar_driver::LdInstallation::discover(Some(&path))
+                    .map(|installation| installation.root().to_owned())
+                    .map_err(|error| match error {
+                        sugar_driver::DriverError::BackendUnavailable("LDPlayer manager") => {
+                            "未找到雷电管理工具，请检查安装目录。"
+                        }
+                        _ => "雷电安装目录无效，请选择包含雷电主程序的完整路径。",
+                    })
+            })
+            .transpose()?;
+        self.save_emulator_directory(path, |prefs| &mut prefs.ld_home)
+    }
+
+    fn save_emulator_directory(
+        &self,
+        path: Option<PathBuf>,
+        field: impl FnOnce(&mut DesktopPreferences) -> &mut Option<PathBuf>,
+    ) -> Result<Option<PathBuf>, String> {
+        let mut active = self.prefs.lock().map_err(|_| "无法保存桌面设置")?;
+        let mut updated = active.clone();
+        field(&mut updated).clone_from(&path);
+        self.write_preferences(&updated)?;
+        *active = updated;
+        Ok(path)
     }
 
     pub fn asset_path(&self, prefs: &DesktopPreferences) -> Option<PathBuf> {
@@ -456,6 +519,49 @@ fn probe_ocr(pref: &DesktopPreferences) -> OcrView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mumu_directory_is_validated_and_kept_separate_from_other_preferences() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("数据");
+        let install = temp.path().join("MuMu 中文目录");
+        let shell = install.join("nx_main");
+        fs::create_dir_all(&shell).unwrap();
+        fs::write(shell.join("mumu-cli.exe"), []).unwrap();
+        let open = || PlatformStore::open(root.clone(), Vec::new(), None, true).unwrap();
+        let store = open();
+        let before = store.preferences().unwrap();
+        assert_eq!(before.mumu_home, None);
+        let saved = store.set_mumu_home(Some(shell)).unwrap();
+        assert_eq!(saved, Some(install.canonicalize().unwrap()));
+        assert!(store.set_mumu_home(Some(temp.path().to_owned())).is_err());
+        assert_eq!(store.preferences().unwrap().mumu_home, saved);
+        let ld_install = temp.path().join("雷电 中文目录");
+        fs::create_dir(&ld_install).unwrap();
+        for name in ["dnplayer.exe", "ldconsole.exe"] {
+            fs::write(ld_install.join(name), []).unwrap();
+        }
+        assert_eq!(before.ld_home, None);
+        let ld_saved = store.set_ld_home(Some(ld_install.clone())).unwrap();
+        assert_eq!(ld_saved, Some(ld_install.canonicalize().unwrap()));
+        assert!(store.set_ld_home(Some(temp.path().to_owned())).is_err());
+        store
+            .save(DesktopPreferences {
+                adb_path: "custom-adb".into(),
+                ..before
+            })
+            .unwrap();
+        let reopened = open();
+        assert_eq!(reopened.preferences().unwrap().mumu_home, saved);
+        assert_eq!(reopened.preferences().unwrap().ld_home, ld_saved);
+        assert_eq!(reopened.preferences().unwrap().adb_path, "custom-adb");
+        reopened.set_mumu_home(None).unwrap();
+        assert_eq!(open().preferences().unwrap().mumu_home, None);
+        assert_eq!(open().preferences().unwrap().ld_home, ld_saved);
+        reopened.set_ld_home(None).unwrap();
+        assert_eq!(open().preferences().unwrap().ld_home, None);
+        assert_eq!(open().preferences().unwrap().adb_path, "custom-adb");
+    }
 
     #[test]
     fn default_is_safe_and_preferences_round_trip_atomically() {

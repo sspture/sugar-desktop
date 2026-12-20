@@ -19,6 +19,7 @@ use sugar_vision::RgbaFrame;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
+use super::incidents::cleanup::{Cleanup, CleanupResult, managed_directory, redirected};
 use super::incidents::{Evidence, Store};
 use super::model::{RuntimeEvent, RuntimeSnapshot, epoch_us};
 use crate::platform::PlatformStore;
@@ -45,6 +46,11 @@ struct LogSnapshot {
     name: &'static str,
     file: File,
     bytes: u64,
+}
+
+enum IncidentWork {
+    Save(IncidentJob),
+    Clear(Store, Cleanup, oneshot::Sender<CleanupResult>),
 }
 
 struct IncidentJob {
@@ -74,14 +80,29 @@ pub struct SavedDiagnostic {
 
 #[derive(Clone)]
 pub(super) struct EventSink {
+    pub(super) push: Option<Arc<super::push::PushPlus>>,
     broadcast: broadcast::Sender<RuntimeEvent>,
     archive: mpsc::Sender<LogEntry>,
-    incidents: Option<mpsc::Sender<IncidentJob>>,
+    incidents: Option<mpsc::Sender<IncidentWork>>,
     collection: watch::Sender<bool>,
     session_id: Option<String>,
 }
 
 impl EventSink {
+    #[cfg(test)]
+    pub(super) fn delay_next_log_clear(
+        &mut self,
+    ) -> impl Future<Output = oneshot::Sender<io::Result<usize>>> + use<> {
+        let (tx, mut rx) = mpsc::channel(8);
+        self.archive = tx;
+        async move {
+            let Some(LogEntry::Clear(reply)) = rx.recv().await else {
+                panic!("missing clear")
+            };
+            reply
+        }
+    }
+
     pub fn new(directory: PathBuf) -> Self {
         let (broadcast, _) = broadcast::channel(256);
         let (archive, receiver) = mpsc::channel(4096);
@@ -100,6 +121,7 @@ impl EventSink {
             broadcast,
             archive,
             incidents: None,
+            push: None,
             collection: watch::channel(false).0,
             session_id: None,
         }
@@ -136,7 +158,7 @@ impl EventSink {
     }
 
     pub fn with_incidents(mut self, platform: Arc<PlatformStore>) -> Self {
-        let (sender, mut receiver) = mpsc::channel::<IncidentJob>(INCIDENT_CAPACITY);
+        let (sender, mut receiver) = mpsc::channel(INCIDENT_CAPACITY);
         let events = self.clone();
         match thread::Builder::new()
             .name("sugar-desktop-diagnostics".into())
@@ -191,7 +213,7 @@ impl EventSink {
             Ok(mut permits) => {
                 let permit = permits.next().expect("at least one permit requested");
                 drop(permits);
-                permit.send(job);
+                permit.send(IncidentWork::Save(job));
                 return;
             }
             Err(mpsc::error::TrySendError::Closed(_)) => ("closed", "自动诊断写入队列已关闭"),
@@ -244,7 +266,40 @@ impl EventSink {
     }
 
     pub(super) async fn clear_logs(&self) -> Result<usize, String> {
-        self.log_request(LogEntry::Clear).await
+        self.enqueue_log_clear().await
+    }
+
+    // Order the clear before a new connection can enqueue logs. Never hold the
+    // session lock for writer capacity or disk acknowledgement.
+    pub(super) fn enqueue_log_clear(&self) -> impl Future<Output = Result<usize, String>> + use<> {
+        let (reply, response) = oneshot::channel();
+        let sent = self.archive.try_send(LogEntry::Clear(reply));
+        async move {
+            sent.map_err(|e| format!("无法提交日志清理请求。{e}"))?;
+            response
+                .await
+                .map_err(|_| "日志写入服务未回报结果。".to_owned())?
+                .map_err(|error| format!("无法访问日志文件。{error}"))
+        }
+    }
+
+    pub(super) async fn clear_records(&self, store: Store, scope: Cleanup) -> CleanupResult {
+        // Flush earlier captures before their corresponding log entries.
+        let (reply, response) = oneshot::channel();
+        if let Some(queue) = &self.incidents
+            && queue
+                .send(IncidentWork::Clear(store, scope, reply))
+                .await
+                .is_ok()
+            && let Ok(report) = response.await
+        {
+            report
+        } else {
+            CleanupResult {
+                failures: vec!["诊断写入服务已关闭".into()],
+                ..Default::default()
+            }
+        }
     }
 
     async fn log_request<T>(
@@ -266,16 +321,30 @@ impl EventSink {
 fn archive_incidents(
     platform: &PlatformStore,
     events: &EventSink,
-    receiver: &mut mpsc::Receiver<IncidentJob>,
+    receiver: &mut mpsc::Receiver<IncidentWork>,
 ) {
-    while let Some(IncidentJob {
-        evidence,
-        saved,
-        time,
-        timeline,
-        session_id,
-    }) = receiver.blocking_recv()
-    {
+    // Only retire episodes whose manifest was actually removed. A failed first
+    // capture still needs its final snapshot to create the record.
+    let mut cleared = std::collections::HashSet::new();
+    while let Some(work) = receiver.blocking_recv() {
+        let IncidentJob {
+            evidence,
+            saved,
+            time,
+            timeline,
+            session_id,
+        } = match work {
+            IncidentWork::Save(job) => job,
+            IncidentWork::Clear(store, scope, reply) => {
+                let mut result = store.clean(scope);
+                cleared.extend(std::mem::take(&mut result.unfinished));
+                let _ = reply.send(result);
+                continue;
+            }
+        };
+        if evidence.cleared_update(&timeline, &mut cleared) {
+            continue;
+        }
         let resolution = match &evidence {
             Evidence::Scene(scene) if scene.details["finishedMs"].is_u64() => {
                 super::incidents::recovery_label(&scene.details)
@@ -344,7 +413,7 @@ fn snapshot_logs(directory: &Path) -> io::Result<Vec<LogSnapshot>> {
 
 fn log_metadata(path: &Path) -> io::Result<Option<fs::Metadata>> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_file() => Ok(Some(meta)),
+        Ok(meta) if meta.is_file() && !redirected(&meta) => Ok(Some(meta)),
         Ok(_) => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("日志必须是普通文件 {}", path.display()),
@@ -355,6 +424,9 @@ fn log_metadata(path: &Path) -> io::Result<Option<fs::Metadata>> {
 }
 
 fn clear_logs(directory: &Path) -> io::Result<usize> {
+    if !managed_directory(directory)? {
+        return Ok(0);
+    }
     let mut paths = Vec::new();
     for name in LOG_NAMES {
         let path = directory.join(name);
@@ -706,13 +778,13 @@ mod timing_tests {
         let (queue, _reader) = mpsc::channel(1);
         if full_queue {
             queue
-                .try_send(IncidentJob {
+                .try_send(IncidentWork::Save(IncidentJob {
                     evidence: Evidence::Survey(Arc::from([])),
                     saved: None,
                     time: 0,
                     timeline: json!({}),
                     session_id: None,
-                })
+                }))
                 .unwrap();
             events.incidents = Some(queue);
         } else {
@@ -795,6 +867,296 @@ mod timing_tests {
         let list = Store::new(diagnostics).list().unwrap();
         assert_eq!(list.as_array().unwrap().len(), 1);
         assert_eq!(list[0]["imageCount"], 1);
+    }
+
+    #[tokio::test]
+    async fn clear_records_orders_writes_keeps_unselected_files_and_accepts_new_incidents() {
+        let root = tempfile::tempdir().unwrap();
+        let diagnostics = root.path().join("diagnostics");
+        let logs = root.path().join("logs");
+        let platform = PlatformStore::open(root.path().to_owned(), vec![], None, true).unwrap();
+        let mut prefs = platform.preferences().unwrap();
+        prefs.diagnostics_directory = Some(diagnostics.clone());
+        platform.save(prefs).unwrap();
+        let mut runtime = crate::runtime::RuntimeManager::for_mode(logs.clone(), true);
+        runtime.events = runtime.events.with_incidents(Arc::new(platform));
+        let events = &runtime.events;
+        let clear = |scope| runtime.clear_records(Store::new(diagnostics.clone()), scope);
+        let capture = |key: &str, kind: &str| {
+            events.archive_incident(
+                Evidence::Scene(Arc::new(sugar_runner::DiagnosticIncident {
+                    key: key.into(),
+                    title: key.into(),
+                    details: json!({"kind":kind}),
+                    frames: vec![],
+                })),
+                json!({}),
+            )
+        };
+        let manual = save_capture(
+            &diagnostics,
+            RuntimeSnapshot::default(),
+            RgbaFrame::new(vec![120; sugar_vision::FRAME_BYTES]).unwrap(),
+            json!({}),
+            0,
+        )
+        .unwrap();
+        let preserved = [
+            "statistics.json",
+            "settings.json",
+            "det.onnx",
+            "export.zip",
+            "frame-15-1.png",
+        ];
+        for file in preserved {
+            fs::write(diagnostics.join(file), b"keep").unwrap();
+        }
+        capture("1", "pause");
+        capture("2", "eventUnread");
+        capture("3", "collectionSample");
+        let defaults = Cleanup {
+            logs: true,
+            automatic: true,
+            manual: false,
+            collection: false,
+        };
+        let result = clear(defaults).await;
+        assert!(result.failures.is_empty(), "{:?}", result.failures);
+        assert!(result.logs_cleared && !logs.join("runtime.jsonl").exists());
+        assert!(manual.image.exists() && manual.diagnosis.exists());
+        let store = Store::new(diagnostics.clone());
+        let list = store.list().unwrap();
+        assert_eq!(list.as_array().unwrap().len(), 1);
+        assert_eq!(list[0]["kind"], "collection");
+        capture("1", "pause");
+        let selected = Cleanup {
+            logs: false,
+            automatic: false,
+            manual: true,
+            collection: true,
+        };
+        let result = clear(selected).await;
+        assert!(result.failures.is_empty(), "{:?}", result.failures);
+        assert!(!manual.image.exists() && !manual.diagnosis.exists());
+        let list = Store::new(diagnostics.clone()).list().unwrap();
+        assert_eq!(list.as_array().unwrap().len(), 1);
+        assert_eq!(list[0]["count"], 1);
+        assert_eq!(list[0]["kind"], "diagnostic");
+        for file in preserved {
+            assert_eq!(fs::read(diagnostics.join(file)).unwrap(), b"keep");
+        }
+        assert!(clear(defaults).await.failures.is_empty());
+        assert_eq!(Store::new(diagnostics).list().unwrap(), json!([]));
+    }
+
+    #[tokio::test]
+    async fn y07_clear_uses_confirmed_directory_even_when_worker_starts_after_switch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("A");
+        let b = tmp.path().join("B");
+        let platform = PlatformStore::open(tmp.path().into(), vec![], None, true).unwrap();
+        let mut prefs = platform.preferences().unwrap();
+        for dir in [&a, &b] {
+            Store::new(dir.clone())
+                .record("seed", "old", 1, json!({}), |_| Ok(0))
+                .unwrap();
+        }
+        prefs.diagnostics_directory = Some(a.clone());
+        platform.save(prefs.clone()).unwrap();
+        let mut events = EventSink::new(tmp.path().join("logs"));
+        let (sender, mut receiver) = mpsc::channel(1);
+        events.incidents = Some(sender);
+        let scope = Cleanup {
+            logs: false,
+            automatic: true,
+            manual: false,
+            collection: false,
+        };
+        let copy = events.clone();
+        let store = Store::new(platform.preferences().unwrap().diagnostic_path());
+        let job = tokio::spawn(async move { copy.clear_records(store, scope).await });
+        while receiver.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        prefs.diagnostics_directory = Some(b.clone());
+        platform.save(prefs).unwrap();
+        events.incidents = None;
+        let worker = thread::spawn(move || archive_incidents(&platform, &events, &mut receiver));
+        assert!(job.await.unwrap().failures.is_empty());
+        worker.join().unwrap();
+        assert_eq!(
+            [a, b].map(|path| Store::new(path).list().unwrap().as_array().unwrap().len()),
+            [0, 1]
+        );
+    }
+
+    #[tokio::test]
+    async fn y07_switching_sessions_during_clear_keeps_the_new_log_and_history() {
+        for (connecting, disconnect) in [(false, false), (true, false), (false, true)] {
+            switched_session(connecting, disconnect).await;
+        }
+    }
+
+    async fn switched_session(connecting: bool, disconnect: bool) {
+        use crate::runtime::{
+            ConnectionMode, Display, RuntimeManager, Session, Worker, diagnostics,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let logs = tmp.path().join("logs");
+        let mut runtime = RuntimeManager::for_mode(logs.clone(), true);
+        let (sender, mut receiver) = mpsc::channel(1);
+        runtime.events.incidents = Some(sender);
+        let scope = Cleanup {
+            logs: true,
+            automatic: true,
+            manual: false,
+            collection: false,
+        };
+        let connecting_session = if connecting {
+            Some(runtime.session.lock().await)
+        } else {
+            None
+        };
+        let mut clear = Box::pin(runtime.clear_records(Store::new(tmp.path().into()), scope));
+        let work = tokio::select! {
+            _=&mut clear=>panic!("unexpected completion before writer"),
+            work=receiver.recv()=>work.unwrap()
+        };
+        let events = runtime.events.clone().for_session("new".into());
+        let mut history = diagnostics::History::default();
+        let event = RuntimeEvent::new("connection", "new-session", json!({}));
+        history.event(&event);
+        events.emit(event);
+        let display = Arc::new(std::sync::Mutex::new(Display {
+            snapshot: RuntimeSnapshot::default(),
+            image: None,
+            history,
+        }));
+        let mut active = match connecting_session {
+            Some(guard) => guard,
+            None => runtime.session.lock().await,
+        };
+        *active = Some(Session {
+            mode: ConnectionMode::ReadOnly,
+            display: display.clone(),
+            events,
+            preview: Arc::new(tokio::sync::Mutex::new(None)),
+            start_settings: None,
+            worker: Worker::Preview {
+                shutdown: None,
+                task: tokio::spawn(async {}),
+            },
+        });
+        runtime.session_index.fetch_add(1, Ordering::Release);
+        drop(active);
+        if disconnect {
+            runtime.disconnect().await.unwrap();
+        }
+        let IncidentWork::Clear(_, _, reply) = work else {
+            panic!()
+        };
+        assert!(reply.send(CleanupResult::default()).is_ok());
+        let result = clear.await;
+        assert!(!result.logs_cleared && result.failures.len() == 1);
+        runtime.events.export_logs(tmp.path().into()).await.unwrap();
+        assert!(
+            fs::read_to_string(logs.join("runtime.jsonl"))
+                .unwrap()
+                .contains("new-session")
+        );
+        assert!(
+            display
+                .lock()
+                .unwrap()
+                .history
+                .snapshot(None)
+                .to_string()
+                .contains("new-session")
+        );
+    }
+
+    #[tokio::test]
+    async fn y07_late_recovery_cannot_recreate_an_earlier_cleared_episode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let diagnostics = tmp.path().join("diagnostics");
+        let platform = PlatformStore::open(tmp.path().into(), vec![], None, true).unwrap();
+        let mut prefs = platform.preferences().unwrap();
+        prefs.diagnostics_directory = Some(diagnostics.clone());
+        platform.save(prefs).unwrap();
+        let mut runtime = crate::runtime::RuntimeManager::for_mode(tmp.path().join("logs"), true);
+        runtime.events = runtime.events.with_incidents(Arc::new(platform));
+        let events = runtime.events.clone().for_session("one".into());
+        let clear = |scope| runtime.clear_records(Store::new(diagnostics.clone()), scope);
+        let store = Store::new(diagnostics.clone());
+        let scope = Cleanup {
+            logs: false,
+            automatic: true,
+            manual: false,
+            collection: false,
+        };
+        let logs = Cleanup {
+            logs: true,
+            automatic: false,
+            ..scope
+        };
+        let capture = |seq, reason: Option<&str>, update: bool| {
+            events.archive_incident(
+                Evidence::Scene(Arc::new(sugar_runner::DiagnosticIncident {
+                    key: format!("intervention:{seq}"),
+                    title: "卡点".into(),
+                    frames: vec![],
+                    details: json!({
+                        "kind":"localRecovery", "runStartUs":123, "recoveryEpisode":true,
+                        "hostResultUpdate":update, "finishedMs":reason.map(|_|900),
+                        "endReason":reason, "recoveryOutcome":reason.unwrap_or("unknown")
+                    }),
+                })),
+                json!({}),
+            )
+        };
+        for (seq, reason) in [
+            "resumedOriginalRound",
+            "manualTakeover",
+            "userPaused",
+            "userStopped",
+            "disconnected",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            capture(seq, None, false);
+            assert!(clear(logs).await.failures.is_empty());
+            assert_eq!(store.list().unwrap().as_array().unwrap().len(), 1);
+            assert!(clear(scope).await.failures.is_empty());
+            assert_eq!(store.list().unwrap(), json!([]));
+            capture(seq, None, true);
+            capture(seq, Some(reason), false);
+            assert!(clear(logs).await.failures.is_empty());
+            assert_eq!(
+                Store::new(diagnostics.clone()).list().unwrap(),
+                json!([]),
+                "{reason}"
+            );
+        }
+        // The first write actually failed. No manifest was deleted, so the
+        // final evidence must still be accepted.
+        let blocked = diagnostics.join("automatic").join(".lock");
+        fs::remove_file(&blocked).unwrap();
+        fs::create_dir(&blocked).unwrap();
+        let mut notices = events.subscribe();
+        capture(19, None, false);
+        assert_eq!(notices.recv().await.unwrap().kind, "error");
+        fs::remove_dir(&blocked).unwrap();
+        assert!(clear(scope).await.failures.is_empty());
+        capture(19, Some("resumedOriginalRound"), false);
+        assert!(clear(logs).await.failures.is_empty());
+        assert_eq!(store.list().unwrap()[0]["recoveryOutcome"], "已恢复原局");
+        assert!(clear(scope).await.failures.is_empty());
+        capture(20, None, false);
+        assert!(clear(logs).await.failures.is_empty());
+        capture(20, Some("resumedOriginalRound"), false);
+        assert!(clear(logs).await.failures.is_empty());
+        assert_eq!(store.list().unwrap()[0]["recoveryOutcome"], "已恢复原局");
     }
 
     #[tokio::test]

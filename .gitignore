@@ -8,3 +8,12 @@
 /diagnostics/
 /apps/sugar-desktop/gen/schemas/
 __pycache__/
+runtime-data.zip
+*.onnx
+*.log
+*.tmp
+.env
+.env.*
+*.pem
+*.key
+*.p12

@@ -1,10 +1,14 @@
 //! M3-A evidence from the existing RGBA Reader. Business context stays with the caller.
 use crate::{
     Config, Glyph, GridModels, OcrProbe, OcrProvider, OcrResult, Pixels, Recognition, Recognizer,
-    Rect, RgbaFrame, item_ocr::ItemReader, safety::gold_flash_read,
+    Rect, RgbaFrame,
+    item_ocr::{EquipmentReceiptReading, ItemReader},
+    safety::gold_flash_read,
 };
 #[path = "event_ocr.rs"]
 mod event_ocr;
+#[path = "event_reward_text.rs"]
+mod event_reward_text;
 pub(crate) use event_ocr::EventOcrCatalog;
 use event_ocr::EventTextFrame;
 
@@ -18,7 +22,7 @@ use sugar_core::{
     modal::ModalMeaning,
     notice::{NoticeKind, NoticePrompt},
     power_handlers::MarkFamily,
-    reward_flow::{TreasuryLayout, TreasuryWitness},
+    reward_flow::{EquipmentReceiptText, TreasuryLayout, TreasuryWitness},
     round::{RoundConfig, RoundObservation},
     route_events::{
         EventEvidence, EventId, EventIdentity, EventOption, EventOptionId, EventRewards,
@@ -80,6 +84,22 @@ pub fn gear_route_profiles(assets: &Assets) -> GearRouteProfiles {
             }
         }
     }
+    if let Some(Asset::Events(catalog)) = assets.entries.get("event_catalog.json") {
+        for event in &catalog.events {
+            if event["declarationFirstFloor"].as_bool() == Some(true)
+                && let Some(map) = event["map"].as_str()
+                && let Some(rewards) = event["id"]
+                    .as_str()
+                    .and_then(|stage| catalog.declaration_rewards.get(stage))
+            {
+                table
+                    .opening_declarations
+                    .entry(map.to_owned())
+                    .or_default()
+                    .extend(rewards.iter().map(|name| GoalName::from(name.as_str())));
+            }
+        }
+    }
     table
 }
 
@@ -138,12 +158,21 @@ fn apply_event_binding(
                 .and_then(|v| u8::try_from(v).ok())
                 .unwrap_or(0);
             option.direct = rewards(
+                catalog,
                 row,
                 "directRewardTypes",
                 "directEquipmentNames",
                 "directCredits",
             );
+            option.conditional_equipment = row["conditionalEquipmentNames"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(|name| GoalName::from(event_equipment_id(catalog, name)))
+                .collect();
             option.downstream = rewards(
+                catalog,
                 &row["downstream"],
                 "rewardTypes",
                 "equipmentNames",
@@ -178,7 +207,57 @@ fn apply_event_binding(
     observed.options = options;
     Some(())
 }
-fn rewards(value: &Value, kinds: &str, gear: &str, credits: &str) -> EventRewards {
+fn event_equipment_id<'a>(catalog: &'a sugar_assets::Events, name: &'a str) -> &'a str {
+    if catalog.equipment_labels.contains_key(name) {
+        return name;
+    }
+    let mut matches = catalog
+        .equipment_labels
+        .iter()
+        .filter(|(_, label)| label.as_str() == Some(name))
+        .map(|(id, _)| id.as_str());
+    match (matches.next(), matches.next()) {
+        (Some(id), None) => id,
+        _ => name,
+    }
+}
+
+fn declaration_equipment<'a>(
+    catalog: &'a sugar_assets::Events,
+    event: &EventEvidence,
+) -> Option<&'a [String]> {
+    let rewards = |stage: &EventStageId| {
+        catalog
+            .declaration_rewards
+            .get(stage.as_str())
+            .map(Vec::as_slice)
+    };
+    if event.identity == EventIdentity::Verified {
+        return rewards(event.stage.as_ref()?);
+    }
+    if event.identity == EventIdentity::Ambiguous
+        && event.text_review.as_ref().and_then(|review| review.issue)
+            == Some(sugar_core::route_events::EventReviewIssue::AmbiguousOrder)
+        && let [first, second, rest @ ..] = event.catalog_candidates.as_slice()
+    {
+        let shared = rewards(&first.stage)?;
+        // Require agreement across stages, including stages without a reward.
+        if rewards(&second.stage) == Some(shared)
+            && rest.iter().all(|row| rewards(&row.stage) == Some(shared))
+        {
+            return Some(shared);
+        }
+    }
+    None
+}
+
+fn rewards(
+    catalog: &sugar_assets::Events,
+    value: &Value,
+    kinds: &str,
+    gear: &str,
+    credits: &str,
+) -> EventRewards {
     let kinds = value[kinds]
         .as_array()
         .into_iter()
@@ -224,7 +303,7 @@ fn rewards(value: &Value, kinds: &str, gear: &str, credits: &str) -> EventReward
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
-            .map(GoalName::from)
+            .map(|name| GoalName::from(event_equipment_id(catalog, name)))
             .collect(),
         kinds,
     }
@@ -319,9 +398,19 @@ impl Recognizer<'_> {
                         .is_some()
                 }))
         {
-            out.recipient.readback.purchase_gear = items
-                .equipment_receipt(pixels)
-                .map(|gear| (gear.slot, gear.name));
+            let readback = &mut out.recipient.readback;
+            match items.equipment_receipt(pixels) {
+                Some(EquipmentReceiptReading::Named(gear)) => {
+                    readback.purchase_gear = Some((gear.slot, gear.name));
+                }
+                Some(EquipmentReceiptReading::UnreadAward) => {
+                    readback.equipment_receipt_text = Some(EquipmentReceiptText::UnreadAward);
+                }
+                Some(EquipmentReceiptReading::Unmatched) => {
+                    readback.equipment_receipt_text = Some(EquipmentReceiptText::Unmatched);
+                }
+                None => {}
+            }
         }
         if page == Some(PageId::Battle)
             && context.config.combat.needs_probes()
@@ -575,6 +664,11 @@ impl Recognizer<'_> {
         let page = PageId::from_raw(observation.page_id);
         if context.is_some() || page == Some(PageId::DesireReward) {
             out.season = self.season_evidence_with_items(image, result, config, &out.route, items);
+            if out.season.s5.workshop_event
+                && let Some(review) = &mut out.route.event.text_review
+            {
+                event_ocr::accept_workshop_review(review);
+            }
         }
         // An S4 panel can first look like a notice or a card recipient. Once
         // identified, its title and buttons belong to the same panel in both flows.
@@ -712,6 +806,11 @@ impl Recognizer<'_> {
             return out;
         }
         out.entry = self.entry_evidence(image, config, result);
+        if observation.page_id == PageId::Formation.raw()
+            && context.is_some_and(|ctx| ctx.config.entry.auto_character.is_some())
+        {
+            out.entry.jobs = crate::formation::jobs(pixels);
+        }
         let read = |rect, ratio| {
             fixed_number(
                 pixels,
@@ -1019,8 +1118,7 @@ impl Recognizer<'_> {
             Some(PageId::Event) => {
                 let event = &mut out.route.event;
                 event.tunnel_record_ready = flag("tunnelRecordReady");
-                event.can_declare_battle =
-                    eval.probe("判据_未知区可宣战", &[]).map(|value| value == 1);
+                event.can_declare_battle = event_declaration(&mut eval);
                 event.messenger =
                     eval.text_probe("判据_未知区事件").as_deref() == Some("基尔肯的传令兵");
                 if let Some(layout @ 1..=3) = observation.subtype {
@@ -1045,7 +1143,7 @@ impl Recognizer<'_> {
                         (!out.route.treasury_foreground
                             && view.config.routes.event.enabled
                             && provider.supports(crate::OcrSite::EventChoiceText))
-                        .then_some((provider, view.config))
+                        .then_some((provider, view))
                     });
                     self.fill_event_panels(pixels, config, layout, event, ocr);
                     if layout == 3 && event.messenger {
@@ -1077,16 +1175,39 @@ impl Recognizer<'_> {
                 }
                 if let Some(Asset::Events(catalog)) =
                     self.rule_assets().entries.get("event_catalog.json")
-                    && event.identity != EventIdentity::Verified
-                    && event.title == EventTitle::Unread
-                    && collapsed(pixels, &catalog.title_calibration)
                 {
-                    event.title = EventTitle::Collapsed;
+                    if event.identity != EventIdentity::Verified
+                        && event.title == EventTitle::Unread
+                        && collapsed(pixels, &catalog.title_calibration)
+                    {
+                        event.title = EventTitle::Collapsed;
+                    }
+                    if let Some(gear) = declaration_equipment(catalog, event) {
+                        event.declaration_equipment = gear
+                            .iter()
+                            .map(|name| event_equipment_id(catalog, name).into())
+                            .collect();
+                    }
                 }
             }
             _ => {}
         }
         out
+    }
+}
+
+fn event_declaration(eval: &mut crate::program::Eval<'_>) -> Option<bool> {
+    const PROBE: &str = "判据_未知区可宣战";
+    match eval.probe(PROBE, &[])? {
+        1 => Some(true),
+        _ => {
+            // Keep the original color groups intact when the button shifts left.
+            let original = eval.pixels;
+            eval.pixels = original.aligned([-2, 0]);
+            let available = eval.probe(PROBE, &[]) == Some(1);
+            eval.pixels = original;
+            Some(available)
+        }
     }
 }
 
@@ -1985,7 +2106,7 @@ impl Recognizer<'_> {
         config: &Config,
         layout: u16,
         event: &mut EventEvidence,
-        ocr: Option<(&dyn OcrProvider, &RoundConfig)>,
+        ocr: Option<(&dyn OcrProvider, &RoundVisionContext<'_>)>,
     ) {
         let assets = self.rule_assets();
         let (Some(Asset::Objects(objects)), Some(Asset::Events(catalog))) = (
@@ -2071,8 +2192,15 @@ impl Recognizer<'_> {
                     pixels,
                     columns,
                     full: &full,
-                    map: round.entered_codex.and_then(|_| round.run_map()),
-                    element: round.entered_codex.and_then(|details| details.element),
+                    map: round
+                        .config
+                        .entered_codex
+                        .and_then(|_| round.config.run_map()),
+                    element: round
+                        .config
+                        .entered_codex
+                        .and_then(|details| details.element),
+                    round,
                 },
                 event,
             );
@@ -2127,6 +2255,7 @@ impl Recognizer<'_> {
         }
         if layout == 3 {
             bind_messenger(
+                catalog,
                 &objects.messenger_options,
                 pixels,
                 config.locale.as_deref(),
@@ -2227,10 +2356,15 @@ fn bind_legacy_event(
     {
         apply_event_binding(catalog, bound, &stage, event)?;
     }
-    apply_legacy_options(row, binding.is_some(), event)
+    apply_legacy_options(catalog, row, binding.is_some(), event)
 }
 
-fn apply_legacy_options(row: &Value, catalog_bound: bool, event: &mut EventEvidence) -> Option<()> {
+fn apply_legacy_options(
+    catalog: &sugar_assets::Events,
+    row: &Value,
+    catalog_bound: bool,
+    event: &mut EventEvidence,
+) -> Option<()> {
     let id = row["id"].as_str()?;
     let key = format!("{id}|{}", row["policy"].as_str().unwrap_or_default());
     for ((panel, option), benefit) in event
@@ -2248,7 +2382,7 @@ fn apply_legacy_options(row: &Value, catalog_bound: bool, event: &mut EventEvide
             panel.key = EventOptionId::from(label);
             panel.label = Some(label.to_owned());
         }
-        apply_legacy_benefit(&mut panel.direct, benefit);
+        apply_legacy_benefit(catalog, &mut panel.direct, benefit);
         panel.repeats |= benefit["repeat"].as_bool() == Some(true);
         panel.removes_now = panel.direct.remove != 0;
         panel.opening_remove_two = panel.direct.remove == 2;
@@ -2288,7 +2422,11 @@ fn read_rect(value: &Value) -> Option<[i32; 4]> {
     ])
 }
 
-fn apply_legacy_benefit(target: &mut EventRewards, benefit: &Value) {
+fn apply_legacy_benefit(
+    catalog: &sugar_assets::Events,
+    target: &mut EventRewards,
+    benefit: &Value,
+) {
     for (key, kind) in [
         ("remove", RewardKind::Remove),
         ("copy", RewardKind::Copy),
@@ -2323,6 +2461,7 @@ fn apply_legacy_benefit(target: &mut EventRewards, benefit: &Value) {
     }
     if let Some(names) = benefit["equipmentNames"].as_array() {
         for name in names.iter().filter_map(Value::as_str) {
+            let name = event_equipment_id(catalog, name);
             if !target.equipment.iter().any(|item| item.as_str() == name) {
                 target.equipment.push(GoalName::from(name));
             }
@@ -2331,6 +2470,7 @@ fn apply_legacy_benefit(target: &mut EventRewards, benefit: &Value) {
 }
 
 fn bind_messenger(
+    catalog: &sugar_assets::Events,
     rows: &[Value],
     pixels: Pixels<'_>,
     locale: Option<&str>,
@@ -2387,7 +2527,7 @@ fn bind_messenger(
         }
         option.key = EventOptionId::from(title);
         option.label = Some(title.to_owned());
-        apply_legacy_benefit(&mut option.direct, benefit);
+        apply_legacy_benefit(catalog, &mut option.direct, benefit);
         option.removes_now = option.direct.remove != 0;
         option.opening_remove_two = option.direct.remove == 2;
     }
@@ -2547,6 +2687,156 @@ fn fixed_number(pixels: Pixels<'_>, rect: Rect, models: &[Value], ratio: bool) -
 mod event_tests {
     use super::*;
     use crate::{FRAME_BYTES, MaskPoint, Rotation};
+
+    #[test]
+    fn declarations_require_verified_stages_or_a_shared_reward() {
+        use sugar_core::route_events::{EventCandidate, EventReviewIssue, EventTextReview};
+
+        let catalog: sugar_assets::Events = serde_json::from_value(json!({
+            "version": 1, "categories": [], "events": [], "bindings": {}, "legacyPreferences": {},
+            "retiredPreferences": {}, "chains": [], "nextStages": {}, "transitions": [],
+            "equipmentLabels": {}, "titleCalibration": {},
+            "declarationRewards": {"a": ["quill"], "b": ["quill"], "c": ["ring"]}
+        }))
+        .unwrap();
+        let mut evidence = EventEvidence {
+            identity: EventIdentity::Ambiguous,
+            text_review: Some(EventTextReview {
+                issue: Some(EventReviewIssue::AmbiguousOrder),
+                ..Default::default()
+            }),
+            catalog_candidates: ["a", "b"]
+                .into_iter()
+                .map(|stage| EventCandidate {
+                    stage: stage.into(),
+                    options: Vec::new(),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        assert_eq!(
+            declaration_equipment(&catalog, &evidence).unwrap(),
+            &["quill"]
+        );
+        for stage in ["c", "missing"] {
+            evidence.catalog_candidates[1].stage = stage.into();
+            assert!(declaration_equipment(&catalog, &evidence).is_none());
+        }
+        evidence.catalog_candidates.pop();
+        assert!(declaration_equipment(&catalog, &evidence).is_none());
+        evidence.catalog_candidates.push(EventCandidate {
+            stage: "b".into(),
+            options: Vec::new(),
+        });
+        evidence.text_review.as_mut().unwrap().issue = Some(EventReviewIssue::UnverifiedBody);
+        assert!(declaration_equipment(&catalog, &evidence).is_none());
+        evidence.identity = EventIdentity::Verified;
+        evidence.stage = Some("c".into());
+        assert_eq!(
+            declaration_equipment(&catalog, &evidence).unwrap(),
+            &["ring"]
+        );
+    }
+
+    #[test]
+    fn equipment_labels_do_not_guess_between_duplicate_display_names() {
+        let mut catalog: sugar_assets::Events = serde_json::from_value(json!({
+            "version": 1, "categories": [], "events": [], "bindings": {}, "legacyPreferences": {},
+            "retiredPreferences": {}, "chains": [], "nextStages": {}, "transitions": [],
+            "equipmentLabels": {"id-a": "same label", "id-b": "same label", "id-c": "unique label"},
+            "titleCalibration": {}
+        }))
+        .unwrap();
+        assert_eq!(event_equipment_id(&catalog, "same label"), "same label");
+        assert_eq!(event_equipment_id(&catalog, "unique label"), "id-c");
+        catalog
+            .equipment_labels
+            .insert("unique label".into(), json!("another label"));
+        assert_eq!(event_equipment_id(&catalog, "unique label"), "unique label");
+        let mut reward = EventRewards::default();
+        apply_legacy_benefit(
+            &catalog,
+            &mut reward,
+            &json!({"equipment": true, "equipmentNames": ["another label", "unique label"]}),
+        );
+        assert_eq!(reward.equipment, [GoalName::from("unique label")]);
+    }
+
+    #[test]
+    #[ignore = "requires the mainland runtime and the local 14-option audit table"]
+    fn event_equipment_audit_uses_canonical_ids_for_direct_and_later_rewards() {
+        let root = std::env::var_os("SUGAR_TEST_ROOT").unwrap();
+        let assets =
+            Assets::load_runtime(std::path::PathBuf::from(root).join("resources/runtime-data.zip"))
+                .unwrap();
+        let Asset::Events(catalog) = &assets.entries["event_catalog.json"] else {
+            panic!("missing event catalog");
+        };
+        let tsv =
+            std::fs::read_to_string(std::env::var_os("SUGAR_EVENT_GEAR_AUDIT").unwrap()).unwrap();
+        let mut counts = (0, 0);
+        for line in tsv.trim_start_matches('\u{feff}').lines().skip(1) {
+            let columns: Vec<_> = line.split('\t').collect();
+            let (stage, id, later, display, canonical) = (
+                columns[0],
+                columns[2],
+                columns[4] == "后续",
+                columns[5],
+                columns[6],
+            );
+            let row = catalog
+                .events
+                .iter()
+                .find(|event| event["id"] == stage)
+                .unwrap();
+            let source = row["options"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|option| option["id"] == id)
+                .unwrap();
+            let names = if later {
+                &source["downstream"]["equipmentNames"]
+            } else {
+                &source["directEquipmentNames"]
+            };
+            assert!(
+                names.as_array().unwrap().iter().any(|name| name == display),
+                "{stage} {id}"
+            );
+            let mut evidence = EventEvidence {
+                options: vec![EventOption::default()],
+                ..Default::default()
+            };
+            apply_event_binding(
+                catalog,
+                &json!({"event": stage, "options": [id]}),
+                &stage.into(),
+                &mut evidence,
+            )
+            .unwrap();
+            let option = &evidence.options[0];
+            let reward = if later {
+                counts.1 += 1;
+                &option.downstream
+            } else {
+                counts.0 += 1;
+                &option.direct
+            };
+            assert!(
+                reward
+                    .equipment
+                    .iter()
+                    .any(|name| name.as_str() == canonical),
+                "{stage} {id}"
+            );
+            assert!(
+                reward.equipment.iter().all(|name| name.as_str() != display),
+                "{stage} {id}"
+            );
+        }
+        assert_eq!(counts, (12, 2));
+    }
 
     #[test]
     fn lifted_checkmark_requires_all_strokes_and_limits_background_bleed() {

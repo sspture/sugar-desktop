@@ -1,3 +1,4 @@
+pub(crate) mod cleanup;
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
@@ -40,6 +41,29 @@ pub(super) enum Evidence {
 }
 
 impl Evidence {
+    pub(super) fn cleared_update(
+        &self,
+        timeline: &Value,
+        cleared: &mut std::collections::HashSet<String>,
+    ) -> bool {
+        let Self::Scene(scene) = self else {
+            return false;
+        };
+        if cleared.is_empty() || scene.details["recoveryEpisode"] != true {
+            return false;
+        }
+        let id = record_id(&archive_key(
+            &scene.key,
+            &mut scene.details.clone(),
+            timeline,
+        ));
+        if scene.details["finishedMs"].is_u64() {
+            cleared.remove(&id)
+        } else {
+            cleared.contains(&id)
+        }
+    }
+
     pub fn timing(&self) -> Option<&FrameTiming> {
         let diagnosis = match self {
             Self::Scene(scene) => &scene.frames.last()?.diagnosis,
@@ -104,6 +128,10 @@ impl Evidence {
             }
         }
     }
+}
+
+fn record_id(key: &str) -> String {
+    format!("{:x}", Sha256::digest(key.as_bytes()))[..32].to_owned()
 }
 
 fn archive_key(key: &str, details: &mut Value, timeline: &Value) -> String {
@@ -230,6 +258,7 @@ impl Record {
             "problem": self.problem(),
             "map": task["map"],
             "season": match season { Some("Unspecified") => Some("常规"), other => other },
+            "cultivation": task["cultivation"],
             "page": self.incident_page().map(page_name),
             "operation": readable_action(first["action"].as_str().or_else(|| first["lastAction"].as_str())),
             "attempts": attempts,
@@ -257,6 +286,12 @@ impl Record {
     }
 
     fn problem(&self) -> &str {
+        if self.event_sample()
+            && self.first_details["sample"] == "optionVariant"
+            && self.first_details["outcome"] == "waiting"
+        {
+            return "事件选项变体 · 识别时采样";
+        }
         match self.first_details["reason"].as_str() {
             Some("Watchdog" | "StalledInDebug" | "ActionNeedsUser") => "画面或操作长时间没有推进",
             Some("StaticUnknown" | "UnknownInDebug") => "无法识别当前画面",
@@ -346,7 +381,7 @@ impl Store {
     ) -> Result<Record> {
         fs::create_dir_all(&self.directory)?;
         let _guard = self.lock()?;
-        let id = format!("{:x}", Sha256::digest(key.as_bytes()))[..32].to_owned();
+        let id = record_id(key);
         let destination = self.directory.join(&id);
         if destination.exists() {
             let mut record = self.read(&id)?;
@@ -943,6 +978,70 @@ mod tests {
             "resumedOriginalRound"
         );
         assert_eq!(manifest.first_details["task"]["season"], "S3");
+    }
+
+    #[test]
+    fn event_sample_summary_relabels_waiting_without_changing_saved_or_exported_evidence() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::new(root.path().to_owned());
+        let png = encode_png(&[0, 0, 0, 255], [1, 1]).unwrap();
+        for (key, title, details, problem) in [
+            (
+                "old",
+                "事件选项变体 · 仍在等待",
+                json!({"kind":"eventSample", "sample":"optionVariant", "outcome":"waiting"}),
+                "事件选项变体 · 识别时采样",
+            ),
+            (
+                "new",
+                "事件选项变体 · 识别时采样",
+                json!({"kind":"eventSample", "sample":"optionVariant", "outcome":"waiting"}),
+                "事件选项变体 · 识别时采样",
+            ),
+            (
+                "stall",
+                "卡点",
+                json!({"kind":"recoveryRequested", "reason":"Watchdog", "outcome":"blocked"}),
+                "画面或操作长时间没有推进",
+            ),
+            (
+                "takeover",
+                "需要人工接管",
+                json!({"kind":"userPause", "outcome":"manualTakeover"}),
+                "需要人工接管",
+            ),
+        ] {
+            let record = store
+                .record(key, title, 1, details.clone(), |directory| {
+                    fs::write(directory.join(image_name(0)), &png)?;
+                    write_json(&directory.join(frame_name(0)), &json!({"frame":1}))?;
+                    write_json(&directory.join("timeline.json"), &json!({"sequence":[1]}))?;
+                    Ok(1)
+                })
+                .unwrap();
+            let manifest = store.directory.join(&record.id).join(MANIFEST);
+            let original = fs::read(&manifest).unwrap();
+            let list = store.list().unwrap();
+            let row = list
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == record.id)
+                .unwrap();
+            assert_eq!(row["summary"]["problem"], problem);
+            assert_eq!(store.preview(&record.id, 0).unwrap()["details"]["frame"], 1);
+
+            let path = store.export(&record.id).unwrap();
+            let mut zip = zip::ZipArchive::new(File::open(path).unwrap()).unwrap();
+            let saved: Value = serde_json::from_reader(zip.by_name(MANIFEST).unwrap()).unwrap();
+            assert_eq!(saved["title"], title);
+            assert_eq!(saved["firstDetails"], details);
+            let mut exported_png = Vec::new();
+            io::Read::read_to_end(&mut zip.by_name(&image_name(0)).unwrap(), &mut exported_png)
+                .unwrap();
+            assert_eq!(exported_png, png);
+            assert_eq!(fs::read(manifest).unwrap(), original);
+        }
     }
 
     #[test]

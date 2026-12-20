@@ -1,6 +1,7 @@
 //! S3 progression gates, octopus priorities and service timing.
 use crate::{
-    GearSlot, GoalKind, GoalLedger, PageId, PauseReason, RuleContext, RuleDecision, TransactionId,
+    GearSlot, GoalKind, GoalLedger, GoalName, PageId, PauseReason, RuleContext, RuleDecision,
+    TransactionId,
     reward_flow::{GATE_RECHECK_MS, RewardPlan},
     route_events::{OpeningPolicy, waypoint_reward_page},
     route_handlers::{RouteConfig, RouteObservation},
@@ -21,6 +22,16 @@ const OCTOPUS: &[&str] = &[
     "乱数球体",
     "错乱之骰",
 ];
+
+// Fixed 幻象剧场 event rewards in the CN equipment and event catalogs.
+pub(crate) fn event_gear(slot: GearSlot, name: &GoalName) -> bool {
+    matches!(
+        (slot, name.as_str()),
+        (GearSlot::Weapon, "断裂的黄金羽毛笔")
+            | (GearSlot::Armor, "无法理解的古物")
+            | (GearSlot::Accessory, "只剩一只的结婚戒指" | "某人的信")
+    )
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
 pub enum S3Stage {
@@ -368,6 +379,7 @@ impl S3 {
         cfg: &'a SeasonConfig,
         ev: &SeasonEvidence,
         ledger: &GoalLedger,
+        seek_event_engraving: bool,
     ) -> Option<(RouteWeights, Option<&'a [RouteNode]>)> {
         if cfg.s3.route_style == S3RouteStyle::Fixed {
             return None;
@@ -397,7 +409,10 @@ impl S3 {
             || ledger.wants(GoalKind::Engraving, None)
             || ledger.wants(GoalKind::Card, None)
             || ledger.needs_gear();
-        let base = default_order(stage, mask_missing, shop_useful);
+        let mut base = default_order(stage, mask_missing, shop_useful);
+        if seek_event_engraving && stage == S3Stage::Engraving && chosen.is_none() {
+            base.sort_by_key(|kind| !kind.is_event());
+        }
         let mut order = chosen.cloned().unwrap_or_default();
         for kind in base {
             if !order.contains(&kind) {
@@ -543,7 +558,15 @@ impl SeasonPlugin for S3 {
                 .map_signals
                 .set_custom_weights(RouteWeightSource::Stage(stage), weights);
             &[][..]
-        } else if let Some((weights, order)) = self.weights(cfg, ev, ledger) {
+        } else if let Some((weights, order)) = self.weights(
+            cfg,
+            ev,
+            ledger,
+            rules.event.s3_event_gear_first
+                && cfg.s3.route_order.is_empty()
+                && rules.map.custom_weights().is_none()
+                && ledger.needs_event_gear_engraving(),
+        ) {
             route.map_signals.override_weights = Some(weights);
             order.unwrap_or_default()
         } else {
@@ -635,13 +658,17 @@ impl SeasonPlugin for S3 {
                 });
                 route.event.seasonal.extend(direct.chain(later));
             } else if !rules.event.smart && Self::active(cfg, ledger) && needed && empty_worn {
-                route.event.outside.extend(
-                    ev.event
-                        .iter()
-                        .enumerate()
-                        .position(|(i, tag)| available(i) && tag.engraving_direct)
-                        .map(|i| i + 1),
-                );
+                let engraving = ev
+                    .event
+                    .iter()
+                    .enumerate()
+                    .position(|(i, tag)| available(i) && tag.engraving_direct)
+                    .map(|i| i + 1);
+                if rules.event.s3_event_gear_first {
+                    route.event.seasonal.extend(engraving);
+                } else {
+                    route.event.outside.extend(engraving);
+                }
             }
             if rules.event.smart && protected {
                 route

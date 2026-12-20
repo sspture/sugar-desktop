@@ -35,6 +35,8 @@ pub struct Diagnosis {
 #[derive(Clone, Debug)]
 pub struct FrameDecision {
     pub sequence: u64,
+    pub verified_event_board: Option<sugar_core::BoardFingerprint>,
+    pub confirmed_receipt: bool,
     pub domain: DecisionDomain,
     pub step: EngineStep,
     pub modal_evidence: Option<Arc<Value>>,
@@ -845,7 +847,7 @@ fn diagnostic_evidence(
                 "paidReady": card.paid_ready,
             }))
         }
-        PageId::CodexChoice | PageId::CodexReward | PageId::SeasonList => {
+        PageId::CodexChoice | PageId::CodexReward | PageId::CodexSlot | PageId::SeasonList => {
             let labels = match assets.entries.get("entry_data.json") {
                 Some(sugar_assets::Asset::Entry(entry)) => entry.codex_affixes.get("labels"),
                 _ => None,
@@ -866,11 +868,14 @@ fn diagnostic_evidence(
                 "kind": if page == PageId::SeasonList {"seasonAffixes"} else {"codex"},
                 "candidates": codex.candidates.iter().map(|card| json!({
                     "storage": format!("{:?}", card.storage),
+                    "pt": card.pt,
                     "selected": card.highlighted,
                     "affixes": card.affixes.as_ref().map(affixes),
                 })).collect::<Vec<_>>(),
                 "affixes": codex.season_affixes.as_ref().map(affixes),
                 "pt": codex.season_pt,
+                "slotPt": codex.slot_pt,
+                "slotAffixes": codex.slot_affixes.as_ref().map(affixes),
             }))
         }
         PageId::MemoryOffer

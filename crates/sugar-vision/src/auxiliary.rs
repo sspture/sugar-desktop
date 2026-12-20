@@ -88,6 +88,174 @@ fn pt_label(pixels: Pixels<'_>, entry: &Entry, index: i32) -> Option<bool> {
     Some(matches == 1)
 }
 
+/// Read the complete value on a green PT row. OCR is confined to that row
+/// and is only supplied by callers that have an active minimum.
+pub(crate) fn storage_pt(
+    pixels: Pixels<'_>,
+    entry: &Entry,
+    amount: Rect,
+    label_left: i32,
+    ocr: Option<&dyn OcrProvider>,
+) -> Option<u16> {
+    let crop = pixels.crop(amount)?;
+    let bands = chunks(
+        (0..amount.h).filter(|&y| (0..amount.w).any(|x| green(crop.rgb(x, y)))),
+        2,
+    );
+    let mut verified = None;
+    for (top, bottom) in bands {
+        let height = bottom - top + 1;
+        if !(10..=20).contains(&height) || top < 2 || bottom + 2 >= amount.h {
+            continue;
+        }
+        let row = Rect {
+            y: amount.y + top,
+            h: height,
+            ..amount
+        };
+        let Some(shape) = Glyph::sample(pixels, row, green) else {
+            continue;
+        };
+        if !(32..=64).contains(&shape.w) {
+            continue;
+        }
+        let value = pt_glyph_value(&shape, entry).or_else(|| {
+            let text = entry_ocr::line(
+                pixels,
+                ocr?,
+                OcrSite::CodexStorage,
+                Rect {
+                    x: label_left,
+                    y: row.y - 3,
+                    w: amount.x + amount.w - label_left,
+                    h: row.h + 6,
+                },
+            )?;
+            let text = text
+                .trim_start_matches(['·', '•', '・', '.', '-'])
+                .to_ascii_lowercase();
+            let digits = text.strip_prefix("存储数据保存上限")?.strip_suffix("pt")?;
+            (digits.len() >= 3 && digits.bytes().all(|ch| ch.is_ascii_digit()))
+                .then(|| digits.parse::<u16>().ok())
+                .flatten()
+        });
+        if let Some(value) = value
+            && verified.replace(value).is_some()
+        {
+            return None;
+        }
+    }
+    verified
+}
+
+fn pt_glyph_value(sample: &Glyph, entry: &Entry) -> Option<u16> {
+    let card_models = entry.codex_choice["pt"]
+        .as_array()?
+        .iter()
+        .filter_map(|row| {
+            Some((
+                u16::try_from(row["value"].as_u64()?).ok()?,
+                Glyph::from_json(&row["glyph"])?,
+            ))
+        });
+    let season_models = entry.season_pt.iter().filter_map(|row| {
+        let rect = row["rect"].as_array()?;
+        let width = usize::try_from(rect.get(2)?.as_u64()?).ok()?;
+        let height = usize::try_from(rect.get(3)?.as_u64()?).ok()?;
+        let mask = row["mask"].as_str()?.as_bytes();
+        if width.checked_mul(height)? != mask.len() {
+            return None;
+        }
+        let glyph = Glyph::from_mask(width, height, |x, y| mask[y * width + x] == b'1');
+        Some((u16::try_from(row["value"].as_u64()?).ok()?, glyph))
+    });
+    let models: Vec<_> = card_models.chain(season_models).collect();
+    // Full templates also cover touching digits on the compact candidate cards.
+    if let Some(value) = unique_pt_vote(
+        models
+            .iter()
+            .map(|(value, model)| (*value, similarity(sample, model, 0.9, 0.10))),
+        0.96,
+        0.06,
+    ) {
+        return Some(value);
+    }
+    let columns = sample.columns();
+    let [first, second, third, suffix @ ..] = columns.as_slice() else {
+        return None;
+    };
+    let suffix = sample.slice_columns(suffix.first()?.0, sample.w)?;
+    if !models.iter().any(|(_, model)| {
+        model
+            .columns()
+            .get(3)
+            .and_then(|start| model.slice_columns(start.0, model.w))
+            .is_some_and(|model| similarity(&suffix, &model, 0.78, 0.20) >= 0.84)
+    }) {
+        return None;
+    }
+    let mut digits = Vec::new();
+    for (value, model) in models {
+        let columns = model.columns();
+        if columns.len() < 5 {
+            continue;
+        }
+        for (&(left, right), digit) in
+            columns
+                .iter()
+                .take(3)
+                .zip([value / 100, value / 10 % 10, value % 10])
+        {
+            if let Some(glyph) = model.slice_columns(left, right) {
+                digits.push((digit, glyph));
+            }
+        }
+    }
+    for row in &entry.workshop_digits {
+        if let Some(value) = row["digit"]
+            .as_str()
+            .and_then(|value| value.parse::<u16>().ok())
+            && let Some(glyph) = Glyph::from_json(row)
+        {
+            digits.push((value, glyph));
+        }
+    }
+    [first, second, third]
+        .into_iter()
+        .try_fold(0u16, |value, &(left, right)| {
+            let number = sample.slice_columns(left, right)?;
+            let digit = unique_pt_vote(
+                digits
+                    .iter()
+                    .map(|(digit, model)| (*digit, similarity(&number, model, 0.82, 0.18))),
+                0.9,
+                0.07,
+            )?;
+            Some(value * 10 + digit)
+        })
+        .filter(|value| *value >= 100)
+}
+
+fn unique_pt_vote(
+    votes: impl Iterator<Item = (u16, f64)>,
+    minimum: f64,
+    margin: f64,
+) -> Option<u16> {
+    let mut values = BTreeMap::new();
+    for (value, score) in votes {
+        let best = values.entry(value).or_insert(0.0_f64);
+        *best = best.max(score);
+    }
+    let mut ranked: Vec<_> = values.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let &(value, best) = ranked.first()?;
+    (best >= minimum
+        && ranked
+            .get(1)
+            .is_none_or(|(_, runner_up)| best - runner_up >= margin))
+    .then_some(value)
+}
+
 pub fn codex_storage(pixels: Pixels<'_>, entry: &Entry, index: i32) -> Value {
     let outcome = |known, no| json!({"pt": null, "storageKnown": known, "noStorage": no});
     if owner_band(pixels, index) {

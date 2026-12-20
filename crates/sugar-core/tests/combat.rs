@@ -508,6 +508,46 @@ fn game_auto_progress_after_a_long_turn_is_not_an_expired_transition() {
 }
 
 #[test]
+fn farm_game_auto_only_enables_the_switch_and_leaves_battle_for_settlement() {
+    let mut r = run(CombatConfig {
+        strategy: Strategy::Auto,
+        ..Default::default()
+    });
+    let off = board(Some(false));
+    let on = board(Some(true));
+    let toggle = action(warm(&mut r, &off), BattleAuto);
+    assert_eq!(toggle.input, InputCommand::Tap([1063, 38].into()));
+    assert_eq!(r.combat.decision, "启用游戏自律");
+    r.control(300, EngineEvent::Delivery(toggle.attempt, Sent));
+    for at in [500, 650, 850] {
+        wait(frame(&mut r, at, &on));
+    }
+    r.control(900, EngineEvent::Pause);
+    r.control(1000, EngineEvent::Resume);
+    for at in [1100, 1250, 1500, 1800] {
+        wait(frame(&mut r, at, &on));
+    }
+    assert_eq!(r.combat.cards_played, 0);
+
+    let mut continued = false;
+    for at in (2000..=5000).step_by(250) {
+        let step = r.on_frame(
+            at,
+            FrameSnapshot::known(at + 1, PageId::Settlement),
+            &RoundObservation::default(),
+        );
+        if matches!(step.engine, EngineStep::Act(_)) {
+            action(step.engine, SettlementContinue);
+            continued = true;
+            break;
+        }
+        wait(step.engine);
+    }
+    assert!(continued);
+    assert!(!r.combat.active());
+}
+
+#[test]
 fn game_auto_animation_time_does_not_pay_for_a_missing_choice_panel() {
     let mut r = run(config(Strategy::Auto));
     let mut o = board(None);
@@ -738,7 +778,7 @@ fn a_proven_padlock_allows_yuki_even_after_a_successful_manual_card_play() {
         warm(&mut r, &o),
         EngineStep::HoldForUser(PauseReason::BattleTakeover)
     );
-    assert!(r.combat.reason.contains("自律已锁定"));
+    assert_eq!(r.combat.reason, sugar_core::combat::GAME_AUTO_UNAVAILABLE);
 }
 
 #[test]

@@ -24,6 +24,15 @@ fn required_path(name: &str) -> PathBuf {
         .unwrap_or_else(|| panic!("set {name}"))
 }
 
+#[path = "first_batch/event_declaration.rs"]
+mod event_declaration;
+#[path = "first_batch/event_equipment_flow.rs"]
+mod event_equipment_flow;
+#[path = "first_batch/event_variants.rs"]
+mod event_variants;
+#[path = "first_batch/mayor.rs"]
+mod mayor;
+
 fn parse_hash(value: &str) -> [u8; 32] {
     assert_eq!(value.len(), 64);
     std::array::from_fn(|i| u8::from_str_radix(&value[2 * i..2 * i + 2], 16).unwrap())
@@ -71,6 +80,107 @@ fn image(path: &Path) -> image::RgbaImage {
     let pixels = image::open(path).unwrap().into_rgba8();
     assert_eq!(pixels.dimensions(), (1280, 720));
     pixels
+}
+
+#[test]
+#[ignore = "requires the expanded-map stall captures and national OCR"]
+fn live_expanded_map_stall() {
+    use sugar_core::{
+        FrameSnapshot, PageId,
+        round::RoundObservation,
+        route_map::{MapEvidence, MapTile, NodePosition, RouteNode},
+    };
+
+    let root = required_path("SUGAR_LIVE_MAP_STALL");
+    let mut observer = observer_with(hybrid_models()).with_route_survey();
+    let catalog = SettingsCatalog::new(observer.assets()).unwrap();
+    let settings = SugarSettings::decode_active(
+        &fs::read(required_path("SUGAR_LIVE_MAP_SETTINGS")).unwrap(),
+        &catalog,
+    )
+    .unwrap();
+    let compiled = settings.compile(&catalog, false).unwrap();
+    let mut round = Round::new(
+        compiled.engine,
+        compiled.round,
+        GoalLedger::new(compiled.goals),
+        0,
+    );
+    observer.prepare(&mut round.config);
+    round.config.entry.auto_character = None;
+    let mut compact = MapEvidence::default();
+    compact.upper = Some(true);
+    let start = NodePosition::new(3, 1).unwrap();
+    let exit = NodePosition::new(3, 2).unwrap();
+    compact.set_origin(start, Some(true));
+    compact.graph.set_link(start, exit, Some(true));
+    compact.graph.set_tile(
+        exit,
+        Some(MapTile {
+            kind: RouteNode::Battle,
+            reward: Default::default(),
+        }),
+    );
+    let mut origin = RoundObservation::default();
+    origin.route.map = Some(compact);
+    origin.route.survey_enabled = true;
+    origin.season.s1.preview_control = Some(true);
+    round.on_frame(100, FrameSnapshot::known(1, PageId::Route), &origin);
+    let step = round.on_frame(200, FrameSnapshot::known(2, PageId::Route), &origin);
+    let EngineStep::Act(action) = step.engine else {
+        panic!("expected the expanded route survey to open: {step:?}");
+    };
+    assert_eq!(action.action, ActionTag::Navigate);
+    round.control(
+        201,
+        EngineEvent::Delivery(action.attempt, DeliveryReport::Sent),
+    );
+    let mut continued = false;
+    let mut saw_weak_dialog = false;
+    for index in 0..6 {
+        let pixels =
+            RgbaFrame::new(image(&root.join(format!("live-{index}.png"))).into_raw()).unwrap();
+        for offset in 0..2 {
+            let seq = 3 + index * 2 + offset;
+            let seen = observer
+                .observe(&pixels, seq, &round.config, &round.goals)
+                .unwrap();
+            let raw = seen.diagnosis.frame;
+            let mut corrected = raw;
+            if raw.page == PageId::NetworkDialog {
+                saw_weak_dialog = true;
+                let mut dialog = seen.rules.clone();
+                dialog.dialog_ocr_lines = vec!["重新连接".into()];
+                assert!(!round.correct_survey_dialog(&mut corrected, &dialog));
+                let mut protected = raw;
+                protected.flags.crystal_spend = Some(sugar_core::CrystalSpend::ConfirmOnly);
+                assert!(!round.correct_survey_dialog(&mut protected, &seen.rules));
+                assert!(
+                    round.correct_survey_dialog(&mut corrected, &seen.rules),
+                    "captured expanded map {index}, OCR {:?}",
+                    seen.rules.dialog_ocr_lines,
+                );
+                assert_eq!(corrected.page, PageId::ExpandedMap);
+            }
+            let step = round.on_frame(seq * 500, raw, &seen.rules);
+            if let EngineStep::Act(action) = step.engine {
+                assert!(
+                    matches!(action.action, ActionTag::Scroll | ActionTag::Navigate),
+                    "{action:?}"
+                );
+                continued = true;
+                break;
+            }
+        }
+        if continued {
+            break;
+        }
+    }
+    assert!(
+        saw_weak_dialog,
+        "captures must reproduce the weak dialog reading"
+    );
+    assert!(continued, "expanded map should advance before the watchdog");
 }
 
 #[test]
@@ -556,7 +666,7 @@ fn r10_removal_digits_and_flash_corners_tolerate_local_offsets() {
 #[test]
 #[ignore = "requires local season details and bundled OCR"]
 fn z04_engine_observation_timeout_and_unread_deadline_respect_exclusions() {
-    use ActionTag::{RecoveryBack, SeasonEnter, SeasonObservation};
+    use ActionTag::{SeasonEnter, SeasonObservation};
     let root = required_path("SUGAR_S5_CHECK").join("s5");
     let source = image(&root.join("000059-p55.png"));
     let mut blocked = source.clone();
@@ -587,6 +697,7 @@ fn z04_engine_observation_timeout_and_unread_deadline_respect_exclusions() {
     ]
     .map(|im| RgbaFrame::new(im.into_raw()).unwrap());
     let mut observed = Vec::new();
+    let mut held = Vec::new();
     for case in [
         "sent", "unknown", "deadline", "back", "late", "unread", "changed", "clear", "not_sent",
         "good", "retry",
@@ -614,7 +725,12 @@ fn z04_engine_observation_timeout_and_unread_deadline_respect_exclusions() {
             let seen = obs
                 .observe(&frames[index], now / 250 + 1, &r.config, &r.goals)
                 .unwrap();
-            if let EngineStep::Act(a) = r.on_frame(now, seen.diagnosis.frame, &seen.rules).engine {
+            let step = r.on_frame(now, seen.diagnosis.frame, &seen.rules).engine;
+            if matches!(step, EngineStep::HoldForUser(_)) {
+                held.push(case);
+                break;
+            }
+            if let EngineStep::Act(a) = step {
                 observed.push((case, now, a.action));
                 if a.action != SeasonObservation || case == "late" || case == "retry" && now > 1250
                 {
@@ -635,24 +751,838 @@ fn z04_engine_observation_timeout_and_unread_deadline_respect_exclusions() {
         observed,
         [
             ("sent", 1250, SeasonObservation),
-            ("sent", 4500, RecoveryBack),
             ("unknown", 1250, SeasonObservation),
-            ("unknown", 4500, RecoveryBack),
-            ("deadline", 6750, RecoveryBack),
-            ("back", 6750, RecoveryBack),
             ("late", 6250, SeasonObservation),
-            ("unread", 6750, SeasonEnter),
             ("changed", 1250, SeasonObservation),
             ("changed", 3000, SeasonEnter),
             ("clear", 1250, SeasonEnter),
             ("not_sent", 1250, SeasonObservation),
-            ("not_sent", 7000, RecoveryBack),
             ("good", 1250, SeasonObservation),
             ("good", 2750, SeasonEnter),
             ("retry", 1250, SeasonObservation),
             ("retry", 2250, SeasonObservation),
         ]
     );
+    assert_eq!(
+        held,
+        ["sent", "unknown", "deadline", "back", "unread", "not_sent"]
+    );
+}
+
+#[test]
+#[ignore = "requires the local mainland season and codex fixtures"]
+fn y02_entry_affixes_are_compiled_and_enforced_for_both_chapters() {
+    use sugar_core::{InputCommand, LogicalPoint, PageId};
+
+    let mut observer = observer_with(hybrid_models());
+    for (case, zero, asset, required, excluded, expected, point) in [
+        (
+            "season required only",
+            false,
+            "回归样本/入口/赛季PT/season-difficulty-xi.png",
+            serde_json::json!({"elite":3}),
+            serde_json::json!({}),
+            ActionTag::SeasonEnter,
+            None,
+        ),
+        (
+            "season both pass",
+            false,
+            "回归样本/入口/赛季PT/season-difficulty-xi.png",
+            serde_json::json!({"elite":2,"armor":2}),
+            serde_json::json!({"anxiety":1}),
+            ActionTag::SeasonEnter,
+            None,
+        ),
+        (
+            "season too low",
+            false,
+            "回归样本/入口/赛季PT/season-difficulty-xi.png",
+            serde_json::json!({"elite":4}),
+            serde_json::json!({}),
+            ActionTag::SeasonObservation,
+            None,
+        ),
+        (
+            "existing codex passes",
+            true,
+            "回归样本/入口/法典槽位/codex-slot-1-1.png",
+            serde_json::json!({"decay":3}),
+            serde_json::json!({"elite":2}),
+            ActionTag::CodexEnter,
+            Some(LogicalPoint::new(1050, 649)),
+        ),
+        (
+            "existing codex missing requirement",
+            true,
+            "回归样本/入口/法典槽位/codex-slot-1-1.png",
+            serde_json::json!({"elite":2}),
+            serde_json::json!({}),
+            ActionTag::CodexReplace,
+            Some(LogicalPoint::new(1238, 109)),
+        ),
+    ] {
+        let compiled = compile(&mut observer, |v| {
+            v["values"]["c22"] = u8::from(zero).into();
+            v["values"]["c23"] = if zero { 3 } else { 0 }.into();
+            v["modeChoices"][usize::from(zero)] = v["values"]["c23"].clone();
+            v["values"]["c40"] = if zero { 10 } else { 0 }.into();
+            let prefix = if zero { "codex" } else { "season" };
+            v["runOptions"][format!("{prefix}AffixRequirements")] = required;
+            v["runOptions"][format!("{prefix}AffixExclusions")] = excluded;
+        });
+        let mut round = Round::new(
+            compiled.engine,
+            compiled.round,
+            GoalLedger::new(compiled.goals),
+            0,
+        );
+        let frame = RgbaFrame::new(fixture(asset).into_raw()).unwrap();
+        let seen = observer
+            .observe(&frame, 1, &round.config, &round.goals)
+            .unwrap();
+        assert_eq!(
+            seen.diagnosis.frame.page,
+            if zero {
+                PageId::CodexSlot
+            } else {
+                PageId::SeasonList
+            }
+        );
+        let affixes = if zero {
+            &seen.rules.codex.slot_affixes
+        } else {
+            &seen.rules.codex.season_affixes
+        };
+        assert!(
+            affixes
+                .as_ref()
+                .is_some_and(|affixes| !affixes.visible.is_empty()),
+            "{case}: {affixes:?}"
+        );
+        let mut action = None;
+        for seq in 1..=28 {
+            let mut snapshot = seen.diagnosis.frame;
+            snapshot.sequence = seq;
+            if let EngineStep::Act(intent) = round.on_frame(seq * 250, snapshot, &seen.rules).engine
+            {
+                action = Some(intent);
+                break;
+            }
+        }
+        let intent = action.unwrap_or_else(|| panic!("{case} did not advance: {affixes:?}"));
+        assert_eq!(intent.action, expected, "{case} {affixes:?}");
+        if let Some(point) = point {
+            assert_eq!(intent.input, InputCommand::Tap(point), "{case}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires mainland season, slot, paid and free codex screenshots"]
+fn y05_entry_minimum_reads_each_real_pt_amount_and_enforces_the_threshold() {
+    use sugar_core::{InputCommand, LogicalPoint, PageId, codex_entry::StorageClass};
+    let mut observer = observer_with(hybrid_models());
+    let paid = image(&required_path("SUGAR_PT_PAID_FRAME"));
+    let free = image(&required_path("SUGAR_PT_FREE_FRAME"));
+    let god = image(&required_path("SUGAR_PT_GOD_FRAME"));
+    let season = fixture("回归样本/入口/赛季PT/season-difficulty-xi.png");
+    let season_high = fixture("回归样本/入口/赛季PT/season-difficulty.png");
+    let slot = fixture("回归样本/入口/法典槽位/codex-slot-1-1.png");
+    let mut unread = season.clone();
+    for y in 276..301 {
+        for x in 1054..1114 {
+            unread.put_pixel(x, y, *season.get_pixel(1120, y));
+        }
+    }
+    for (name, page, pixels, minimum, expected_pt, pick) in [
+        (
+            "season equality",
+            PageId::SeasonList,
+            season.clone(),
+            150,
+            [Some(150), None, None],
+            Some((ActionTag::SeasonEnter, None)),
+        ),
+        (
+            "season below",
+            PageId::SeasonList,
+            season,
+            160,
+            [Some(150), None, None],
+            Some((ActionTag::SeasonObservation, None)),
+        ),
+        (
+            "season above",
+            PageId::SeasonList,
+            season_high,
+            150,
+            [Some(170), None, None],
+            Some((ActionTag::SeasonEnter, None)),
+        ),
+        (
+            "unread season PT",
+            PageId::SeasonList,
+            unread,
+            150,
+            [None; 3],
+            None,
+        ),
+        (
+            "saved exact",
+            PageId::CodexSlot,
+            slot.clone(),
+            130,
+            [Some(130), None, None],
+            Some((ActionTag::CodexEnter, None)),
+        ),
+        (
+            "saved too low",
+            PageId::CodexSlot,
+            slot,
+            140,
+            [Some(130), None, None],
+            Some((ActionTag::CodexReplace, None)),
+        ),
+        (
+            "paid exact",
+            PageId::CodexChoice,
+            paid.clone(),
+            170,
+            [Some(160), Some(150), Some(170)],
+            Some((ActionTag::CodexRewardSelect, Some([1038, 536]))),
+        ),
+        (
+            "paid first sufficient",
+            PageId::CodexChoice,
+            paid.clone(),
+            150,
+            [Some(160), Some(150), Some(170)],
+            Some((ActionTag::CodexRewardSelect, Some([638, 536]))),
+        ),
+        (
+            "wrong synthesis map",
+            PageId::CodexChoice,
+            paid,
+            150,
+            [Some(160), Some(150), Some(170)],
+            Some((ActionTag::RecoveryBack, None)),
+        ),
+        (
+            "free exact",
+            PageId::CodexReward,
+            free,
+            160,
+            [Some(140), Some(160), Some(150)],
+            Some((ActionTag::CodexRewardSelect, Some([638, 209]))),
+        ),
+        (
+            "god is never substituted",
+            PageId::CodexChoice,
+            god,
+            150,
+            [Some(160), Some(150), None],
+            Some((ActionTag::CodexRewardSelect, Some([638, 536]))),
+        ),
+    ] {
+        observer.clear();
+        let zero = page != PageId::SeasonList;
+        let compiled = compile(&mut observer, |v| {
+            v["values"]["c22"] = u8::from(zero).into();
+            v["values"]["c23"] = if zero { 3 } else { 0 }.into();
+            v["modeChoices"][usize::from(zero)] = v["values"]["c23"].clone();
+            v["values"]["c40"] = if name == "wrong synthesis map" {
+                8
+            } else if zero {
+                10
+            } else {
+                0
+            }
+            .into();
+            v["runOptions"][if zero {
+                "codexEntryMinimumPt"
+            } else {
+                "seasonEntryMinimumPt"
+            }] = minimum.into();
+        });
+        let mut round = Round::new(
+            compiled.engine,
+            compiled.round,
+            GoalLedger::new(compiled.goals),
+            0,
+        );
+        let frame = RgbaFrame::new(pixels.into_raw()).unwrap();
+        let seen = observer
+            .observe(&frame, 1, &round.config, &round.goals)
+            .unwrap();
+        assert_eq!(seen.diagnosis.frame.page, page, "{name}");
+        let codex = &seen.rules.codex;
+        let actual_pt = match page {
+            PageId::SeasonList => [codex.season_pt, None, None],
+            PageId::CodexSlot => [codex.slot_pt, None, None],
+            _ => std::array::from_fn(|index| codex.candidates[index].pt),
+        };
+        assert_eq!(actual_pt, expected_pt, "{name}");
+        if name == "god is never substituted" {
+            assert_eq!(codex.candidates[2].storage, StorageClass::GodNoStorage);
+        }
+        let mut action = None;
+        for seq in 1..=30 {
+            let mut snapshot = seen.diagnosis.frame;
+            snapshot.sequence = seq;
+            if let EngineStep::Act(intent) = round.on_frame(seq * 250, snapshot, &seen.rules).engine
+            {
+                action = Some(intent);
+                break;
+            }
+        }
+        assert_eq!(
+            action.as_ref().map(|intent| intent.action),
+            pick.map(|(tag, _)| tag),
+            "{name}"
+        );
+        if let Some(point) = pick.and_then(|(_, point)| point) {
+            assert_eq!(
+                action.unwrap().input,
+                InputCommand::Tap(LogicalPoint(point)),
+                "{name}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires the mainland codex slot captures from the second-batch review"]
+fn y02_y05_existing_slot_reads_both_detail_layouts() {
+    use sugar_core::codex_affixes::AffixFamily::{Armor, Decay, Elite, Tyrant};
+    let mut observer = observer_with(hybrid_models());
+    let workspace = required_path("SUGAR_REVIEW_ROOT");
+    let codex = "素材库/原图/入口/裁决之沼/";
+    let low = fixture("回归样本/入口/法典槽位/codex-slot-1-1.png");
+    let cases = [
+        (
+            "130 PT accepted",
+            low.clone(),
+            130,
+            serde_json::json!({}),
+            serde_json::json!({}),
+            130,
+            Some(ActionTag::CodexEnter),
+        ),
+        (
+            "130 PT below threshold",
+            low,
+            140,
+            serde_json::json!({}),
+            serde_json::json!({}),
+            130,
+            Some(ActionTag::CodexReplace),
+        ),
+        (
+            "plain live, require elite",
+            image(&workspace.join("target/v0219/live/zero/000001-p14.png")),
+            0,
+            serde_json::json!({"elite":3}),
+            serde_json::json!({}),
+            150,
+            Some(ActionTag::CodexEnter),
+        ),
+        (
+            "plain live, exclude elite",
+            image(&workspace.join("target/v0219/live/zero/000001-p14.png")),
+            0,
+            serde_json::json!({}),
+            serde_json::json!({"elite":3}),
+            150,
+            Some(ActionTag::CodexReplace),
+        ),
+        (
+            "plain fixture, PT only",
+            fixture("回归样本/入口/法典槽位/codex-slot-2-2.png"),
+            150,
+            serde_json::json!({}),
+            serde_json::json!({}),
+            150,
+            Some(ActionTag::CodexEnter),
+        ),
+        (
+            "plain live, all conditions",
+            image(&workspace.join("target/v0219/live/zero/000001-p14.png")),
+            150,
+            serde_json::json!({"elite":3}),
+            serde_json::json!({"decay":1}),
+            150,
+            Some(ActionTag::CodexEnter),
+        ),
+        (
+            "plain alternative, all conditions",
+            fixture(&format!(
+                "{codex}裁决之沼法典_无赛季属性_4724d82c3de264c7.png"
+            )),
+            160,
+            serde_json::json!({"decay":3}),
+            serde_json::json!({"elite":1}),
+            160,
+            Some(ActionTag::CodexEnter),
+        ),
+    ];
+    let mut results = Vec::new();
+    for (name, pixels, minimum, required, excluded, wanted_pt, expected) in cases {
+        observer.clear();
+        let compiled = compile(&mut observer, |v| {
+            v["values"]["c22"] = 1.into();
+            v["values"]["c23"] = 3.into();
+            v["modeChoices"][1] = 3.into();
+            v["values"]["c40"] = 10.into();
+            v["runOptions"]["codexEntryMinimumPt"] = minimum.into();
+            v["runOptions"]["codexAffixRequirements"] = required;
+            v["runOptions"]["codexAffixExclusions"] = excluded;
+        });
+        let mut round = Round::new(
+            compiled.engine,
+            compiled.round,
+            GoalLedger::new(compiled.goals),
+            0,
+        );
+        let image = RgbaFrame::new(pixels.into_raw()).unwrap();
+        let seen = observer
+            .observe(&image, 1, &round.config, &round.goals)
+            .unwrap();
+        assert_eq!(seen.diagnosis.frame.page, sugar_core::PageId::CodexSlot);
+        let actual = (1..=34).find_map(|sequence| {
+            let mut frame = seen.diagnosis.frame;
+            frame.sequence = sequence;
+            match round.on_frame(sequence * 250, frame, &seen.rules).engine {
+                EngineStep::Act(action) => Some(action.action),
+                _ => None,
+            }
+        });
+        let slot = &seen.rules.codex;
+        eprintln!(
+            "{name}: PT {:?}, affixes {:?}, action {actual:?}",
+            slot.slot_pt, slot.slot_affixes
+        );
+        let affixes_ok = if name.starts_with("plain live") {
+            [(Elite, 3), (Tyrant, 4), (Armor, 2)]
+                .iter()
+                .all(|&(family, tier)| {
+                    slot.slot_affixes.as_ref().is_some_and(|read| {
+                        read.bottom_clear
+                            && read
+                                .visible
+                                .iter()
+                                .any(|tag| tag.family == family && tag.tier == tier)
+                    })
+                })
+        } else if name.contains("require") || name.contains("all conditions") {
+            slot.slot_affixes.as_ref().is_some_and(|read| {
+                read.visible
+                    .iter()
+                    .any(|tag| tag.family == Decay && tag.tier == 3)
+            })
+        } else {
+            true
+        };
+        results.push((
+            name,
+            actual == expected,
+            slot.slot_pt == (minimum != 0).then_some(wanted_pt),
+            affixes_ok,
+        ));
+    }
+    assert!(
+        results.iter().all(|row| row.1 && row.2 && row.3),
+        "{results:?}"
+    );
+}
+
+#[test]
+#[ignore = "requires the mainland S3 codex with a clipped final affix"]
+fn y02_visible_requirements_can_pass_a_clipped_unrelated_affix() {
+    let mut observer = observer_with(hybrid_models());
+    let pixels = fixture("素材库/原图/入口/裁决之沼/裁决之沼法典_S3_324f6575d2da07fb.png");
+    let screenshot = RgbaFrame::new(pixels.into_raw()).unwrap();
+    for (minimum, exclusions, expected) in [
+        (0, serde_json::json!({}), ActionTag::CodexEnter),
+        (140, serde_json::json!({}), ActionTag::CodexEnter),
+        (140, serde_json::json!({"elite":1}), ActionTag::Scroll),
+        (
+            140,
+            serde_json::json!({"disease":3}),
+            ActionTag::CodexReplace,
+        ),
+    ] {
+        let compiled = compile(&mut observer, |v| {
+            v["values"]["c22"] = 1.into();
+            v["values"]["c23"] = 3.into();
+            v["modeChoices"][1] = 3.into();
+            v["values"]["c40"] = 10.into();
+            v["runOptions"]["codexEntryMinimumPt"] = minimum.into();
+            v["runOptions"]["codexAffixRequirements"] = serde_json::json!({"decay":3});
+            v["runOptions"]["codexAffixExclusions"] = exclusions;
+        });
+        let mut round = Round::new(
+            compiled.engine,
+            compiled.round,
+            GoalLedger::new(compiled.goals),
+            0,
+        );
+        let seen = observer
+            .observe(&screenshot, 1, &round.config, &round.goals)
+            .unwrap();
+        let affixes = seen.rules.codex.slot_affixes.as_ref().unwrap();
+        assert!(!affixes.bottom_clear || affixes.unread_rows > 0);
+        let action = (1..=30).find_map(|sequence| {
+            let mut frame = seen.diagnosis.frame;
+            frame.sequence = sequence;
+            match round.on_frame(sequence * 250, frame, &seen.rules).engine {
+                EngineStep::Act(action) => Some(action.action),
+                _ => None,
+            }
+        });
+        assert_eq!(action, Some(expected), "{minimum} {affixes:?}");
+    }
+}
+
+#[test]
+#[ignore = "requires five mainland S5 detail frames from the second-batch review"]
+fn y05_s5_pt_at_the_bottom_of_the_saved_region() {
+    let root = required_path("SUGAR_REVIEW_ROOT").join("target/v0219/live/s5check/s5");
+    let hidden = required_path("SUGAR_REVIEW_HIDDEN_SEASON");
+    let mut observer = observer_with(hybrid_models());
+    let mut results = Vec::new();
+    for (file, value) in [
+        (root.join("000059-p55.png"), 170),
+        (root.join("008717-p55.png"), 170),
+        (hidden.join("s5-viii-decay3.png"), 160),
+        (hidden.join("s5-viii-rage2-careless.png"), 170),
+        (hidden.join("s5-viii-revenge2.png"), 140),
+    ] {
+        let image = RgbaFrame::new(image(&file).into_raw()).unwrap();
+        for minimum in [0, 150, 170] {
+            observer.clear();
+            let cfg = compile(&mut observer, |v| {
+                v["values"]["c22"] = 0.into();
+                v["seasonOptions"]["useCurrentDifficulty"] = true.into();
+                v["runOptions"]["seasonEntryMinimumPt"] = minimum.into();
+            });
+            let mut round = Round::new(cfg.engine, cfg.round, GoalLedger::new(cfg.goals), 0);
+            let seen = observer
+                .observe(&image, 1, &round.config, &round.goals)
+                .unwrap();
+            let actual = (1..=34).find_map(|sequence| {
+                let mut frame = seen.diagnosis.frame;
+                frame.sequence = sequence;
+                match round.on_frame(sequence * 250, frame, &seen.rules).engine {
+                    EngineStep::Act(action) => Some(action.action),
+                    _ => None,
+                }
+            });
+            let expect = if value >= minimum {
+                ActionTag::SeasonEnter
+            } else {
+                ActionTag::SeasonObservation
+            };
+            eprintln!(
+                "{:?} minimum {minimum}: {:?}, {actual:?}",
+                file.file_name().unwrap(),
+                seen.rules.codex.season_pt
+            );
+            results.push((
+                file.clone(),
+                minimum,
+                seen.rules.codex.season_pt == (minimum != 0).then_some(value)
+                    && actual == Some(expect),
+            ));
+        }
+    }
+    assert!(results.iter().all(|row| row.2), "{results:?}");
+}
+
+#[test]
+#[ignore = "requires real S3 and S4 free codex rewards from the second-batch review"]
+fn y05_free_codex_can_be_claimed_without_meeting_next_entry_conditions() {
+    use sugar_core::{InputCommand, LogicalPoint, PageId};
+    let repo = required_path("SUGAR_REVIEW_ROOT");
+    let s3 = repo.join("target/v0219/live/s3check/s3");
+    let s4 = repo.join("target/v0220/s4");
+    let selected_middle =
+        RgbaFrame::new(image(&s3.join("010616-CodexFreeClaim.png")).into_raw()).unwrap();
+    let mut observer = observer_with(hybrid_models());
+    let mut outcomes = Vec::new();
+    for (file, minimum, exclude_disease, x, selected) in [
+        (
+            s3.join("010600-p69.png"),
+            170,
+            false,
+            638,
+            Some(&selected_middle),
+        ),
+        (
+            s3.join("010612-CodexRewardSelect.png"),
+            170,
+            false,
+            638,
+            Some(&selected_middle),
+        ),
+        (
+            s3.join("010600-p69.png"),
+            140,
+            true,
+            638,
+            Some(&selected_middle),
+        ),
+        (s3.join("010600-p69.png"), 160, false, 1038, None),
+        (s4.join("010186-p69.png"), 170, false, 638, None),
+    ] {
+        observer.clear();
+        let frame = RgbaFrame::new(image(&file).into_raw()).unwrap();
+        let cfg = compile(&mut observer, |v| {
+            v["values"]["c22"] = 1.into();
+            v["values"]["c23"] = 3.into();
+            v["modeChoices"][1] = 3.into();
+            v["values"]["c40"] = 10.into();
+            v["runOptions"]["codexEntryMinimumPt"] = minimum.into();
+            if exclude_disease {
+                v["runOptions"]["codexAffixExclusions"] = serde_json::json!({"disease":1});
+            }
+        });
+        let mut round = Round::new(cfg.engine, cfg.round, GoalLedger::new(cfg.goals), 0);
+        let mut seen = observer
+            .observe(&frame, 1, &round.config, &round.goals)
+            .unwrap();
+        let mut actions = Vec::new();
+        let mut stopped = None;
+        for seq in 1..=48 {
+            let now = seq * 250;
+            seen.diagnosis.frame.sequence = seq;
+            assert_eq!(seen.diagnosis.frame.page, PageId::CodexReward);
+            match round
+                .on_frame(now, seen.diagnosis.frame, &seen.rules)
+                .engine
+            {
+                EngineStep::Act(action) => {
+                    actions.push((action.action, action.input.clone()));
+                    round.control(
+                        now + 1,
+                        EngineEvent::Delivery(action.attempt, DeliveryReport::Sent),
+                    );
+                    if action.action == ActionTag::CodexFreeClaim {
+                        break;
+                    }
+                    if let Some(selected) = selected {
+                        seen = observer
+                            .observe(selected, seq + 1, &round.config, &round.goals)
+                            .unwrap();
+                        assert_eq!(seen.rules.codex.candidates[1].highlighted, Some(true));
+                    } else {
+                        let index = usize::from((x - 238) / 400);
+                        seen.rules.codex.candidates[index].highlighted = Some(true);
+                    }
+                }
+                EngineStep::HoldForUser(reason) => {
+                    stopped = Some((now, reason));
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let expected = [
+            (
+                ActionTag::CodexRewardSelect,
+                InputCommand::Tap(LogicalPoint::new(x, 209)),
+            ),
+            (
+                ActionTag::CodexFreeClaim,
+                InputCommand::Tap(LogicalPoint::new(1120, 665)),
+            ),
+        ];
+        eprintln!(
+            "{:?}, PT {minimum}, exclude disease {exclude_disease}: {actions:?}, {stopped:?}",
+            file.file_name().unwrap()
+        );
+        let max_selects = if file.ends_with("010612-CodexRewardSelect.png") {
+            2
+        } else {
+            1
+        };
+        let correct = actions.split_last().is_some_and(|(claim, selections)| {
+            *claim == expected[1]
+                && (1..=max_selects).contains(&selections.len())
+                && selections.iter().all(|select| *select == expected[0])
+        });
+        outcomes.push((file, minimum, exclude_disease, stopped.is_none() && correct));
+    }
+    assert!(outcomes.iter().all(|row| row.3), "{outcomes:?}");
+}
+
+#[test]
+#[ignore = "requires historical zero-system S3/S4 reward, slot and synthesis captures"]
+fn y05_zero_reward_settles_before_preparing_the_next_codex() {
+    use ActionTag::*;
+    use sugar_core::{entry::EntryStop, rules_common::StorageResult};
+    let root = required_path("SUGAR_REVIEW_ROOT").join("target/v0219/live");
+    let mut observer = observer_with(hybrid_models());
+    let mut failures = Vec::new();
+    for (season, map, threshold, files) in [
+        (
+            3,
+            4,
+            170,
+            [
+                "010600-p69",
+                "010616-CodexFreeClaim",
+                "010624-CodexOpen",
+                "010628-p14",
+                "000099-CodexSynthesis",
+                "010644-p15",
+            ],
+        ),
+        (
+            4,
+            9,
+            160,
+            [
+                "013137-p69",
+                "013154-CodexFreeClaim",
+                "013162-CodexOpen",
+                "013165-p14",
+                "000111-CodexSynthesis",
+                "013181-p15",
+            ],
+        ),
+    ] {
+        let dir = root.join(format!("s{season}check/s{season}"));
+        let frames = files.map(|file| {
+            RgbaFrame::new(image(&dir.join(format!("{file}.png"))).into_raw()).unwrap()
+        });
+        for (limit, saves, minimum) in [
+            (1, false, threshold),
+            (1, true, threshold),
+            (2, false, threshold),
+            (2, true, threshold),
+            (1, false, 130),
+            (2, false, 130),
+        ] {
+            observer.clear();
+            let mut cfg = compile(&mut observer, |v| {
+                v["values"]["c22"] = 1.into();
+                v["values"]["c23"] = 3.into();
+                v["modeChoices"][1] = 3.into();
+                v["values"]["c40"] = map.into();
+                v["values"]["c42"] = season.into();
+                v["runOptions"]["codexEntryMinimumPt"] = minimum.into();
+            });
+            let entry = &mut cfg.round.entry;
+            entry.track_full_flow = true;
+            entry.qualified_saves = if saves { limit } else { 0 };
+            entry.complete_rounds = if saves { 0 } else { limit };
+            let mut round = Round::new(cfg.engine, cfg.round, GoalLedger::new(cfg.goals), 0);
+            round.entry.begin_new_run(1);
+            let flow = &mut round.common.flow;
+            flow.boss = true;
+            flow.cleared = true;
+            flow.result = true;
+            flow.storage_offered = true;
+            flow.storage_completed = true;
+            flow.storage_confirmed = true;
+            flow.storage_result = Some(StorageResult::Qualified);
+            let mut index = 0;
+            let mut actions = Vec::new();
+            let mut hold = None;
+            let mut settled_before_open = false;
+            let mut receipts = 0;
+            let mut sequence = 1..=80;
+            for seq in sequence.by_ref() {
+                let now = seq * 250;
+                let seen = observer
+                    .observe(&frames[index], seq, &round.config, &round.goals)
+                    .unwrap();
+                match round
+                    .on_frame(now, seen.diagnosis.frame, &seen.rules)
+                    .engine
+                {
+                    EngineStep::Act(intent) => {
+                        actions.push(intent.action);
+                        round.control(
+                            now + 1,
+                            EngineEvent::Delivery(intent.attempt, DeliveryReport::Sent),
+                        );
+                        index = match intent.action {
+                            CodexRewardSelect => 1,
+                            CodexFreeClaim => 2,
+                            CodexOpen => {
+                                settled_before_open = round.entry.completed_rounds() == 1
+                                    && round.qualified_saves() == 1;
+                                3
+                            }
+                            CodexReplace => 4,
+                            CodexEnter => 5,
+                            _ => break,
+                        };
+                    }
+                    EngineStep::HoldForUser(reason) => {
+                        hold = Some(reason);
+                        break;
+                    }
+                    EngineStep::Collected(receipt) => {
+                        assert_eq!(receipt.action, CodexFreeClaim);
+                        receipts += 1;
+                    }
+                    EngineStep::Wait(_) => {}
+                    step => panic!("{step:?}"),
+                }
+                if receipts == 0 {
+                    assert_eq!(round.entry.settlement(), None);
+                }
+            }
+            assert_eq!(receipts, 1);
+            if limit == 1 || actions.last() == Some(&TeamEnter) {
+                // Repeated return and formation frames must not spend or count again.
+                for (seq, i) in sequence.zip(if limit == 1 { [2, 2, 5, 5] } else { [5; 4] }) {
+                    let seen = observer
+                        .observe(&frames[i], seq, &round.config, &round.goals)
+                        .unwrap();
+                    let step = round.on_frame(seq * 250, seen.diagnosis.frame, &seen.rules);
+                    assert!(matches!(
+                        step.engine,
+                        EngineStep::Wait(_) | EngineStep::HoldForUser(PauseReason::RunComplete)
+                    ));
+                }
+            }
+            let mut expected = vec![CodexRewardSelect, CodexFreeClaim];
+            if limit == 2 {
+                expected.push(CodexOpen);
+                if minimum == threshold {
+                    expected.extend([CodexReplace, CodexSynthesis]);
+                } else {
+                    expected.extend([CodexEnter, TeamEnter]);
+                }
+            }
+            let stop = (limit == 1).then_some(if saves {
+                EntryStop::QualifiedSaves(1)
+            } else {
+                EntryStop::Consecutive(1)
+            });
+            let counts = (
+                round.entry.completed_rounds(),
+                round.entry.consecutive_rounds(),
+                round.qualified_saves(),
+            );
+            eprintln!(
+                "S{season} PT {minimum} saves={saves} limit={limit}: {actions:?} {hold:?} {counts:?}"
+            );
+            if actions != expected
+                || counts != (1, 1, 1)
+                || round.entry.stop != stop
+                || hold != stop.map(|_| PauseReason::RunComplete)
+                || (limit == 2 && !settled_before_open)
+            {
+                failures.push((season, minimum, saves, limit));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
 }
 
 #[test]
@@ -1475,13 +2405,12 @@ fn f041_completed_cultivation_save_pauses_before_gold_treatment() {
 }
 
 #[test]
-#[ignore = "requires local three-slot capture, active settings and hybrid OCR"]
-fn e06_cold_start_keeps_the_configured_actor_and_only_deletes_other_slots() {
-    use sugar_core::InputCommand;
+#[ignore = "requires local three-slot capture and hybrid OCR"]
+fn e06_cold_start_disassembles_current_settlement_without_claiming_a_save() {
     let mut observer = observer_with(hybrid_models());
     let compiled = compile(&mut observer, |settings| {
-        *settings = serde_json::from_slice(&fs::read(required_path("SUGAR_E06_SETTINGS")).unwrap())
-            .unwrap();
+        settings["runOptions"]["autoCharacter"] = "海德玛丽".into();
+        settings["runOptions"]["formationSlot"] = "middle".into();
     });
     let mut round = Round::new(
         compiled.engine,
@@ -1496,8 +2425,7 @@ fn e06_cold_start_keeps_the_configured_actor_and_only_deletes_other_slots() {
         .unwrap();
     assert_eq!(seen.diagnosis.frame.page, sugar_core::PageId::StorageList);
     assert_eq!(seen.rules.common.storage.removable, [Some(true); 3]);
-    let cultivation = usize::from(seen.rules.common.storage.cultivation_slot);
-    let first = play(
+    let deletion = play(
         &mut observer,
         &mut round,
         pixels,
@@ -1506,12 +2434,12 @@ fn e06_cold_start_keeps_the_configured_actor_and_only_deletes_other_slots() {
         ActionTag::StorageDelete,
     );
     assert_eq!(
-        first.input,
-        InputCommand::Tap(
-            seen.rules.common.storage.delete_points[usize::from(cultivation == 0)].unwrap()
-        )
+        deletion.input,
+        sugar_core::InputCommand::Tap(sugar_core::LogicalPoint::new(427, 583))
     );
+    assert_eq!(round.common.storage_disposition(), None);
     assert_eq!(round.qualified_saves(), 0);
+    assert_eq!(round.entry.completed_rounds(), 0);
 }
 
 #[test]
@@ -1642,7 +2570,7 @@ fn e06_recheck_after_decomposition_uses_the_remaining_slot_only() {
 
 #[test]
 #[ignore = "requires the local S5 warehouse screenshot, runtime bundle and OCR"]
-fn s5_warehouse_after_a_cold_start_does_not_delete_the_cultivation_slot() {
+fn s5_warehouse_after_a_cold_start_disassembles_the_only_removable_slot() {
     let mut observer = observer_with(hybrid_models());
     let compiled = compile(&mut observer, |settings| {
         settings["values"]["c2"] = 1.into();
@@ -1670,10 +2598,82 @@ fn s5_warehouse_after_a_cold_start_does_not_delete_the_cultivation_slot() {
         pixels,
         &mut 1,
         0,
-        ActionTag::StorageContinue,
+        ActionTag::StorageDelete,
+    );
+    assert_eq!(
+        next.input,
+        sugar_core::InputCommand::Tap(sugar_core::LogicalPoint::new(834, 583))
     );
     assert!(next.transaction.is_none());
     assert_eq!(round.entry.consecutive_rounds(), 0);
+}
+
+#[test]
+#[ignore = "requires photographed CN elf event stages, runtime bundle and OCR"]
+fn cn_elf_event_binds_current_conditional_slots() {
+    let mut observer = observer_with(hybrid_models());
+    for (sample, expected_choice, x) in [
+        ("SUGAR_EV_ELF_INITIAL", "uk_905_s02_02a_s1", 305),
+        ("SUGAR_EV_ELF_MIDDLE", "uk_905_s02_02a_s2", 305),
+        ("SUGAR_EV_ELF_LATER", "uk_905_s02_02a_s3", 305),
+        ("SUGAR_EV_ELF_LAST", "uk_905_s02_02a_s4", 472),
+    ] {
+        let mut compiled = compile(&mut observer, |_| {});
+        compiled.round.routes.event.enabled = true;
+        let stage = "uk_905_s02_02a";
+        compiled
+            .round
+            .routes
+            .event
+            .preferred
+            .insert(stage.into(), vec![expected_choice.into()]);
+        let mut round = Round::new(
+            compiled.engine,
+            compiled.round,
+            GoalLedger::new(compiled.goals),
+            0,
+        );
+        let pixels = image(&required_path(sample));
+        let frame = RgbaFrame::new(pixels.clone().into_raw()).unwrap();
+        let seen = observer
+            .observe(&frame, 1, &round.config, &round.goals)
+            .unwrap();
+        let event = &seen.rules.route.event;
+        println!(
+            "{sample}: stage={:?} folded={} variant={} review={:?}",
+            event.stage, event.title_folded, event.option_variant, event.text_review
+        );
+        assert_eq!(event.stage.as_ref().map(|id| id.as_str()), Some(stage));
+        assert_eq!(event.options[0].key.as_str(), expected_choice);
+        assert!(!event.option_variant);
+        assert_eq!(event.text_review.as_ref().unwrap().issue, None);
+        let mut sequence = 1;
+        let start = if event.title_folded {
+            play(
+                &mut observer,
+                &mut round,
+                pixels.clone(),
+                &mut sequence,
+                0,
+                ActionTag::EventTitleReveal,
+            );
+            800
+        } else {
+            0
+        };
+        let choice = play(
+            &mut observer,
+            &mut round,
+            pixels,
+            &mut sequence,
+            start,
+            ActionTag::EventChoice,
+        );
+        assert_eq!(
+            choice.input,
+            sugar_core::InputCommand::Tap(sugar_core::LogicalPoint::new(x, 575))
+        );
+    }
 }
 
 #[test]
@@ -1695,6 +2695,7 @@ fn s5_ship_followup_binds_the_current_option_wording() {
     );
     assert_eq!(event.stage.as_ref().unwrap().as_str(), "uk_404_s01_02b-1");
     assert_eq!(event.options[1].key.as_str(), "uk_404_s01_02b-1_s2");
+    assert!(!event.option_variant);
     assert!(matches!(
         event.options[1].label.as_deref(),
         Some("祈愿平安" | "祝贺平安")
@@ -1725,6 +2726,67 @@ fn s5_ship_followup_binds_the_current_option_wording() {
         ActionTag::EventChoice,
     );
     assert!(choice.transaction.is_none());
+}
+
+#[test]
+#[ignore = "requires a photographed copy receipt from a CN run"]
+fn copied_card_receipt_counts_with_no_copy_quota() {
+    use sugar_core::{FrameSnapshot, PageId, round::RoundObservation};
+
+    let inputs = required_path("SUGAR_AUDIT_COPY_REPLAY");
+    let mut observer = observer_with(hybrid_models());
+    let compiled = compile(&mut observer, |settings| {
+        settings["runOptions"]["eventCopyGoal"] = 0.into();
+    });
+    let mut round = Round::new(
+        compiled.engine,
+        compiled.round,
+        GoalLedger::new(compiled.goals),
+        0,
+    );
+    let mut view = RoundObservation::default();
+    view.cards.recommendations[0] = Some(true);
+    let mut seq = 0;
+    let mut copied = false;
+    for now in (0..5000).step_by(250) {
+        seq += 1;
+        let frame = FrameSnapshot {
+            subtype: Some(1),
+            ..FrameSnapshot::known(seq, PageId::CopyList)
+        };
+        if let EngineStep::Act(intent) = round.on_frame(now, frame, &view).engine {
+            assert_eq!(intent.action, ActionTag::EventCopyReceipt);
+            round.control(
+                now,
+                EngineEvent::Delivery(intent.attempt, DeliveryReport::Sent),
+            );
+            copied = true;
+            break;
+        }
+    }
+    assert!(copied);
+    assert_eq!(round.goals.confirmed_card_operations().copy, 0);
+
+    for (at, name, confirmed) in [
+        (2500, "003918-p8.png", false),
+        (2750, "003961-p8.png", true),
+        (3000, "003967-p8.png", true),
+        (3250, "003967-p8.png", true),
+    ] {
+        let receipt = RgbaFrame::new(image(&inputs.join(name)).into_raw()).unwrap();
+        seq += 1;
+        let seen = observer
+            .observe(&receipt, seq, &round.config, &round.goals)
+            .unwrap();
+        assert_eq!(seen.diagnosis.frame.page, PageId::Notice);
+        assert_eq!(
+            seen.rules.cards.readback.confirmed_copy, confirmed,
+            "{name}"
+        );
+        round.on_frame(at, seen.diagnosis.frame, &seen.rules);
+    }
+    assert_eq!(round.goals.confirmed_card_operations().copy, 1);
+    assert_eq!(round.goals.quota_remaining().copy, 0);
 }
 
 #[test]
@@ -1776,7 +2838,7 @@ fn copy_limit_confirms_only_the_pending_copy_from_the_real_prompt() {
     send_from_list(&mut round, 0, &options, ActionTag::PresetListSelect);
     options.cards.confirm_ready = Some(true);
     options.cards.deck.as_mut().unwrap().presets[0].selected = Some(true);
-    send_from_list(&mut round, 5200, &options, ActionTag::CopyPresetConfirm);
+    send_from_list(&mut round, 5200, &options, ActionTag::EventCopyReceipt);
     let modal = image(&required_path("SUGAR_AUDIT_S5_COPY_LIMIT"));
     let confirm = play(
         &mut observer,
@@ -2615,6 +3677,149 @@ fn flash_right_pin_wins_during_the_gold_sweep() {
         chosen,
         Some(sugar_core::InputCommand::Tap([969, 333].into()))
     );
+}
+
+#[test]
+#[ignore = "requires the local R12 blank flash captures and runtime assets"]
+fn r12_blank_flash_keeps_the_selected_slot_and_exits_after_feedback() {
+    use sugar_core::{InputCommand, LogicalPoint, PageId, Watchdog};
+
+    let mut observer = observer_with(hybrid_models());
+    let captures = fs::read_to_string(required_path("SUGAR_R12_BLANK_FRAMES")).unwrap();
+    let blanks: Vec<_> = captures
+        .lines()
+        .map(|path| RgbaFrame::new(image(Path::new(path)).into_raw()).unwrap())
+        .collect();
+    assert_eq!(blanks.len(), 13);
+    let player_timings: Vec<Vec<u64>> =
+        serde_json::from_slice(&fs::read(required_path("SUGAR_R12_PLAYER_TIMINGS")).unwrap())
+            .unwrap();
+    let pin_path = required_path("SUGAR_R12_PINNED_FRAME");
+    let pinned = [
+        pin_path.clone(),
+        pin_path.with_file_name("006650-FlashEffectChoose.png"),
+    ]
+    .map(|path| RgbaFrame::new(image(&path).into_raw()).unwrap());
+    let mut compiled = compile(&mut observer, |_| {});
+    compiled.engine.watchdog = Watchdog::Recover;
+    compiled.round.cards.enabled = true;
+    let goals = GoalLedger::new(compiled.goals);
+    let mut replay = |name: &str,
+                      times: &[u64],
+                      first: (&RgbaFrame, bool),
+                      transition: Option<(u64, &RgbaFrame, bool)>,
+                      choices: &[(u64, u16)],
+                      exit_at: Option<u64>| {
+        let mut round = Round::new(compiled.engine, compiled.round.clone(), goals.clone(), 0);
+        let mut next = 0;
+        for (seq, &at) in times.iter().enumerate() {
+            let (pixels, blank) = transition
+                .filter(|&(start, ..)| at >= start)
+                .map_or(first, |(_, pixels, blank)| (pixels, blank));
+            let seen = observer
+                .observe(pixels, seq as u64 + 1, &round.config, &round.goals)
+                .unwrap();
+            assert_eq!(seen.diagnosis.frame.page, PageId::FlashEffect, "{name}");
+            let cards = &seen.rules.cards;
+            assert_eq!(cards.flash_blank_candidate, blank, "{name} at {at}");
+            match round.on_frame(at, seen.diagnosis.frame, &seen.rules).engine {
+                EngineStep::Act(action) if action.action == ActionTag::FlashEffectChoose => {
+                    let &(expected_at, x) = choices.get(next).expect(name);
+                    assert_eq!(at, expected_at, "{name}");
+                    assert_eq!(
+                        action.input,
+                        InputCommand::Tap(LogicalPoint::new(x, 333)),
+                        "{name}"
+                    );
+                    next += 1;
+                    round.control(
+                        at + 1,
+                        EngineEvent::Delivery(action.attempt, DeliveryReport::Sent),
+                    );
+                    if next == choices.len() && exit_at.is_none() {
+                        return;
+                    }
+                }
+                EngineStep::Act(action) => {
+                    assert_eq!(Some(at), exit_at, "{name}");
+                    assert_eq!(next, choices.len(), "{name}");
+                    if cards.skip_ready == Some(true) || cards.flash_right_skip_ready == Some(true)
+                    {
+                        assert_eq!(action.action, ActionTag::FlashEffectSkip, "{name}");
+                    } else {
+                        assert_eq!(action.action, ActionTag::RecoveryBack, "{name}");
+                        assert_eq!(action.input, InputCommand::Back, "{name}");
+                    }
+                    eprintln!("{name}: {at}ms {:?}", action.action);
+                    return;
+                }
+                EngineStep::Wait(_) => {}
+                other => panic!("{name} at {at}: {other:?}"),
+            }
+        }
+        panic!("{name}: replay ended with {next} choices, expected {choices:?}, exit {exit_at:?}");
+    };
+    let times: Vec<_> = (0..=14_000).step_by(500).collect();
+    for (index, blank) in blanks.iter().enumerate() {
+        replay(
+            &format!("blank/{index}"),
+            &times,
+            (blank, true),
+            None,
+            &[(8500, 646), (10_000, 646)],
+            Some(11_500),
+        );
+        for (pin_index, pin) in pinned.iter().enumerate() {
+            replay(
+                &format!("pin/{pin_index}/then-blank/{index}"),
+                &times,
+                (pin, false),
+                Some((1500, blank, true)),
+                &[(1000, 323), (2500, 323)],
+                Some(4000),
+            );
+        }
+    }
+    for (index, pin) in pinned.iter().enumerate() {
+        replay(
+            &format!("pin/{index}"),
+            &times,
+            (pin, false),
+            None,
+            &[(1000, 323)],
+            None,
+        );
+        for first_pin in [2500, 5500, 7000] {
+            replay(
+                &format!("pin/{index}/late/{first_pin}"),
+                &times,
+                (&blanks[1], true),
+                Some((first_pin, pin, false)),
+                &[(first_pin + 500, 323)],
+                None,
+            );
+        }
+    }
+    replay(
+        "restores-after-two-taps",
+        &times,
+        (&blanks[1], true),
+        Some((11_000, &pinned[0], false)),
+        &[(8500, 646), (10_000, 646), (12_000, 323)],
+        None,
+    );
+    // Logs have timing but no matching original frames. Reuse a known backdrop.
+    assert_eq!(player_timings.len(), 2);
+    for (times, first) in player_timings.iter().zip([8462, 8613]) {
+        replay(
+            &format!("player-timing/{first}"),
+            times,
+            (&blanks[1], true),
+            None,
+            &[(first, 646), (first + 1500, 646)],
+            Some(first + 3000),
+        );
+    }
 }
 
 #[test]
@@ -4600,6 +5805,40 @@ fn story_incident_continues_with_the_animated_arrow_but_not_when_covered() {
 }
 
 #[test]
+#[ignore = "requires the national clinic fee frame and local assets"]
+fn cold_clinic_fee_respects_the_gold_treatment_setting() {
+    use sugar_core::rules_common::ClinicMode;
+    let mut observer = observer_with(hybrid_models());
+    let fee = image(
+        &required_path("SUGAR_AUDIT_ASCRIPT_ROOT")
+            .join("assets/回归样本/金币治疗/费用确认/fee.png"),
+    );
+    for plan in ["S5-01", "S5-05"] {
+        let catalog = SettingsCatalog::new(observer.assets()).unwrap();
+        let settings = SugarSettings::defaults(&catalog)
+            .unwrap()
+            .recommended_build(&catalog, plan)
+            .unwrap();
+        let compiled = settings.compile(&catalog, false).unwrap();
+        for (mode, action, receipts) in [
+            (ClinicMode::Gold, ActionTag::ClinicConfirm, 1),
+            (ClinicMode::Disabled, ActionTag::ClinicCancel, 0),
+        ] {
+            let mut config = compiled.clone();
+            config.round.common.clinic = mode;
+            let mut round = Round::new(
+                config.engine,
+                config.round,
+                GoalLedger::new(config.goals),
+                0,
+            );
+            play(&mut observer, &mut round, fee.clone(), &mut 1, 0, action);
+            assert_eq!(round.engine.active_receipt_count(), receipts);
+        }
+    }
+}
+
+#[test]
 #[ignore = "requires the local clinic incident, CN reference frames, runtime and OCR"]
 fn clinic_incident_selected_patient_opens_treatment_then_verifies_the_fee() {
     use sugar_core::{InputCommand, LogicalPoint, PageId, rules_common::StorageDisposition};
@@ -4612,6 +5851,7 @@ fn clinic_incident_selected_patient_opens_treatment_then_verifies_the_fee() {
             GoalLedger::new(compiled.goals),
             0,
         );
+        round.entry.begin_new_run(0);
         round
             .common
             .restore_storage_disposition(StorageDisposition::Discard);
@@ -4765,7 +6005,10 @@ fn live_observer_round_equipment_incident() {
 #[test]
 #[ignore = "requires the local settings catalog"]
 fn zero_codex_slots_survive_legacy_import_ds1_and_season_switches() {
-    use sugar_core::{codex_entry::CodexSlot, entry::SeasonDifficulty};
+    use sugar_core::{
+        codex_entry::{CodexSlot, CodexTarget},
+        entry::SeasonDifficulty,
+    };
 
     let observer =
         LiveObserver::load_local(required_path("SUGAR_AUDIT_ASSETS"), Config::default(), None)
@@ -4794,7 +6037,13 @@ fn zero_codex_slots_survive_legacy_import_ds1_and_season_switches() {
             settings.compile(&catalog, false).unwrap().round.codex.slot,
             expected
         );
-        let code = SettingsProfile::new("零式", settings)
+        let mut retired: serde_json::Value =
+            serde_json::from_slice(&settings.encode_active().unwrap()).unwrap();
+        retired["runOptions"]["allowGodCodex"] = true.into();
+        retired["runOptions"]["allow_god_codex"] = true.into();
+        let migrated =
+            SugarSettings::decode_active(&serde_json::to_vec(&retired).unwrap(), &catalog).unwrap();
+        let code = SettingsProfile::new("零式", migrated)
             .unwrap()
             .export_ds1()
             .unwrap();
@@ -4816,10 +6065,22 @@ fn zero_codex_slots_survive_legacy_import_ds1_and_season_switches() {
                     assert_eq!(round.codex.slot, CodexSlot::Current);
                 } else {
                     assert_eq!(round.codex.slot, expected);
+                    assert_eq!(round.codex.target, CodexTarget::Unconfigured);
                 }
             }
         }
     }
+    record["values"]["c23"] = 0.into();
+    record["modeChoices"][1] = 0.into();
+    record["values"]["c40"] = 10.into();
+    let remembered = SugarSettings::decode_active(&serde_json::to_vec(&record).unwrap(), &catalog)
+        .unwrap()
+        .compile(&catalog, false)
+        .unwrap()
+        .round
+        .codex
+        .target;
+    assert!(matches!(remembered, CodexTarget::Remembered { .. }));
     record["values"]["c23"] = 4.into();
     record["modeChoices"][1] = "4".into();
     assert!(SugarSettings::decode_active(&serde_json::to_vec(&record).unwrap(), &catalog).is_err());
@@ -6765,12 +8026,26 @@ fn gallery_appraisal_replays_the_verified_fixed_choice_without_binding_a_reward_
         event.text_review
     );
     assert!(event.stage.is_none());
+    let mut seq = 1;
+    let start = if event.title_folded {
+        play(
+            &mut observer,
+            &mut round,
+            pixels.clone(),
+            &mut seq,
+            0,
+            ActionTag::EventTitleReveal,
+        );
+        800
+    } else {
+        0
+    };
     let choice = play(
         &mut observer,
         &mut round,
         pixels,
-        &mut 1,
-        0,
+        &mut seq,
+        start,
         ActionTag::EventChoice,
     );
     assert_eq!(choice.input, InputCommand::Tap(LogicalPoint::new(975, 575)));
@@ -6851,12 +8126,33 @@ fn gallery_appraisal_replays_selection_and_confirmation_on_the_same_board() {
         0,
     );
     let mut sequence = 0;
+    let first_frame = observer
+        .observe(
+            &RgbaFrame::new(unselected.clone().into_raw()).unwrap(),
+            1,
+            &round.config,
+            &round.goals,
+        )
+        .unwrap();
+    let start = if first_frame.rules.route.event.title_folded {
+        play(
+            &mut observer,
+            &mut round,
+            unselected.clone(),
+            &mut sequence,
+            0,
+            ActionTag::EventTitleReveal,
+        );
+        800
+    } else {
+        0
+    };
     let initial = play(
         &mut observer,
         &mut round,
         unselected,
         &mut sequence,
-        0,
+        start,
         ActionTag::EventChoice,
     );
     assert_eq!(
@@ -6882,7 +8178,7 @@ fn gallery_appraisal_replays_selection_and_confirmation_on_the_same_board() {
         &mut round,
         right,
         &mut sequence,
-        1_000,
+        start + 1_000,
         ActionTag::EventConfirm,
     );
     assert_eq!(

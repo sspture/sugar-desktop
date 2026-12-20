@@ -112,6 +112,15 @@ pub struct RoundConfig {
 }
 
 impl RoundConfig {
+    fn apply_cultivation(&mut self, goals: &mut GoalLedger, actor: crate::GoalActor) {
+        goals.set_actor(actor);
+        self.cards.actor = Some(actor);
+        self.equipment.actor = actor;
+        self.recipient.actor = actor;
+        self.power.actor = Some(actor);
+        self.season.s4.actor = Some(actor);
+    }
+
     pub fn run_element(&self) -> Option<u8> {
         self.entered_codex
             .and_then(|actual| actual.element)
@@ -133,6 +142,14 @@ impl RoundConfig {
                 .map(|map| map.name.as_str()),
             None => self.neutral_event_map.as_deref(),
         }
+    }
+
+    pub fn prioritize_s3_event_gear(&self) -> bool {
+        // The preview map/element is just the requested run until the codex is verified.
+        self.entered_codex
+            .is_some_and(|details| details.element.is_some())
+            && self.run_season() == Season::S3
+            && self.run_map() == Some("幻象剧场")
     }
 
     pub(crate) fn run_season_config(&self) -> std::borrow::Cow<'_, SeasonConfig> {
@@ -348,7 +365,7 @@ pub struct Round {
     route_survey: crate::route_survey_runtime::SurveyRuntime,
     team_start: Option<(AttemptId, u64)>,
     codex_entry_pending: Option<PendingCodexEntry>,
-    confirmed_entry: Option<EntrySignature>,
+    remembered_entry: Option<RememberedEntry>,
     next_transaction: Option<u64>,
     restart_round_on_stall: bool,
     pub protect_qualified_on_stall: bool,
@@ -368,35 +385,93 @@ fn loop_fingerprint(evidence: impl Hash) -> u64 {
     hash.finish()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
+struct RememberedEntry {
+    signature: EntrySignature,
+    navigation: crate::entry::EntryNavigation,
+}
+
+impl RememberedEntry {
+    fn from_round(round: &Round) -> Self {
+        Self {
+            signature: EntrySignature::from(&round.config),
+            navigation: round.entry.navigation(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct EntrySignature {
     chapter: crate::entry::Chapter,
     difficulty: crate::entry::SeasonDifficulty,
     target: crate::codex_entry::CodexTarget,
     slot: crate::codex_entry::CodexSlot,
     element: u8,
+    minimum_pt: u16,
+    requirements: crate::codex_affixes::AffixThresholds,
+    exclusions: crate::codex_affixes::AffixExclusions,
 }
 
 impl From<&RoundConfig> for EntrySignature {
     fn from(config: &RoundConfig) -> Self {
+        let (minimum_pt, requirements, exclusions) = match config.entry.chapter {
+            crate::entry::Chapter::Season => (
+                config.codex.season_minimum_pt,
+                &config.codex.season_requirements,
+                &config.codex.season_exclusions,
+            ),
+            crate::entry::Chapter::Zero => (
+                config.codex.codex_minimum_pt,
+                &config.codex.codex_requirements,
+                &config.codex.codex_exclusions,
+            ),
+        };
         Self {
             chapter: config.entry.chapter,
             difficulty: config.entry.difficulty,
             target: config.codex.target,
             slot: config.codex.slot,
             element: config.codex.regular_element,
+            minimum_pt,
+            requirements: requirements.clone(),
+            exclusions: exclusions.clone(),
         }
     }
 }
 
 impl Round {
+    pub fn cultivation_position(&self) -> Option<crate::entry::CultivationPosition> {
+        use crate::entry::{CultivationPosition, CultivationSource};
+        self.entry
+            .formation
+            .position(&self.config.entry)
+            .or_else(|| {
+                self.config
+                    .entry
+                    .auto_character
+                    .is_none()
+                    .then(|| CultivationPosition {
+                        actor: self.goals.actor(),
+                        source: CultivationSource::LegacyManual,
+                    })
+            })
+    }
+
+    pub fn choose_cultivation(&mut self, actor: crate::GoalActor) {
+        self.entry.formation.choose_for_run(actor);
+        self.config.apply_cultivation(&mut self.goals, actor);
+    }
+
     pub fn new(engine: EngineConfig, config: RoundConfig, goals: GoalLedger, now_ms: u64) -> Self {
         Self::with_engine(Engine::new(engine, now_ms), config, goals)
     }
 
-    fn with_engine(mut engine: Engine, mut config: RoundConfig, goals: GoalLedger) -> Self {
+    fn with_engine(mut engine: Engine, mut config: RoundConfig, mut goals: GoalLedger) -> Self {
         engine.task = config.combat.mode;
         config.sync_taboo_target();
+        if let Some(formation) = config.entry.registered_formation {
+            config.apply_cultivation(&mut goals, formation.actor());
+        }
         Self {
             engine,
             combat: Default::default(),
@@ -416,7 +491,7 @@ impl Round {
             route_survey: Default::default(),
             team_start: None,
             codex_entry_pending: None,
-            confirmed_entry: None,
+            remembered_entry: None,
             next_transaction: Some(1),
             restart_round_on_stall: false,
             protect_qualified_on_stall: true,
@@ -481,22 +556,38 @@ impl Round {
         }
         // 编队可早于 TeamEnter 核实。独立任务和尚未生效的返回都不能替换旧入口。
         let previous = EntrySignature::from(&self.config);
-        let verified = from_farm && self.entry.navigation_verified();
-        next.confirmed_entry = verified.then_some(previous).or(self.confirmed_entry);
+        use crate::entry::EntryNavigation;
+        next.remembered_entry =
+            if from_farm && self.entry.navigation() != EntryNavigation::Unverified {
+                Some(RememberedEntry::from_round(self))
+            } else {
+                self.remembered_entry.clone()
+            };
         if to_farm {
             let requested = EntrySignature::from(&next.config);
             if (from_farm && self.entry.requires_home())
-                || next.confirmed_entry.is_some_and(|entry| entry != requested)
+                || next
+                    .remembered_entry
+                    .as_ref()
+                    .is_some_and(|entry| entry.signature != requested)
             {
                 next.entry.require_entry_recheck();
                 next.config.apply_entered_codex(None, &mut next.goals);
             } else if from_farm {
                 // 局内重启会重建导航状态，已核实的同一入口仍有效，直到确认回到主页。
                 let reuse = previous == requested
-                    && (next.confirmed_entry.is_some() || self.entry.last_business().is_none());
+                    && (next.remembered_entry.is_some() || self.entry.last_business().is_none());
                 let details = self.config.entered_codex.filter(|_| reuse);
                 next.config.apply_entered_codex(details, &mut next.goals);
                 next.codex_entry_pending = self.codex_entry_pending.filter(|_| reuse);
+            }
+            if !next.entry.requires_home()
+                && requested.chapter == crate::entry::Chapter::Season
+                && next.remembered_entry.as_ref().is_some_and(|entry| {
+                    entry.signature == requested && entry.navigation == EntryNavigation::Verified
+                })
+            {
+                next.entry.accept_verified_team();
             }
         }
         next.next_transaction = self.next_transaction;
@@ -534,6 +625,14 @@ impl Round {
         }
         self.common.observe_notice_visibility(now_ms, input.frame);
         let (mut step, facts) = self.drive_confirmed(now_ms, &input, &mut output);
+        if input.frame.page == PageId::Formation
+            && let Some(position) = self.entry.formation.position(&self.config.entry)
+            && (self.goals.actor() != position.actor
+                || self.config.recipient.actor != position.actor)
+        {
+            self.config
+                .apply_cultivation(&mut self.goals, position.actor);
+        }
         if input.frame.page == PageId::Notice
             && matches!(&step, EngineStep::Collected(token) if token.action==ActionTag::MaskEngravingConfirm)
         {
@@ -686,6 +785,7 @@ impl Round {
             self.combat.pause();
             self.rewards.power.resume();
             self.entry.resume_run();
+            self.codex.resume_slot(now_ms);
         }
         if let Some((id, owned)) = canceled
             && !matches!(step, EngineStep::Wait(crate::WaitReason::StaleInput))

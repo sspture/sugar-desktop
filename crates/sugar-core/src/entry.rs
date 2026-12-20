@@ -4,6 +4,11 @@ use crate::{
     RuleContext, RuleDecision, rules_common::StorageResult,
 };
 
+pub(crate) mod formation;
+pub use formation::{
+    CultivationPosition, CultivationSource, CultivationTarget, FormationJob, FormationSlot,
+    RegisteredFormation, formation_order, ordered_formation,
+};
 const FORMATION_EVIDENCE_TIMEOUT_MS: u64 = 6_000;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -36,7 +41,18 @@ pub enum SeasonDifficulty {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum EntryNavigation {
+    #[default]
+    Unverified,
+    CurrentFormation,
+    Verified,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct EntryConfig {
+    pub auto_character: Option<CultivationTarget>,
+    pub formation_slot: Option<FormationSlot>,
+    pub registered_formation: Option<RegisteredFormation>,
     pub enabled: bool,
     pub chapter: Chapter,
     pub mode: TeamMode,
@@ -73,6 +89,7 @@ impl EntryConfig {
 
 #[derive(Clone, Debug, Default)]
 pub struct EntryEvidence {
+    pub jobs: [Option<FormationJob>; 3],
     pub mode: Option<TeamMode>,
     pub mode_phase: Option<u8>,
     pub mode_unavailable: bool,
@@ -177,11 +194,12 @@ struct Selection {
 
 #[derive(Clone, Debug, Default)]
 pub struct EntryState {
+    pub(crate) formation: formation::Formation,
     screen: Option<(PageId, PageVisit)>,
     business: Option<PageId>,
     entered_ms: u64,
     home_required: bool,
-    navigation_verified: bool,
+    navigation: EntryNavigation,
     login_uses: u32,
     nightmare_hidden: Option<PageVisit>,
     difficulty: DifficultyScan,
@@ -229,25 +247,25 @@ impl EntryState {
         self.home_required
     }
 
-    pub(crate) fn navigation_verified(&self) -> bool {
-        self.navigation_verified
+    pub(crate) fn navigation(&self) -> EntryNavigation {
+        self.navigation
     }
 
     pub(crate) fn require_entry_recheck(&mut self) {
         self.home_required = true;
-        self.navigation_verified = false;
+        self.navigation = EntryNavigation::Unverified;
     }
 
     pub fn last_business(&self) -> Option<PageId> {
         self.business
     }
     pub fn accept_verified_team(&mut self) {
-        self.navigation_verified = true;
+        self.navigation = EntryNavigation::Verified;
         self.home_required = false;
     }
 
     pub(crate) fn revoke_verified_team(&mut self) {
-        self.navigation_verified = false;
+        self.navigation = EntryNavigation::Unverified;
     }
 
     pub fn confirmed_codex_reward(&mut self) {
@@ -299,7 +317,7 @@ impl EntryState {
         self.consecutive = 0;
         self.interrupted = self.entry_sequence.is_some();
         self.home_required = true;
-        self.navigation_verified = false;
+        self.navigation = EntryNavigation::Unverified;
         self.screen = None;
         self.difficulty = DifficultyScan::default();
     }
@@ -314,6 +332,9 @@ impl EntryState {
         if first {
             self.screen = Some((page, ctx.visit));
             self.entered_ms = ctx.now_ms;
+            if page == PageId::Formation && previous != Some(page) {
+                self.formation.new_entry();
+            }
         }
         if !ctx.frame.is_interrupt() {
             self.business = Some(page);
@@ -357,10 +378,15 @@ impl EntryState {
             self.consecutive = 0;
         }
         if page == PageId::Formation {
-            if self.entry_sequence.is_none() && !self.home_required {
-                self.navigation_verified = true;
+            if self.navigation == EntryNavigation::Unverified
+                && self.entry_sequence.is_none()
+                && !self.home_required
+                && !(cfg.auto_character.is_some() && cfg.chapter == Chapter::Season)
+            {
+                // Legacy hand-picked teams can continue this task without proving the route here.
+                self.navigation = EntryNavigation::CurrentFormation;
             }
-            self.settle_round(cfg, run);
+            self.settle_round(cfg, run, page);
             if !cfg.track_full_flow
                 && cfg.debug_rounds == 0
                 && cfg.qualified_saves == 0
@@ -370,6 +396,11 @@ impl EntryState {
             {
                 self.stop = Some(EntryStop::GoalsCollected);
             }
+        } else if cfg.chapter == Chapter::Zero
+            && matches!(page, PageId::CodexSystem | PageId::CodexSlot)
+        {
+            // The next slot may require a paid synthesis before Formation.
+            self.settle_round(cfg, run, page);
         }
         if first && page == PageId::SeasonList && previous != Some(PageId::SeasonList) {
             let returned = self.difficulty.returned;
@@ -380,7 +411,7 @@ impl EntryState {
         }
     }
 
-    pub(crate) fn settle_round(&mut self, cfg: &EntryConfig, run: RunEvidence) {
+    pub(crate) fn settle_round(&mut self, cfg: &EntryConfig, run: RunEvidence, page: PageId) {
         if !self.active_run() {
             return;
         }
@@ -397,6 +428,10 @@ impl EntryState {
         };
         let outcome = if settled && storage_completed {
             RoundOutcome::Completed
+        } else if matches!(page, PageId::CodexSystem | PageId::CodexSlot) {
+            // The reward can precede the warehouse. Leave incomplete runs open
+            // for the normal entry boundary instead of freezing a partial result.
+            return;
         } else if run.failed {
             RoundOutcome::Failed
         } else if run.aborted {
@@ -516,6 +551,9 @@ impl EntryState {
         }
         let page = ctx.frame.page;
         let action = match page {
+            Formation | CodexSystem | CodexSlot if self.stop.is_some() => {
+                RuleDecision::Hold(PauseReason::RunComplete)
+            }
             Loading => RuleDecision::Idle,
             Login => {
                 if self.login_uses > 0 {
@@ -542,7 +580,7 @@ impl EntryState {
                     return Some(RuleDecision::Idle);
                 }
                 self.home_required = false;
-                self.navigation_verified = false;
+                self.navigation = EntryNavigation::Unverified;
                 self.difficulty = DifficultyScan::default();
                 let point = match (page, cfg.chapter) {
                     (Home, Chapter::Season) => [1090, 644],
@@ -564,14 +602,19 @@ impl EntryState {
             }
             CodexSystem | CodexSlot => back(),
             Formation => {
-                if self.stop.is_some() {
-                    return Some(RuleDecision::Hold(PauseReason::RunComplete));
-                }
                 if !cfg.enabled {
                     return Some(RuleDecision::Idle);
                 }
-                if !self.navigation_verified || self.home_required {
+                if self.navigation == EntryNavigation::Unverified || self.home_required {
                     return Some(back());
+                }
+                if cfg
+                    .registered_formation
+                    .is_some_and(|formation| formation.conflicts(view.jobs))
+                {
+                    return Some(RuleDecision::Hold(PauseReason::FormationBlocked(
+                        "游戏编队与已登记角色的职业不一致，请核对编队后继续。",
+                    )));
                 }
                 let mode_locked = cfg.chapter == Chapter::Season && view.mode_unavailable;
                 if let Some(actual) = view.mode
@@ -607,6 +650,14 @@ impl EntryState {
                 if view.mode.is_none() || mode_locked && !view.team_ready || elapsed < 650 {
                     RuleDecision::Idle
                 } else {
+                    if cfg.registered_formation.is_none()
+                        && let Some(target) = cfg.auto_character
+                        && let Some(check) =
+                            self.formation
+                                .check(target, cfg.formation_slot, view.jobs, elapsed)
+                    {
+                        return Some(check);
+                    }
                     tap(TeamEnter, [1160, 659], Completion::DepartedOr(&[Story]))
                 }
             }
@@ -643,7 +694,7 @@ impl EntryState {
             return back();
         }
         if self.season_detail(cfg, view, ctx).is_some() {
-            self.navigation_verified = true;
+            self.navigation = EntryNavigation::Verified;
             self.difficulty.returned = false;
             return tap(ActionTag::SeasonEnter, [1100, 649], Completion::Departed);
         }

@@ -12,7 +12,10 @@ use sugar_core::season_s4::DesireKind;
 
 use crate::{Glyph, OcrLine, OcrProvider, OcrSite, Pixels, Rect, entry_ocr};
 
-use super::{apply_event_binding, collapsed, event_digest, read_rect, uses_locale};
+use super::{
+    apply_event_binding, collapsed, event_digest, event_equipment_id, event_reward_text, read_rect,
+    uses_locale,
+};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct ChoiceBinding {
@@ -20,13 +23,21 @@ struct ChoiceBinding {
     options: Vec<String>,
 }
 
+enum RewardBindings {
+    Verified(ChoiceBinding),
+    Candidates(Vec<ChoiceBinding>),
+    Conflict,
+}
+
 #[derive(Default)]
 pub(crate) struct EventOcrCatalog {
     boards: BTreeMap<Vec<String>, Vec<ChoiceBinding>>,
+    declaration_boards: BTreeMap<Vec<String>, Vec<ChoiceBinding>>,
     blocked: BTreeMap<Vec<String>, BTreeSet<String>>,
     labels: BTreeSet<String>,
     legacy: BTreeMap<Vec<String>, Vec<usize>>,
     by_title: BTreeMap<String, Vec<usize>>,
+    repeated_boards: BTreeMap<Vec<String>, Vec<usize>>,
     collection_only: BTreeSet<String>,
     reflections: BTreeMap<String, (String, String)>,
 }
@@ -37,6 +48,58 @@ pub(super) struct EventTextFrame<'a> {
     pub full: &'a [Option<Glyph>],
     pub map: Option<&'a str>,
     pub element: Option<u8>,
+    pub round: &'a super::RoundVisionContext<'a>,
+}
+
+pub(super) fn accept_workshop_review(review: &mut EventTextReview) {
+    // The S5 rule owns this board. Missing text and conflicting options
+    // still need review, even when the workshop itself is recognizable.
+    if review.issue == Some(EventReviewIssue::UnknownOrder)
+        && review
+            .title
+            .as_deref()
+            .is_none_or(|title| title == "记忆工坊")
+        && matches!(review.options.as_slice(), [first, second]
+            if first.as_deref() == Some("精密加工记忆") && second.as_deref() == Some("就此离开"))
+    {
+        review.issue = None;
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn workshop_review_only_removes_the_catalog_miss_for_the_known_options() {
+    let complete = EventTextReview {
+        title: Some("记忆工坊".into()),
+        options: vec![Some("精密加工记忆".into()), Some("就此离开".into())],
+        issue: Some(EventReviewIssue::UnknownOrder),
+    };
+    let mut review = complete.clone();
+    accept_workshop_review(&mut review);
+    assert_eq!(review.issue, None);
+
+    for mut review in [
+        EventTextReview {
+            options: vec![None, Some("就此离开".into())],
+            ..complete.clone()
+        },
+        EventTextReview {
+            options: vec![Some("就此离开".into()), Some("精密加工记忆".into())],
+            ..complete.clone()
+        },
+        EventTextReview {
+            title: Some("不同事件".into()),
+            ..complete.clone()
+        },
+        EventTextReview {
+            issue: Some(EventReviewIssue::UnverifiedBody),
+            ..complete
+        },
+    ] {
+        let issue = review.issue;
+        accept_workshop_review(&mut review);
+        assert_eq!(review.issue, issue);
+    }
 }
 
 impl EventOcrCatalog {
@@ -68,6 +131,32 @@ impl EventOcrCatalog {
                     .push(index);
             }
         }
+        let mut boards: BTreeMap<Vec<String>, Vec<usize>> = BTreeMap::new();
+        for (index, row) in catalog.events.iter().enumerate() {
+            if let Some(options) = row["options"].as_array()
+                && (1..=3).contains(&options.len())
+                && let Some(mut labels) = options
+                    .iter()
+                    .map(|option| option["text"].as_str().map(option_label))
+                    .collect::<Option<Vec<_>>>()
+            {
+                labels.sort_unstable();
+                if !labels.windows(2).any(|pair| pair[0] == pair[1]) {
+                    boards.entry(labels).or_default().push(index);
+                }
+            }
+        }
+        out.repeated_boards = boards
+            .into_iter()
+            .filter(|(_, rows)| {
+                let mut titles = BTreeSet::new();
+                rows.iter().any(|&index| {
+                    catalog.events[index]["name"]
+                        .as_str()
+                        .is_some_and(|name| !titles.insert(normalized_chinese(name)))
+                })
+            })
+            .collect();
         for row in entries.values() {
             if let Some(options) = row["options"].as_array() {
                 out.labels.extend(
@@ -142,24 +231,23 @@ impl EventOcrCatalog {
                         }
                     }
                 }
-                if choice.event == "uk_404_s01_08b"
-                    && text.first().is_some_and(|name| name == "宽恕他")
-                {
-                    let mut visible = text.clone();
-                    visible[0] = "原谅他".to_owned();
-                    let variants = out.boards.entry(visible).or_default();
-                    if !variants.contains(&choice) {
-                        variants.push(choice.clone());
-                    }
-                }
                 let choices = out.boards.entry(text).or_default();
                 if !choices.contains(&choice) {
                     choices.push(choice);
                 }
             }
         };
-        for bound in catalog.bindings.values() {
-            register(bound);
+        for (key, bound) in &catalog.bindings {
+            if key.starts_with("cn-eq-board|") {
+                if let Some((order, binding)) = indexed(bound) {
+                    out.declaration_boards
+                        .entry(order)
+                        .or_default()
+                        .push(binding);
+                }
+            } else {
+                register(bound);
+            }
         }
         for key in ["eventOptionFingerprints", "eventOptionTitleFingerprints"] {
             if let Some(records) = coverage[key].as_object() {
@@ -253,6 +341,7 @@ impl EventOcrCatalog {
             full,
             map,
             element,
+            round,
         } = frame;
         evidence.require_verified_options = true;
         let short = collapsed(pixels, &catalog.title_calibration) || folded_outline(pixels);
@@ -426,7 +515,31 @@ impl EventOcrCatalog {
             })
         };
         let exact = exact_board(objects, full);
-        let verified = if let Some(bound) = text_variant(&panels)
+        let by_reward = if exact.is_none() {
+            labels.as_deref().and_then(|labels| {
+                self.repeated_reward_bindings(catalog, objects, title.as_deref(), labels, &panels)
+            })
+        } else {
+            None
+        };
+        let reward_checked = by_reward.is_some();
+        let reward_verified = matches!(&by_reward, Some(RewardBindings::Verified(_)));
+        let verified = if let Some(repeated) = by_reward {
+            match repeated {
+                RewardBindings::Verified(choice) => Some(choice),
+                RewardBindings::Candidates(choices) => {
+                    bind_catalog_candidates(catalog, evidence, choices);
+                    review.issue = Some(EventReviewIssue::AmbiguousOrder);
+                    None
+                }
+                RewardBindings::Conflict => {
+                    evidence.identity = EventIdentity::Unknown;
+                    review.issue = Some(EventReviewIssue::UnverifiedBody);
+                    evidence.text_review = Some(review);
+                    return;
+                }
+            }
+        } else if let Some(bound) = text_variant(&panels)
             && match_title(&bound.event)
             && exact.as_ref().is_none_or(|other| other == &bound)
             && labels_match(catalog, &bound, &panels)
@@ -468,7 +581,10 @@ impl EventOcrCatalog {
                 .cloned()
         };
         let verified = verified.or_else(|| {
-            if exact.is_some() || review.issue != Some(EventReviewIssue::UnknownOrder) {
+            if reward_checked
+                || exact.is_some()
+                || review.issue != Some(EventReviewIssue::UnknownOrder)
+            {
                 return None;
             }
             self.corrected_order(labels.as_deref()?, &panels)
@@ -476,47 +592,28 @@ impl EventOcrCatalog {
                 .cloned()
         });
         let verified = verified.or_else(|| {
-            (evidence.identity != EventIdentity::Ambiguous
+            (!reward_checked
+                && evidence.identity != EventIdentity::Ambiguous
                 && (title.as_deref() == Some("基尔肯的传令兵")
                     || title.is_none() && evidence.messenger))
                 .then(|| messenger_binding(catalog, labels.as_deref()?))
                 .flatten()
         });
         let verified = verified.or_else(|| {
-            let labels = labels.as_deref()?;
+            labels.as_ref()?;
             let title = title.as_deref()?;
-            if exact.is_some() {
+            if reward_checked || exact.is_some() {
                 return None;
             }
-            let mut eligible = self.catalog_bindings(catalog, title, labels, &panels);
+            let mut eligible = self.catalog_bindings(catalog, title, &panels);
             if let Ok(matches) = &mut eligible {
                 prefer_context(catalog, matches, map, element);
             }
             match eligible {
                 Ok(matches) if matches.len() == 1 => matches.into_iter().next(),
                 Ok(matches) => {
-                    evidence.identity = EventIdentity::Ambiguous;
+                    bind_catalog_candidates(catalog, evidence, matches);
                     review.issue = Some(EventReviewIssue::AmbiguousOrder);
-                    evidence.catalog_candidates = matches
-                        .into_iter()
-                        .filter_map(|bound| {
-                            let stage = EventStageId::from(bound.event.as_str());
-                            let mut candidate = EventEvidence {
-                                options: evidence.options.clone(),
-                                ..Default::default()
-                            };
-                            apply_event_binding(
-                                catalog,
-                                &json!({"event": bound.event, "options": bound.options}),
-                                &stage,
-                                &mut candidate,
-                            )?;
-                            Some(EventCandidate {
-                                stage,
-                                options: candidate.options,
-                            })
-                        })
-                        .collect();
                     None
                 }
                 Err(issue) => {
@@ -528,22 +625,100 @@ impl EventOcrCatalog {
                 }
             }
         });
+        let verified = verified.or_else(|| {
+            if reward_checked || exact.is_some() || evidence.identity == EventIdentity::Ambiguous {
+                return None;
+            }
+            // These orders were reviewed for a declaration. Leave the ordinary
+            // fallback unchanged when the player has no related intent.
+            let order = labels.as_deref()?;
+            let rows = self.declaration_boards.get(order)?;
+            let [binding] = rows.as_slice() else {
+                return None;
+            };
+            if !match_title(&binding.event)
+                || self
+                    .blocked
+                    .get(order)
+                    .is_some_and(|ids| ids.iter().any(|id| id != &binding.event && match_title(id)))
+            {
+                return None;
+            }
+            let event_cfg = &round.config.routes.event;
+            let s3_event_gear_first = round.config.prioritize_s3_event_gear();
+            let has_preference = event_cfg
+                .preferred
+                .iter()
+                .any(|(stage, options)| stage.as_str() == binding.event && !options.is_empty());
+            let has_declaration_target = catalog
+                .declaration_rewards
+                .get(&binding.event)
+                .is_some_and(|rewards| {
+                    round
+                        .goals
+                        .event_equipment_targets(s3_event_gear_first)
+                        .any(|(name, _)| {
+                            rewards
+                                .iter()
+                                .any(|reward| event_equipment_id(catalog, reward) == name.as_str())
+                        })
+                });
+            let can_engrave_worn_event_gear = s3_event_gear_first
+                && round.goals.needs_event_gear_engraving()
+                && catalog
+                    .events
+                    .iter()
+                    .find(|row| row["id"] == binding.event)
+                    .and_then(|row| row["options"].as_array())
+                    .is_some_and(|options| {
+                        options.iter().any(|option| {
+                            option["id"]
+                                .as_str()
+                                .is_some_and(|id| binding.options.iter().any(|known| known == id))
+                                && crate::season_evidence::provides_equipment_engraving(option)
+                        })
+                    });
+            (!event_cfg.collecting
+                && (has_preference || has_declaration_target || can_engrave_worn_event_gear))
+                .then(|| binding.clone())
+        });
         let Some(bound) = verified else {
+            if labels.is_none()
+                && exact.is_none()
+                && let Some(title) = title.as_deref()
+            {
+                self.bind_readable_choices(catalog, title, &panels, evidence, &mut review);
+            }
             if let Some(labels) = labels.as_deref()
-                && let Some(ordinal) =
-                    gallery_appraisal_choice(catalog, title.as_deref(), folded, labels, &panels)
-                && evidence
-                    .options
-                    .get(ordinal - 1)
-                    .is_some_and(|option| option.available == Some(true))
+                && evidence.options.len() == labels.len()
+                && let Some(branches) =
+                    gallery_appraisal_branches(catalog, title.as_deref(), folded, labels, &panels)
             {
                 // The three reward branches share this board. Keep their reward
                 // identities unbound and let the actual reward page drive accounting.
                 evidence.identity = EventIdentity::Ambiguous;
-                evidence.verified_fixed_choice = Some(ordinal);
+                evidence.verified_fixed_choice = Some(3);
                 evidence.title = EventTitle::Verified;
                 evidence.name = Some("渴望的品鉴".into());
-                evidence.options[ordinal - 1].label = Some(labels[ordinal - 1].clone());
+                for (option, label) in evidence.options.iter_mut().zip(labels) {
+                    option.label = Some(label.clone());
+                }
+                evidence.catalog_candidates = branches
+                    .into_iter()
+                    .map(|branch| EventCandidate {
+                        stage: branch.event.into(),
+                        options: evidence
+                            .options
+                            .iter()
+                            .zip(branch.options)
+                            .map(|(panel, id)| {
+                                let mut option = panel.clone();
+                                option.key = id.into();
+                                option
+                            })
+                            .collect(),
+                    })
+                    .collect();
                 review.issue = None;
                 evidence.text_review = Some(review);
                 return;
@@ -562,7 +737,7 @@ impl EventOcrCatalog {
             {
                 let row = &objects.events[*index];
                 let mut candidate = evidence.clone();
-                if super::apply_legacy_options(row, false, &mut candidate).is_some() {
+                if super::apply_legacy_options(catalog, row, false, &mut candidate).is_some() {
                     candidate.stage = row["id"].as_str().map(EventStageId::from);
                     if row["id"] == "s5-44" && title.as_deref() == Some("创世前的计划") {
                         candidate.name = title.clone();
@@ -577,6 +752,50 @@ impl EventOcrCatalog {
             }
             if evidence.identity == EventIdentity::Verified {
                 review.issue = None;
+            } else if matches!(
+                review.issue,
+                Some(
+                    EventReviewIssue::UnknownOrder
+                        | EventReviewIssue::IncompleteOptions
+                        | EventReviewIssue::AmbiguousOrder
+                )
+            ) {
+                for ((option, panel), read) in evidence
+                    .options
+                    .iter_mut()
+                    .zip(&panels)
+                    .zip(&evidence.panel_text)
+                {
+                    if option.available == Some(true)
+                        && read.safety == EventPanelSafety::Ordinary
+                        && let Some(panel) = panel.as_ref().filter(|panel| !panel.conflicting)
+                        && !["购买", "竞拍", "付款", "支付", "兑换", "出售"]
+                            .iter()
+                            .any(|verb| panel.label.contains(verb))
+                        && let Some(name) = event_reward_text::direct_named_gear(&panel.body)
+                        && let Some(id) = event_reward_text::known_gear(catalog, objects, name)
+                    {
+                        option.visible_equipment = Some(id.into());
+                    }
+                }
+                if evidence.catalog_candidates.is_empty() {
+                    let mut direct =
+                        evidence
+                            .options
+                            .iter()
+                            .zip(&panels)
+                            .filter_map(|(option, panel)| {
+                                option.visible_equipment.as_ref()?;
+                                panel.as_ref()
+                            });
+                    if let (Some(panel), None) = (direct.next(), direct.next()) {
+                        evidence.equipment_preference_scope = self.equipment_preference_scope(
+                            catalog,
+                            title.as_deref(),
+                            &panel.label,
+                        );
+                    }
+                }
             }
             evidence.text_review = Some(review);
             return;
@@ -605,26 +824,18 @@ impl EventOcrCatalog {
             .iter()
             .find(|row| row["id"] == bound.event)
             .and_then(|row| row["options"].as_array())
-            .is_some_and(|options| {
-                !options
-                    .iter()
-                    .filter_map(|option| option["id"].as_str())
-                    .eq(bound.options.iter().map(String::as_str))
-            });
+            .is_some_and(|options| missing_unconditional_option(options, &bound.options));
         for (option, panel) in evidence.options.iter_mut().zip(&panels) {
             option.repeats |= option.next_stages.contains(&stage)
                 && panel
                     .as_ref()
                     .is_some_and(|panel| panel.body.contains("事件重复"));
             if let Some(panel) = panel
-                && option
-                    .label
-                    .as_deref()
-                    .and_then(|previous| cn_option_variant(option.key.as_str(), previous))
-                    == Some(panel.label.as_str())
+                && option.label.as_deref().and_then(|previous| {
+                    cn_option_variant(option.key.as_str(), &option_label(previous))
+                }) == Some(panel.label.as_str())
             {
                 option.label = Some(panel.label.clone());
-                evidence.option_variant = true;
             }
         }
         review.issue = None;
@@ -674,14 +885,115 @@ impl EventOcrCatalog {
             && !anchored
         {
             let mut candidate = evidence.clone();
-            if super::apply_legacy_options(row, true, &mut candidate).is_some() {
+            if super::apply_legacy_options(catalog, row, true, &mut candidate).is_some() {
                 candidate.title = evidence.title;
                 *evidence = candidate;
             }
         }
-        for option in &mut evidence.options {
+        if reward_verified
+            || exact.as_ref() == Some(&bound)
+                && panels
+                    .iter()
+                    .flatten()
+                    .any(|panel| panel.body.contains("获得装备["))
+        {
+            event_reward_text::attach_named_pool_gear(
+                catalog,
+                objects,
+                &bound.event,
+                &panels,
+                &mut evidence.options,
+            );
+        }
+        for (option, panel) in evidence.options.iter_mut().zip(&panels) {
+            if let Some(panel) = panel
+                && !option.direct.equipment.is_empty()
+            {
+                let resolve = |name| event_reward_text::known_gear(catalog, objects, name);
+                if let Some(name) =
+                    event_reward_text::direct_named_gear(&panel.body).and_then(resolve)
+                {
+                    option
+                        .conditional_equipment
+                        .retain(|gear| gear.as_str() != name);
+                }
+                for name in event_reward_text::dice_named_gear(&panel.body).filter_map(resolve) {
+                    let name = sugar_core::GoalName::from(name);
+                    if option.direct.equipment.contains(&name)
+                        && !option.conditional_equipment.contains(&name)
+                    {
+                        option.conditional_equipment.push(name);
+                    }
+                }
+            }
             option.opening_remove_two = evidence.messenger && option.direct.remove == 2;
         }
+    }
+
+    fn repeated_reward_bindings(
+        &self,
+        catalog: &Events,
+        objects: &Objects,
+        title: Option<&str>,
+        labels: &[String],
+        panels: &[Option<PanelText>],
+    ) -> Option<RewardBindings> {
+        let mut order = labels.to_vec();
+        order.sort_unstable();
+        let rows = self.repeated_boards.get(&order)?;
+        let matching_title = title.or(catalog.events[*rows.first()?]["name"].as_str())?;
+        let mut candidates = Vec::new();
+        let mut options = Vec::new();
+        for &index in rows {
+            let row = &catalog.events[index];
+            if normalized_chinese(row["name"].as_str()?) != matching_title {
+                // A folded heading cannot distinguish different titles sharing this order.
+                title?;
+                continue;
+            }
+            let event = row["id"].as_str()?;
+            if self.collection_only.contains(event) {
+                return None;
+            }
+            let declared = row["options"].as_array()?;
+            let ordered = labels
+                .iter()
+                .map(|label| {
+                    declared
+                        .iter()
+                        .find(|option| option_label_matches(option, label))
+                })
+                .collect::<Option<Vec<_>>>()?;
+            candidates.push(ChoiceBinding {
+                event: event.to_owned(),
+                options: ordered
+                    .iter()
+                    .map(|option| option["id"].as_str().map(str::to_owned))
+                    .collect::<Option<Vec<_>>>()?,
+            });
+            options.push(ordered);
+        }
+        if candidates.len() < 2 {
+            return None;
+        }
+        Some(
+            match event_reward_text::discriminate(&options, panels, |name| {
+                event_reward_text::known_gear(catalog, objects, name).is_some()
+            }) {
+                event_reward_text::Match::Unique(index) => {
+                    RewardBindings::Verified(candidates.swap_remove(index))
+                }
+                event_reward_text::Match::Incomplete(indices) => RewardBindings::Candidates(
+                    candidates
+                        .into_iter()
+                        .enumerate()
+                        .filter_map(|(i, candidate)| indices.contains(&i).then_some(candidate))
+                        .collect(),
+                ),
+                event_reward_text::Match::Conflict => RewardBindings::Conflict,
+                event_reward_text::Match::NoDistinction => return None,
+            },
+        )
     }
 
     fn unique(
@@ -749,15 +1061,88 @@ impl EventOcrCatalog {
         self.unique(order, |_| true).ok()
     }
 
+    fn bind_readable_choices(
+        &self,
+        catalog: &Events,
+        title: &str,
+        panels: &[Option<PanelText>],
+        evidence: &mut EventEvidence,
+        review: &mut EventTextReview,
+    ) {
+        // An unread panel could distinguish two stages sharing a heading.
+        if !matches!(self.by_title.get(title).map(Vec::as_slice), Some([_])) {
+            return;
+        }
+        let bound = match self.catalog_bindings(catalog, title, panels) {
+            Ok(mut matches) if matches.len() == 1 => matches.remove(0),
+            Err(issue @ (EventReviewIssue::UnverifiedBody | EventReviewIssue::AmbiguousOrder)) => {
+                review.issue = Some(issue);
+                return;
+            }
+            _ => return,
+        };
+        let mut options = evidence.options.clone();
+        for (index, (option, key)) in options.iter_mut().zip(bound.options).enumerate() {
+            if key.is_empty()
+                || option.available != Some(false)
+                    && evidence.panel_text[index].safety == EventPanelSafety::Unread
+            {
+                option.available = None;
+            }
+            option.key = key.into();
+            option.repeats |= panels[index]
+                .as_ref()
+                .is_some_and(|panel| panel.body.contains("事件重复"));
+        }
+        evidence.catalog_candidates.push(EventCandidate {
+            stage: bound.event.into(),
+            options,
+        });
+    }
+
+    fn equipment_preference_scope(
+        &self,
+        catalog: &Events,
+        title: Option<&str>,
+        label: &str,
+    ) -> Option<Vec<EventStageId>> {
+        // A folded title can be scoped by an exact option label only if that
+        // label belongs to one catalog heading. Include every stage under it.
+        let mut headings = catalog
+            .events
+            .iter()
+            .filter(|row| {
+                row["options"].as_array().is_some_and(|options| {
+                    options
+                        .iter()
+                        .any(|option| option_label_matches(option, label))
+                })
+            })
+            .filter_map(|row| row["name"].as_str().map(normalized_chinese))
+            .filter(|name| title.is_none_or(|title| title == name));
+        let name = headings.next()?;
+        if headings.any(|other| other != name) {
+            return None;
+        }
+        self.by_title
+            .get(&name)?
+            .iter()
+            .map(|&index| catalog.events[index]["id"].as_str().map(EventStageId::from))
+            .collect()
+    }
+
     fn catalog_bindings(
         &self,
         catalog: &Events,
         title: &str,
-        labels: &[String],
         panels: &[Option<PanelText>],
     ) -> Result<Vec<ChoiceBinding>, EventReviewIssue> {
         use EventReviewIssue::{AmbiguousOrder, IncompleteOptions, UnknownOrder, UnverifiedBody};
 
+        let unread = panels.iter().filter(|panel| panel.is_none()).count();
+        if unread == panels.len() {
+            return Err(IncompleteOptions);
+        }
         let candidates = self
             .by_title
             .get(title)
@@ -767,22 +1152,29 @@ impl EventOcrCatalog {
                 let row = &catalog.events[index];
                 let options = row["options"].as_array()?;
                 let mut repeated = false;
-                let visible = labels
+                let visible = panels
                     .iter()
-                    .map(|label| {
+                    .map(|panel| {
+                        let Some(panel) = panel else {
+                            return Some(None);
+                        };
+                        let label = &panel.label;
                         let mut matches = options
                             .iter()
                             .filter(|option| option_label_matches(option, label));
                         let mut similar;
                         if matches.clone().next().is_none() {
+                            if unread > 0 {
+                                return None;
+                            }
                             similar = options.iter().filter(|option| similar_label(option, label));
                             let option = similar.next()?;
                             repeated |= similar.next().is_some();
-                            return Some(option);
+                            return Some(Some(option));
                         }
                         let option = matches.next()?;
                         repeated |= matches.next().is_some();
-                        Some(option)
+                        Some(Some(option))
                     })
                     .collect::<Option<Vec<_>>>()?;
                 Some((row, visible, options, repeated))
@@ -794,7 +1186,7 @@ impl EventOcrCatalog {
                 || visible
                     .iter()
                     .enumerate()
-                    .any(|(index, option)| visible[..index].contains(option))
+                    .any(|(index, option)| option.is_some() && visible[..index].contains(option))
             {
                 return Err(AmbiguousOrder);
             }
@@ -804,7 +1196,11 @@ impl EventOcrCatalog {
             }
             if declared
                 .iter()
-                .any(|option| !visible.contains(&option) && !conditional_visibility(option))
+                .filter(|option| {
+                    !visible.contains(&Some(option)) && !conditional_visibility(option)
+                })
+                .count()
+                > unread
             {
                 issue = IncompleteOptions;
                 continue;
@@ -813,6 +1209,9 @@ impl EventOcrCatalog {
                 .into_iter()
                 .zip(panels)
                 .map(|(option, panel)| {
+                    let Some(option) = option else {
+                        return Ok(String::new());
+                    };
                     let panel = panel.as_ref().ok_or(IncompleteOptions)?;
                     if (panel.body.is_empty()
                         && (!panel.blank_body || !dialogue_without_body(option)))
@@ -915,11 +1314,39 @@ impl EventOcrCatalog {
     }
 }
 
+fn bind_catalog_candidates(
+    catalog: &Events,
+    evidence: &mut EventEvidence,
+    matches: Vec<ChoiceBinding>,
+) {
+    evidence.identity = EventIdentity::Ambiguous;
+    evidence.catalog_candidates = matches
+        .into_iter()
+        .filter_map(|bound| {
+            let stage = EventStageId::from(bound.event.as_str());
+            let mut candidate = EventEvidence {
+                options: evidence.options.clone(),
+                ..Default::default()
+            };
+            apply_event_binding(
+                catalog,
+                &json!({"event": bound.event, "options": bound.options}),
+                &stage,
+                &mut candidate,
+            )?;
+            Some(EventCandidate {
+                stage,
+                options: candidate.options,
+            })
+        })
+        .collect();
+}
+
 #[derive(Default)]
-struct PanelText {
+pub(super) struct PanelText {
     label: String,
-    body: String,
-    conflicting: bool,
+    pub(super) body: String,
+    pub(super) conflicting: bool,
     blank_body: bool,
 }
 
@@ -959,12 +1386,6 @@ fn reflection_reward(first: &PanelText) -> Option<DesireKind> {
 // still verifies the title, labels and any exact board match.
 fn text_variant(panels: &[Option<PanelText>]) -> Option<ChoiceBinding> {
     let (stage, slots): (&str, &[u8]) = match panels {
-        // 野兽的踪迹: 10c has a legendary reward, not the rare-to-legendary pool.
-        [Some(tracks), Some(ship)]
-            if tracks.body == "随机1张卡牌闪光" && ship.body == "随机获得稀有~传说装备" =>
-        {
-            ("uk_905_s02_10a", &[1, 2])
-        }
         [Some(molt)] if molt.body == "赋予1张所选卡牌维托尔闪光" => {
             ("uk_403_s01_99a", &[3])
         }
@@ -1170,6 +1591,15 @@ fn conditional_visibility(option: &Value) -> bool {
     })
 }
 
+fn missing_unconditional_option(declared: &[Value], visible: &[String]) -> bool {
+    declared.iter().any(|option| {
+        option["id"]
+            .as_str()
+            .is_some_and(|id| !visible.iter().any(|observed| observed == id))
+            && !conditional_visibility(option)
+    })
+}
+
 fn same_anchors(a: &Value, b: &Value) -> bool {
     a["options"]
         .as_array()
@@ -1263,27 +1693,30 @@ fn cn_option_variant(id: &str, label: &str) -> Option<&'static str> {
         ("uk_404_s01_07a_s3", "让他们返回") => Some("让他回去"),
         ("uk_404_s01_02b-1_s2", "祝贺平安") => Some("祈愿平安"),
         ("uk_404_s01_07a_s3", "让他回去") => Some("让他们返回"),
+        ("uk_404_s01_08b_s1", "宽恕他") => Some("原谅他"),
+        ("uk_404_s01_08b_s1", "原谅他") => Some("宽恕他"),
         _ => None,
     }
 }
 
 fn option_label_matches(option: &Value, observed: &str) -> bool {
     option["text"].as_str().is_some_and(|expected| {
-        option_label(expected) == observed
+        let expected = option_label(expected);
+        expected == observed
             || option["id"]
                 .as_str()
-                .and_then(|id| cn_option_variant(id, expected))
+                .and_then(|id| cn_option_variant(id, &expected))
                 == Some(observed)
     })
 }
 
-fn gallery_appraisal_choice(
+fn gallery_appraisal_branches(
     catalog: &Events,
     title: Option<&str>,
     folded: bool,
     labels: &[String],
     panels: &[Option<PanelText>],
-) -> Option<usize> {
+) -> Option<Vec<ChoiceBinding>> {
     let expected = [
         "这是将被永恒封存的杰作",
         "这是扭曲的神话",
@@ -1313,6 +1746,7 @@ fn gallery_appraisal_choice(
         })
     });
     let mut known = BTreeSet::new();
+    let mut choices = Vec::new();
     for branch in branches {
         let id = branch["id"].as_str()?;
         if branch["name"] != "渴望的品鉴"
@@ -1326,8 +1760,28 @@ fn gallery_appraisal_choice(
         if !known.insert(id) {
             return None;
         }
+        let options = branch["options"].as_array()?;
+        let ordered = expected
+            .iter()
+            .map(|label| {
+                let mut matches = options.iter().filter(|option| {
+                    option["text"]
+                        .as_str()
+                        .is_some_and(|text| option_label(text) == *label)
+                });
+                let option = matches.next()?;
+                if matches.next().is_some() {
+                    return None;
+                }
+                Some(option["id"].as_str()?.to_owned())
+            })
+            .collect::<Option<Vec<_>>>()?;
+        choices.push(ChoiceBinding {
+            event: id.to_owned(),
+            options: ordered,
+        });
     }
-    (known.len() == 3).then_some(3)
+    (known.len() == 3).then_some(choices)
 }
 
 fn bodies_match(
@@ -1417,7 +1871,7 @@ fn folded_outline(pixels: Pixels<'_>) -> bool {
 }
 
 // The CN model sometimes emits orthodox character variants for these exact glyphs.
-fn normalized_chinese(text: &str) -> String {
+pub(super) fn normalized_chinese(text: &str) -> String {
     entry_ocr::normalize(text)
         .chars()
         .filter(|ch| !matches!(ch, '\u{200b}'..='\u{200f}'))
@@ -1445,6 +1899,11 @@ fn option_label(text: &str) -> String {
     let normalized = normalized_chinese(text)
         .replace('【', "[")
         .replace('】', "]");
+    // Ignore a terminal full stop, while preserving ellipses and inline punctuation.
+    let normalized = normalized
+        .strip_suffix(['。', '.'])
+        .filter(|name| !name.ends_with(['。', '.']))
+        .unwrap_or(&normalized);
     // A known badge may lose one bracket in OCR. Leave bare words intact.
     for tag in SKILLS {
         let without_open = normalized.strip_prefix('[');
@@ -1462,7 +1921,7 @@ fn option_label(text: &str) -> String {
             return rest.trim_start_matches([':', '：']).to_owned();
         }
     }
-    normalized
+    normalized.to_owned()
 }
 
 #[cfg(test)]
@@ -1474,6 +1933,7 @@ mod tests {
         for (id, latest, previous) in [
             ("uk_404_s01_02b-1_s2", "祈愿平安", "祝贺平安"),
             ("uk_404_s01_07a_s3", "让他们返回", "让他回去"),
+            ("uk_404_s01_08b_s1", "宽恕他", "原谅他"),
         ] {
             for (stored, visible) in [(latest, previous), (previous, latest)] {
                 let option = serde_json::json!({"id": id, "text": stored});
@@ -1482,12 +1942,16 @@ mod tests {
         }
         let other = serde_json::json!({"id":"uk_404_s01_02a_s2","text":"让他回去"});
         assert!(!option_label_matches(&other, "让他们返回"));
+        let pardon = json!({"id":"uk_404_s01_08b_s1","text":"寬 恕 他。"});
+        assert!(option_label_matches(&pardon, &option_label("原諒\n他.")));
+        assert!(!option_label_matches(&pardon, &option_label("不原谅他。")));
+        assert!(!option_label_matches(&pardon, &option_label("原谅他...")));
     }
 
     #[test]
     fn mural_accepts_both_party_wordings_only_with_unchanged_rewards() {
         let mut index = EventOcrCatalog::default();
-        let order = ["收殓破碎神性", "任身躯沉入执念", "将身体托付于思念。"].map(str::to_owned);
+        let order = ["收殓破碎神性", "任身躯沉入执念", "将身体托付于思念。"].map(option_label);
         index.boards.insert(
             order.to_vec(),
             vec![ChoiceBinding {
@@ -1581,21 +2045,62 @@ mod tests {
 
     #[test]
     fn beast_tracks_needs_both_reward_lines_to_disambiguate() {
+        use event_reward_text::Match;
+        let normal = [
+            json!({"outcomes":["执行：随机重新闪光：卡牌；数量/强度 1"]}),
+            json!({"outcomes":["执行：随机获得装备：稀有~传说装备；数量/强度 1"]}),
+        ];
+        let pool = [
+            json!({"outcomes":["执行：增加随机重新闪光机会（神话类别）：卡牌；数量/强度 1；opt2=SECRED"]}),
+            json!({"outcomes":["执行：从预选池随机获得装备：传说装备；数量/强度 1","执行：信用点 +40"]}),
+        ];
+        let options = [normal.iter().collect(), pool.iter().collect()];
         let panel = |body: &str| {
             Some(PanelText {
                 body: body.into(),
                 ..Default::default()
             })
         };
-        let tracks = || panel("随机1张卡牌闪光");
-        let ship = || panel("随机获得稀有~传说装备");
+        let match_rewards = |left: &str, right: &str| {
+            event_reward_text::discriminate(&options, &[panel(left), panel(right)], |name| {
+                matches!(name, "RFS-17" | "云端漫游者")
+            })
+        };
         assert_eq!(
-            text_variant(&[tracks(), ship()]).unwrap().event,
-            "uk_905_s02_10a"
+            match_rewards("随机1张卡牌闪光", "随机获得稀有~传说装备"),
+            Match::Unique(0)
         );
-        assert!(text_variant(&[tracks(), panel("随机获得传说装备")]).is_none());
-        assert!(text_variant(&[None, ship()]).is_none());
-        assert!(text_variant(&[tracks(), None]).is_none());
+        for name in ["RFS-17", "云端漫游者"] {
+            assert_eq!(
+                match_rewards(
+                    "赋予1张随机卡牌瑟克洛斯闪光",
+                    &format!("获得装备[{name}],信用点增加40")
+                ),
+                Match::Unique(1)
+            );
+        }
+        for (right, expected) in [
+            ("获得装备[RFS-17]", Match::Incomplete(vec![1])),
+            ("获得装备[RFS-17],信用点减少40", Match::Conflict),
+            ("获得装备[RFS-17],信用点增加140", Match::Conflict),
+            ("获得装备[RFS-17],信用点不足40", Match::Conflict),
+            ("获得装备[未收录OCR名称],信用点增加40", Match::Conflict),
+            ("随机获得稀有~传说装备", Match::Conflict),
+        ] {
+            assert_eq!(
+                match_rewards("赋予1张随机卡牌瑟克洛斯闪光", right),
+                expected,
+                "{right}"
+            );
+        }
+        assert_eq!(
+            match_rewards("", "获得装备[RFS-17],信用点增加40"),
+            Match::Incomplete(vec![1])
+        );
+        assert_eq!(
+            match_rewards("随机1张卡牌闪光", "获得装备[RFS-17]"),
+            Match::Conflict
+        );
     }
 
     #[test]
@@ -1749,7 +2254,7 @@ mod tests {
             })
         });
         let events = [1, 2, 3].map(|i| json!({
-            "id":format!("uk_402_s01_13b-{i}"), "name":"渴望的品鉴", "options":labels.iter().map(|label| json!({"text":label,"outcomes":["获得奖励"],"conditions":[{}]})).collect::<Vec<_>>()
+            "id":format!("uk_402_s01_13b-{i}"), "name":"渴望的品鉴", "options":labels.iter().enumerate().map(|(index, label)| json!({"id":format!("option-{i}-{index}"), "text":label,"outcomes":["获得奖励"],"conditions":[{}]})).collect::<Vec<_>>()
         }));
         let mut catalog: Events = serde_json::from_value(json!({
             "version": 1, "categories": [], "bindings": {}, "legacyPreferences": {},
@@ -1759,21 +2264,23 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            gallery_appraisal_choice(&catalog, Some("渴望的品鉴"), false, &labels, &panels),
+            gallery_appraisal_branches(&catalog, Some("渴望的品鉴"), false, &labels, &panels)
+                .map(|branches| branches.len()),
             Some(3)
         );
         let mut reordered = labels.clone();
         reordered.swap(0, 1);
         assert_eq!(
-            gallery_appraisal_choice(&catalog, Some("渴望的品鉴"), false, &reordered, &panels),
+            gallery_appraisal_branches(&catalog, Some("渴望的品鉴"), false, &reordered, &panels),
             None
         );
         assert_eq!(
-            gallery_appraisal_choice(&catalog, None, false, &labels, &panels),
+            gallery_appraisal_branches(&catalog, None, false, &labels, &panels),
             None
         );
         assert_eq!(
-            gallery_appraisal_choice(&catalog, None, true, &labels, &panels),
+            gallery_appraisal_branches(&catalog, None, true, &labels, &panels)
+                .map(|branches| branches.len()),
             Some(3)
         );
         let mut unrelated = catalog.events[2].clone();
@@ -1781,7 +2288,7 @@ mod tests {
         unrelated["name"] = json!("不相同的事件");
         catalog.events.push(unrelated);
         assert_eq!(
-            gallery_appraisal_choice(&catalog, None, true, &labels, &panels),
+            gallery_appraisal_branches(&catalog, None, true, &labels, &panels),
             None
         );
     }
@@ -1873,15 +2380,24 @@ mod tests {
             })
         });
         let read = |index: &EventOcrCatalog, panels: &[Option<PanelText>]| {
-            index.catalog_bindings(&catalog, "新事件", &labels, panels)
+            index.catalog_bindings(&catalog, "新事件", panels)
         };
         assert_eq!(read(&index, &panels).unwrap()[0].options, ["b", "a"]);
+        let unread_neighbor = [
+            None,
+            panels[1].as_ref().map(|panel| PanelText {
+                label: panel.label.clone(),
+                body: panel.body.clone(),
+                ..Default::default()
+            }),
+        ];
         assert_eq!(
-            index.catalog_bindings(&catalog, "新事件", &labels[..1], &panels[..1]),
-            Err(IncompleteOptions)
+            read(&index, &unread_neighbor).unwrap()[0].options,
+            ["", "a"]
         );
+        assert_eq!(read(&index, &panels[..1]), Err(IncompleteOptions));
         assert_eq!(
-            index.catalog_bindings(&catalog, "同选项的其他事件", &labels, &panels),
+            index.catalog_bindings(&catalog, "同选项的其他事件", &panels),
             Err(UnknownOrder)
         );
         index.collection_only.insert("first".into());
@@ -1900,7 +2416,12 @@ mod tests {
         catalog.events.push(competing);
         index.by_title.get_mut("新事件").unwrap().push(1);
         assert_eq!(
-            index.catalog_bindings(&catalog, "新事件", &labels, &panels),
+            index.catalog_bindings(&catalog, "新事件", &panels),
+            Err(AmbiguousOrder)
+        );
+        catalog.events[0]["options"][1]["text"] = json!("调查");
+        assert_eq!(
+            index.catalog_bindings(&catalog, "新事件", &unread_neighbor),
             Err(AmbiguousOrder)
         );
     }

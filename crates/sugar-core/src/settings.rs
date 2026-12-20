@@ -1,5 +1,7 @@
 //! Validated v3-111 settings and detached DS1 transfers.
 mod codec;
+mod recommended;
+pub use recommended::{RecommendedBuild, recommended_catalog};
 mod compiler;
 mod options;
 mod profiles;
@@ -35,6 +37,7 @@ pub enum SettingsError {
     Invalid(&'static str),
     MissingControl(usize),
     InvalidControl(usize),
+    MinimumPt(&'static str, u16),
     TooLarge,
     UnsupportedCode,
     DamagedCode,
@@ -48,6 +51,10 @@ impl std::fmt::Display for SettingsError {
             Self::Invalid(field) => write!(f, "Invalid setting {field}"),
             Self::MissingControl(index) => write!(f, "Missing setting c{index}"),
             Self::InvalidControl(index) => write!(f, "Invalid setting c{index}"),
+            Self::MinimumPt(mode, value) => write!(
+                f,
+                "{mode}最低 PT 原值 {value} 超出范围，请在运行参数中重新选择。"
+            ),
             Self::TooLarge => f.write_str("Settings payload exceeds its size limit"),
             Self::UnsupportedCode => f.write_str("Unsupported settings code version"),
             Self::DamagedCode => f.write_str("Settings code is damaged or incomplete"),
@@ -112,6 +119,28 @@ impl<'a> SettingsCatalog<'a> {
 
     pub fn neutral_cards(&self) -> &crate::opening_neutral::NeutralCatalog {
         &self.neutral
+    }
+
+    pub fn memory_name(&self, index: u8) -> Option<&str> {
+        let title = self
+            .controls
+            .get(20)?
+            .options
+            .as_ref()?
+            .get(usize::from(index))?;
+        title
+            .strip_prefix("记忆：")
+            .or_else(|| title.strip_prefix("记忆:"))
+    }
+
+    pub fn recommended_destinies(&self) -> Vec<String> {
+        ["感应", "贪食", "激昂", "启示", "回忆", "摧残", "忍耐"]
+            .into_iter()
+            .filter(|name| {
+                self.opening_destinies.contains(name) && self.destiny_names.contains(name)
+            })
+            .map(String::from)
+            .collect()
     }
 
     fn primary_card(&self, values: &ControlValues) -> Result<&str> {
@@ -405,7 +434,113 @@ impl SugarSettings {
         else {
             return Err(SettingsError::Asset("settings-import.json"));
         };
-        Self::from_legacy(&json!(seed), catalog)
+        // Seed only a new profile. An empty saved order requests dynamic scoring.
+        let mut settings = Self::from_legacy(&json!(seed), catalog)?;
+        settings.run.destiny_priority = catalog.recommended_destinies();
+        Ok(settings)
+    }
+
+    /// Apply fresh farming goals while retaining the player's resource controls.
+    pub fn recommended_build(&self, catalog: &SettingsCatalog<'_>, id: &str) -> Result<Self> {
+        let plan = recommended_catalog()
+            .builds
+            .iter()
+            .find(|row| row.id == id)
+            .ok_or(SettingsError::Invalid("推荐方案"))?;
+        let zero = plan.mode == "零式";
+        let mode = usize::from(zero);
+        // S5 uses the live season entrance for 天幕, which has no Zero map slot.
+        let map = if zero {
+            catalog
+                .assets
+                .entry()
+                .maps
+                .iter()
+                .position(|row| row["name"] == plan.map)
+                .ok_or(SettingsError::Asset("推荐方案地图"))?
+                + 1
+        } else {
+            0
+        };
+        let mut draft = self.record(false);
+        let values = &mut draft["values"];
+        for field in [3, 17] {
+            values[format!("c{field}")] = json!(false);
+        }
+        for (field, slot) in EQUIP.into_iter().zip([
+            crate::GearSlot::Weapon,
+            crate::GearSlot::Armor,
+            crate::GearSlot::Accessory,
+        ]) {
+            let choices = plan.equipment_choices.by_slot(slot);
+            values[format!("c{}", field.enabled)] = json!(!choices.is_empty());
+            values[format!("c{}", field.strict)] = json!(u8::from(!choices.is_empty()));
+        }
+        values["c19"] = json!(1);
+        values["c20"] = json!(true);
+        values["c21"] = json!(plan.memory);
+        values["c22"] = json!(mode);
+        values["c23"] = json!(self.mode_choices[mode]);
+        values["c40"] = json!(map);
+        values["c42"] = json!(5);
+        draft["equipmentChoices"] = json!(plan.equipment_choices);
+        draft["seasonOptions"] = json!({
+            "season":5, "memory":plan.memory, "memoryStrict":true,
+            "mask":0, "maskStrict":self.season.mask_strict, "codexSeason":5,
+            "useCurrentDifficulty":self.season.use_current_difficulty,
+            "targetEnabled":{"engraving":false,"mask":false,"memory":true}
+        });
+        draft["eventPreferences"] = json!({});
+        draft["eventCombat"] = json!(false);
+        draft["eventRewardPriority"] = json!(EventPriority::DEFAULT);
+        let run = &self.run;
+        draft["runOptions"] = json!(RunSettings {
+            auto_character: Some(plan.character),
+            formation_members: run.known_formation_members(),
+            game_preset_code: Some(plan.game_preset_code.clone()),
+            destiny_priority: catalog.recommended_destinies(),
+            continue_after_qualified: true,
+            save_cleared_runs: run.save_cleared_runs,
+            safe_meditation: run.safe_meditation,
+            meditation_minimum: run.meditation_minimum,
+            claim_extra_rewards: run.claim_extra_rewards,
+            shop_refresh_limit: run.shop_refresh_limit,
+            shop_refresh_minimum: run.shop_refresh_minimum,
+            shop_removal_limit: run.shop_removal_limit,
+            shop_removal_minimum: run.shop_removal_minimum,
+            skip_removal_when_no_preset: run.skip_removal_when_no_preset,
+            recognition_locale: run.recognition_locale,
+            debug: run.debug,
+            action_evidence: run.action_evidence,
+            evidence_rounds: run.evidence_rounds,
+            event_evidence: run.event_evidence,
+            flash_evidence: run.flash_evidence,
+            shop_evidence_gear: run.shop_evidence_gear,
+            shop_evidence_cards: run.shop_evidence_cards,
+            collection_targets: run.collection_targets.clone(),
+            collection_missing_only: run.collection_missing_only,
+            ..Default::default()
+        });
+        let settings = Self::from_record(&draft, catalog, false)?;
+        settings.compile(catalog, false)?;
+        Ok(settings)
+    }
+
+    pub fn with_profile_details(
+        mut self,
+        character: Option<crate::entry::CultivationTarget>,
+        game_preset_code: Option<&str>,
+    ) -> Result<Self> {
+        if self.run.registered_formation() && character.is_none() {
+            return Err(SettingsError::Invalid("请为已登记的编队选择培养角色"));
+        }
+        if self.run.auto_character != character {
+            self.run.formation_slot = None;
+        }
+        self.run.auto_character = character;
+        self.run.formation_slot = self.run.cultivation_slot();
+        self.run.game_preset_code = options::game_preset_code(game_preset_code)?;
+        Ok(self)
     }
 
     pub fn decode_active(raw: &[u8], catalog: &SettingsCatalog<'_>) -> Result<Self> {

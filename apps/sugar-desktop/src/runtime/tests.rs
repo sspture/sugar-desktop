@@ -23,7 +23,25 @@ fn mumu_player_12_finds_its_manager_and_uses_the_bundled_adb() {
     assert!(needs_local_adb(adb, serial, None));
     assert!(!needs_local_adb(adb, serial, Some(shell.as_os_str())));
     assert!(!needs_local_adb(&shell.join("adb.exe"), serial, None));
-    assert!(!needs_local_adb(adb, "emulator-5554", None));
+    assert!(needs_local_adb(adb, "emulator-5554", None));
+    assert!(!needs_local_adb(
+        adb,
+        "emulator-5554",
+        Some(shell.as_os_str())
+    ));
+    assert!(!needs_local_adb(
+        &shell.join("adb.exe"),
+        "emulator-5554",
+        None
+    ));
+    for serial in [
+        "emulator-5555",
+        "emulator-05554",
+        "emulator-65536",
+        "emulator-+5554",
+    ] {
+        assert!(!needs_local_adb(adb, serial, None));
+    }
     assert!(!needs_local_adb(adb, "192.168.0.1:16384", None));
     assert!(display_driver_error(DriverError::Transport("ADB process spawn")).contains("adb.exe"));
     assert_eq!(
@@ -34,6 +52,107 @@ fn mumu_player_12_finds_its_manager_and_uses_the_bundled_adb() {
         bundled_mumu_adb(&install, "custom/adb.exe".into()),
         PathBuf::from("custom/adb.exe")
     );
+}
+
+#[test]
+fn ld_listing_rejects_an_old_list_or_a_stopped_instance() {
+    let tmp = tempfile::tempdir().unwrap();
+    for name in ["dnplayer.exe", "dnconsole.exe"] {
+        std::fs::write(tmp.path().join(name), []).unwrap();
+    }
+    let listing = LdListing {
+        id: 2,
+        installation: LdInstallation::discover(Some(tmp.path())).unwrap(),
+        instances: vec![
+            LdInstance {
+                id: 9,
+                name: "刷档实例".into(),
+                running: true,
+                pid: Some(90),
+                backend_pid: Some(91),
+                size: Some([720, 1280]),
+                dpi: Some(320),
+            },
+            LdInstance {
+                id: 4,
+                name: "未启动".into(),
+                running: false,
+                pid: None,
+                backend_pid: None,
+                size: None,
+                dpi: None,
+            },
+        ],
+    };
+    assert!(listing.select(Some(1), 9).is_err());
+    assert!(listing.select(Some(2), 4).is_err());
+    assert!(listing.select(Some(2), 0).is_err());
+    assert_eq!(listing.select(Some(2), 9).unwrap().id, 9);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+#[ignore = "requires a running local LDPlayer instance and national runtime assets; sends no inputs"]
+async fn ld_live_desktop_attach_disconnect_and_reconnect() {
+    let runtime = PathBuf::from(std::env::var_os("SUGAR_LDPLAYER_SMOKE_RUNTIME").unwrap());
+    let id: u32 = std::env::var("SUGAR_LDPLAYER_SMOKE_INDEX")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let assets = Assets::load_runtime(&runtime).unwrap();
+    let settings = SugarSettings::defaults(&SettingsCatalog::new(&assets).unwrap()).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let desktop = RuntimeManager::for_mode(tmp.path().join("logs"), false);
+    let started = Instant::now();
+    let list = desktop.list_ld_instances(None).await.unwrap();
+    let row = list.instances.iter().find(|row| row.id == id).unwrap();
+    assert!(row.running);
+    println!(
+        "LDPlayer query: {} ms, {} instance(s)",
+        started.elapsed().as_millis(),
+        list.instances.len()
+    );
+    let mut session = None;
+    for mode in [ConnectionMode::ReadOnly, ConnectionMode::InputEnabled] {
+        let request = ConnectRequest {
+            mode,
+            ..serde_json::from_value(json!({
+                "source": "ldPlayer", "instanceId": id, "instanceListId": list.list_id, "approved": true,
+            })).unwrap()
+        };
+        let start = Instant::now();
+        let snapshot = desktop
+            .connect(
+                request,
+                runtime.clone(),
+                settings.clone(),
+                None,
+                WatchdogPolicy::Pause,
+                RunLimit::default(),
+            )
+            .await
+            .unwrap();
+        println!(
+            "LDPlayer {mode:?}: connect {} ms, first capture {:?} ms, source {:?}",
+            start.elapsed().as_millis(),
+            snapshot.frame_ms,
+            snapshot.source_size
+        );
+        assert_eq!(snapshot.driver_source, Some(DeviceSource::LdPlayer));
+        let device_label = snapshot.device_label.as_deref().unwrap();
+        assert!(device_label.contains(&row.name) && device_label.ends_with(&format!("（{id}）")));
+        assert_eq!(snapshot.mode, Some(mode));
+        assert!(matches!(
+            snapshot.source_size,
+            Some([720, 1280] | [1280, 720])
+        ));
+        assert!(desktop.preview().await.unwrap().is_some());
+        assert!(snapshot.session_id.is_some());
+        assert_ne!(snapshot.session_id, session);
+        session = snapshot.session_id;
+        desktop.disconnect().await.unwrap();
+        assert!(desktop.preview().await.unwrap().is_none());
+    }
 }
 
 #[test]
@@ -220,6 +339,8 @@ fn cancelled_paid_refresh_log_includes_the_frame_and_ownership_blocker() {
         evidence: Some(evidence),
         last_decision: Some(Arc::new(sugar_runner::FrameDecision {
             sequence: 120,
+            verified_event_board: None,
+            confirmed_receipt: false,
             domain: sugar_core::round::DecisionDomain::Modal,
             step: step.clone(),
             modal_evidence: None,
@@ -254,6 +375,8 @@ fn cancelled_paid_refresh_log_includes_the_frame_and_ownership_blocker() {
         evidence: Some(Arc::new(fresh)),
         last_decision: Some(Arc::new(sugar_runner::FrameDecision {
             sequence: 120,
+            verified_event_board: None,
+            confirmed_receipt: false,
             domain: sugar_core::round::DecisionDomain::Modal,
             step: EngineStep::Wait(sugar_core::WaitReason::Idle),
             modal_evidence: Some(Arc::new(event.data["frame"]["evidence"].clone())),
@@ -276,6 +399,7 @@ fn fake_instance(id: u32, running: bool) -> InstanceInfo {
     InstanceInfo {
         id,
         running,
+        process_started: running,
         name: "fixture".into(),
         android_version: "13".into(),
         adb_host_ip: Some(std::net::Ipv4Addr::LOCALHOST.into()),
@@ -306,6 +430,8 @@ fn empty_goals() -> GoalLedger {
 
 pub(super) fn runner_status(state: RunState, pending: Vec<ReceiptEvidence>) -> RunStatus {
     RunStatus {
+        run_start_us: None,
+        confirmed_run_page: None,
         battle: None,
         route_navigation: true,
         state,
@@ -316,7 +442,9 @@ pub(super) fn runner_status(state: RunState, pending: Vec<ReceiptEvidence>) -> R
         consecutive_rounds: 0,
         consecutive_limit: 0,
         qualified_saves: 0,
+        entry_stop: None,
         qualified_limit: 0,
+        continue_after_goal: false,
         plan: Arc::new(sugar_core::strategy::BuildPlan::from_round(&Round::new(
             EngineConfig::default(),
             RoundConfig::default(),
@@ -338,16 +466,20 @@ pub(super) fn runner_status(state: RunState, pending: Vec<ReceiptEvidence>) -> R
 
 #[test]
 fn statistics_reports_verified_rounds_while_stopped() {
-    let view = RunStatus {
+    let mut view = RunStatus {
         completed_rounds: 5,
         consecutive_rounds: 2,
         ..runner_status(RunState::Stopped, Vec::new())
     };
+    view.statistics.elapsed_ms = Some(5_025_000);
+    view.statistics.round_elapsed_ms = Some(653_000);
     let mut snapshot = RuntimeSnapshot::default();
     snapshot.use_runner(&view);
     let snapshot = serde_json::to_value(snapshot).unwrap();
     assert_eq!(snapshot["completedRounds"], 5);
     assert_eq!(snapshot["consecutiveRounds"], 2);
+    assert_eq!(snapshot["elapsedMs"], 5_025_000);
+    assert_eq!(snapshot["roundElapsedMs"], 653_000);
 }
 
 #[tokio::test]
@@ -680,12 +812,71 @@ fn reconnect_reads_saved_targets_affixes_and_runtime_options() {
 #[test]
 fn instance_selection_rejects_missing_and_stopped_devices() {
     let id = 3;
-    let row = InstanceRow::from(select_instance(vec![fake_instance(id, true)], id).unwrap());
+    let row = model::InstanceRow::from(select_instance(&[fake_instance(id, true)], id).unwrap());
     assert_eq!(row.id, id);
     assert_eq!(row.adb_port, Some(16384));
     assert_eq!(row.adb_serial.as_deref(), Some("127.0.0.1:16384"));
-    assert!(select_instance(vec![fake_instance(id, false)], id).is_err());
-    assert!(select_instance(vec![fake_instance(id + 1, true)], id).is_err());
+    assert!(select_instance(&[fake_instance(id, false)], id).is_err());
+    assert!(select_instance(&[fake_instance(id + 1, true)], id).is_err());
+}
+
+#[test]
+fn mumu_selection_is_tied_to_the_displayed_list_even_when_ids_overlap() {
+    let temp = tempfile::tempdir().unwrap();
+    let list = |id, root: &str| {
+        let path = temp.path().join(root);
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("mumu-cli.exe"), []).unwrap();
+        MuMuListing {
+            id,
+            installation: MuMuInstallation::discover_at(path).unwrap(),
+            instances: vec![fake_instance(1, true)],
+        }
+    };
+    let first = list(1, "A");
+    let second = list(2, "B");
+    assert_ne!(first.installation.root(), second.installation.root());
+    assert!(first.select(Some(1), 1).is_ok());
+    assert!(second.select(Some(1), 1).is_err());
+    assert!(second.select(None, 1).is_err());
+    assert!(second.select(Some(2), 1).is_ok());
+}
+
+#[test]
+fn mumu_discovery_and_query_failures_keep_their_own_player_messages() {
+    for (error, expected) in [
+        (
+            DriverError::BackendUnavailable("MuMu installation"),
+            InstanceIssue::MissingInstallation,
+        ),
+        (
+            DriverError::BackendUnavailable("MuMu installation directory"),
+            InstanceIssue::InvalidDirectory,
+        ),
+        (
+            DriverError::BackendUnavailable("mumu-cli.exe"),
+            InstanceIssue::MissingManager,
+        ),
+        (
+            DriverError::BackendUnavailable("multiple MuMu installations"),
+            InstanceIssue::AmbiguousInstallation,
+        ),
+    ] {
+        assert_eq!(InstanceIssue::discovery(error), expected);
+    }
+    for (error, expected) in [
+        (DriverError::DeadlineExceeded, InstanceIssue::Timeout),
+        (
+            DriverError::Transport("invalid MuMu instance JSON"),
+            InstanceIssue::UnsupportedResponse,
+        ),
+        (
+            DriverError::Transport("MuMu instance query failed"),
+            InstanceIssue::QueryFailed,
+        ),
+    ] {
+        assert_eq!(InstanceIssue::query(error), expected);
+    }
 }
 
 #[test]
@@ -709,6 +900,29 @@ fn read_only_is_default_and_acceptance_rejects_input_even_when_approved() {
         requested_access(&request, false).unwrap(),
         DriverAccess::InputEnabled
     );
+}
+
+#[test]
+fn mayor_position_commands_are_only_available_at_an_unresolved_formation() {
+    let mut view = runner_status(RunState::Paused, vec![]);
+    let mut snapshot = RuntimeSnapshot::default();
+    for (name, actor) in [
+        ("cultivateTop", GoalActor::Top),
+        ("cultivateMiddle", GoalActor::Middle),
+        ("cultivateBottom", GoalActor::Bottom),
+    ] {
+        let request: ControlRequest = serde_json::from_value(json!({"action":name})).unwrap();
+        view.pause = Some(sugar_core::PauseReason::FormationPosition);
+        snapshot.use_runner(&view);
+        assert!(snapshot.choose_cultivation);
+        assert!(
+            matches!(plan_control(&view, &request), Ok(Control::ResumeWithPosition(a)) if a == actor)
+        );
+        view.pause = Some(sugar_core::PauseReason::FormationBlocked("请检查编队"));
+        snapshot.use_runner(&view);
+        assert!(!snapshot.choose_cultivation);
+        assert!(plan_control(&view, &request).is_err());
+    }
 }
 
 #[test]
@@ -741,8 +955,24 @@ fn pending_receipts_are_diagnostic_even_when_the_dice_guard_pauses() {
 
 #[tokio::test]
 async fn pending_receipts_allow_pause_resume_stop_start_and_disconnect() {
+    pending_controls(false).await;
+}
+
+#[tokio::test]
+async fn y07_control_and_disconnect_do_not_wait_for_the_log_writer() {
+    pending_controls(true).await;
+}
+
+async fn pending_controls(delayed: bool) {
     let temp = tempfile::tempdir().unwrap();
-    let manager = RuntimeManager::for_mode(temp.path().to_path_buf(), false);
+    let mut manager = RuntimeManager::for_mode(temp.path().to_path_buf(), false);
+    let writer = delayed.then(|| {
+        let platform =
+            crate::platform::PlatformStore::open(temp.path().to_path_buf(), vec![], None, true)
+                .unwrap();
+        manager.events = manager.events.clone().with_incidents(Arc::new(platform));
+        manager.events.delay_next_log_clear()
+    });
     let evidence = ReceiptEvidence {
         transaction: sugar_core::TransactionId(87),
         action: ActionTag::PaidRewardConfirm,
@@ -798,30 +1028,58 @@ async fn pending_receipts_allow_pause_resume_stop_start_and_disconnect() {
         },
     });
     let mut status = status;
-    manager.clear_logs().await.unwrap();
-    for (action, expected) in [
-        (ControlAction::Pause, RunState::Paused),
-        (ControlAction::Resume, RunState::Running),
-        (ControlAction::Stop, RunState::Idle),
-        (ControlAction::Start, RunState::Running),
-    ] {
-        manager
-            .control(
-                ControlRequest {
-                    action,
-                    battle: Default::default(),
-                },
-                None,
-            )
-            .await
+    let mut clear = Box::pin(manager.clear_records(
+        IncidentStore::new(temp.path().into()),
+        Cleanup {
+            logs: true,
+            automatic: false,
+            manual: false,
+            collection: false,
+        },
+    ));
+    let reply = if let Some(writer) = writer {
+        Some(
+            tokio::select! {reply=writer=>reply,_=&mut clear=>panic!("clear completed without writer")},
+        )
+    } else {
+        manager.clear_logs().await.unwrap();
+        None
+    };
+    tokio::time::timeout(Duration::from_secs(2), async {
+        for (action, expected) in [
+            (ControlAction::Pause, RunState::Paused),
+            (ControlAction::Resume, RunState::Running),
+            (ControlAction::Stop, RunState::Idle),
+            (ControlAction::Start, RunState::Running),
+        ] {
+            manager
+                .control(
+                    ControlRequest {
+                        action,
+                        battle: Default::default(),
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            await_status(&mut status, |view| view.state == expected)
+                .await
+                .unwrap();
+        }
+        manager.disconnect().await.unwrap();
+        assert!(manager.snapshot().await.pending.is_empty());
+    })
+    .await
+    .expect("controls blocked behind disk acknowledgement");
+    if let Some(reply) = reply {
+        reply
+            .send(Err(std::io::Error::other("模拟磁盘错误")))
             .unwrap();
-        await_status(&mut status, |view| view.state == expected)
-            .await
-            .unwrap();
+        let result = clear.await;
+        assert!(!result.logs_cleared && result.failures[0].contains("模拟磁盘错误"));
+    } else {
+        assert!(manager.clear_logs().await.unwrap() > 0);
     }
-    manager.disconnect().await.unwrap();
-    assert!(manager.snapshot().await.pending.is_empty());
-    assert!(manager.clear_logs().await.unwrap() > 0);
 }
 
 #[tokio::test]
@@ -883,8 +1141,9 @@ fn round_restart_enables_host_fallback_only_with_a_selected_serial() {
             let recovery = restart_for(
                 ConnectionMode::InputEnabled,
                 WatchdogPolicy::RestartRound { protect_qualified },
-                PathBuf::from("adb"),
-                serial.clone(),
+                serial
+                    .clone()
+                    .map(|serial| RestartGame::new("adb".into(), serial)),
             )
             .unwrap();
             let SessionRecovery::RestartRound {
@@ -953,7 +1212,10 @@ async fn start_uses_saved_script_and_stop_keeps_the_same_device_session() {
     ));
     let mut edit: Value = serde_json::from_slice(&settings.encode_active().unwrap()).unwrap();
     let prepared = prepare(assets_path, settings, None, RunLimit::default()).unwrap();
-    let manager = RuntimeManager::for_mode(temp.path().join("logs"), false);
+    let mut manager = RuntimeManager::for_mode(temp.path().join("logs"), false);
+    let store = Arc::new(StatisticsStore::open(temp.path().join("statistics.json")));
+    store.stage(super::statistics::tests::history(3));
+    manager.statistics = Some(store.clone());
     let frame = RgbaFrame::from_capture(vec![0; 1280 * 720 * 4], 1280, 720).unwrap();
     let driver = sugar_driver::ReplayDriver::new(vec![frame; 24], None).with_simulated_delivery([]);
     let session = manager
@@ -992,11 +1254,17 @@ async fn start_uses_saved_script_and_stop_keeps_the_same_device_session() {
         .await
         .unwrap();
     assert_eq!(status.borrow().quotas.copy, 1);
+    let first_start = status.borrow().run_start_us.expect("first task boundary");
+    assert!(manager.clear_statistics().await.is_err());
+    assert_eq!(manager.statistics_page(0, false, 0).await["totalRounds"], 3);
     manager
         .control(request(ControlAction::Stop), None)
         .await
         .unwrap();
     assert_eq!(status.borrow().state, RunState::Idle);
+    manager.clear_statistics().await.unwrap();
+    assert_eq!(manager.statistics_page(0, false, 0).await["totalRounds"], 0);
+    assert_eq!(status.borrow().statistics.generation(), 1);
     assert_eq!(
         manager.snapshot().await.mode,
         Some(ConnectionMode::InputEnabled)
@@ -1017,6 +1285,14 @@ async fn start_uses_saved_script_and_stop_keeps_the_same_device_session() {
         .await
         .unwrap();
     assert_eq!(status.borrow().quotas.copy, 2);
+    assert!(
+        status
+            .borrow()
+            .run_start_us
+            .is_some_and(|start| start > first_start)
+    );
+    assert_eq!(status.borrow().statistics.generation(), 1);
+    assert_eq!(manager.statistics_page(0, false, 0).await["totalRounds"], 0);
     assert!(!status.borrow().route_navigation);
     manager
         .control(request(ControlAction::Stop), None)
@@ -1104,6 +1380,8 @@ async fn current_decision_updates_from_waits_without_logging_every_frame() {
                 title: sugar_core::route_events::EventTitle::Verified,
                 name: Some("可能性画廊".into()),
                 choice: None,
+                declaration_reason: None,
+                declaration_stage: None,
                 text_review: None,
                 fallback_ocr_lines: None,
                 safe_exits: None,

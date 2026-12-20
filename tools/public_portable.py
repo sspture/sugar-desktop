@@ -19,6 +19,8 @@ NOTICE = "licenses/来源与说明.txt"
 RUNTIME = "resources/runtime-data.zip"
 KIT_HASH = "85dfca4c0e276a29521dd19f0184db0bbb319f636afd96f17a2c4d443a40af9b"
 RUNTIME_HASH = "13310406973ae7ab4043c7c9df0a95d9980bae00027ad815b5cb02032145e54d"
+DECLARATION_RUNTIME_HASH = "194d61e530bd00e93971b530a97aa574fdcf69a343316976d25e4b5261eb243b"
+MEMORY_RUNTIME_HASH = "55dbe607039ff833f366c9af0ab51fa7cd7d9f76a954c73f65fcb79415b6907d"
 KIT_RUNTIME_HASH = "83c0495b97843a26748f634c6f7d47e86d6ebe6f26362a06fb443118cb78ad98"
 RUNTIME_FILES = set("""
 mask_effects.json controls.json entry_data.json model_data.json object_data.json
@@ -47,13 +49,22 @@ def check_runtime(data, *, legacy=False):
         require(not extra, f"未批准的运行资源 {sorted(extra)}")
         require(len(names) == len(set(names)) == len(approved), "运行资源重复或缺失")
         require(archive.testzip() is None, "运行资源损坏")
-    require(digest(data) == (KIT_RUNTIME_HASH if legacy else RUNTIME_HASH), "运行资源内容未经复核")
+    accepted = {KIT_RUNTIME_HASH} if legacy else {
+        RUNTIME_HASH, DECLARATION_RUNTIME_HASH, MEMORY_RUNTIME_HASH
+    }
+    require(digest(data) in accepted, "运行资源内容未经复核")
 
 
 def checked_zip(path, expected):
     data = path.read_bytes()
     require(digest(data) == expected, f"来源包校验失败 {path}")
     return ZipFile(io.BytesIO(data))
+
+
+def check_release_notes(data, version):
+    first = re.search(r"^v([\d.]+)（([\d-]+)）", data.decode("utf-8-sig"), re.M)
+    require(first and first[1] == version, "累计说明首个版本不匹配")
+    return first[2]
 
 
 def verify(package, kit, *, legacy=False):
@@ -101,13 +112,12 @@ def build(args):
     offset = struct.unpack_from("<I", exe, 60)[0]
     require(exe[offset:offset + 6] == b"PE\0\0\x64\x86" and commit.encode() in exe,
             "EXE 平台或提交不匹配")
-    first = re.search(r"^v([\d.]+)（([\d-]+)）", kit[NOTES].decode("utf-8-sig"), re.M)
-    require(first and first[1] == version, "累计说明首个版本不匹配")
+    release_date = check_release_notes(kit[NOTES], version)
     kit[NOTICE] = kit[NOTICE].replace(b"0.2.18", version.encode())
     for n, sha in (meta["ocr_models"] | meta["directml_files"]).items():
         require(digest(kit[n]) == sha, f"OCR 组件校验失败 {n}")
     meta.update(version=version, commit=commit, base_commit=commit, source_dirty=False,
-                release_date=first[2], test_build=f"v{version}-win-x64", exe_bytes=len(exe),
+                release_date=release_date, test_build=f"v{version}-win-x64", exe_bytes=len(exe),
                 exe_sha256=digest(exe), runtime_data_sha256=digest(kit[RUNTIME]))
     kit["release.json"] = (json.dumps(meta, ensure_ascii=False, indent=2) + "\n").encode()
 

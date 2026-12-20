@@ -52,8 +52,20 @@ fn first_action(
     view: &RoundObservation,
     tag: ActionTag,
 ) -> (u64, u64, ActionIntent) {
-    for (index, now) in (100..=1600).step_by(150).enumerate() {
-        let seq = index as u64 + 1;
+    first_action_after(round, page, view, tag, 0, 0)
+}
+
+fn first_action_after(
+    round: &mut Round,
+    page: PageId,
+    view: &RoundObservation,
+    tag: ActionTag,
+    previous_at: u64,
+    previous_seq: u64,
+) -> (u64, u64, ActionIntent) {
+    for (index, offset) in (100..=1600).step_by(150).enumerate() {
+        let now = previous_at + offset;
+        let seq = previous_seq + index as u64 + 1;
         let step = round.on_frame(now, FrameSnapshot::known(seq, page), view);
         if matches!(step.engine, EngineStep::Act(_)) {
             return (now, seq, tap(step.engine, tag));
@@ -273,6 +285,7 @@ fn pending_clinic_request_only_blocks_unowned_popups_not_the_treatment_room() {
     let mut config = RoundConfig::default();
     config.common.clinic = ClinicMode::Gold;
     let mut run = round(config);
+    run.entry.begin_new_run(0);
     run.common
         .restore_storage_disposition(StorageDisposition::Discard);
     let mut view = RoundObservation::default();
@@ -364,9 +377,7 @@ fn storage_continue_and_memory_replacement_confirm_without_ocr() {
 #[test]
 fn ordinary_and_god_codex_claims_follow_different_modal_paths() {
     for god in [false, true] {
-        let mut config = RoundConfig::default();
-        config.codex.allow_god = god;
-        let mut run = round(config);
+        let mut run = round(RoundConfig::default());
         let mut view = RoundObservation::default();
         for slot in &mut view.codex.candidates {
             slot.storage = if god {
@@ -375,12 +386,24 @@ fn ordinary_and_god_codex_claims_follow_different_modal_paths() {
                 StorageClass::Ordinary
             };
         }
-        let (now, seq, select) = first_action(
-            &mut run,
-            PageId::CodexReward,
-            &view,
-            ActionTag::CodexRewardSelect,
-        );
+        let (now, seq, select) = if god {
+            (1..=50)
+                .find_map(|seq| {
+                    let now = seq * 250;
+                    let step =
+                        run.on_frame(now, FrameSnapshot::known(seq, PageId::CodexReward), &view);
+                    matches!(step.engine, EngineStep::Act(_))
+                        .then(|| (now, seq, tap(step.engine, ActionTag::CodexRewardSelect)))
+                })
+                .expect("free no-storage reward uses the existing late fallback")
+        } else {
+            first_action(
+                &mut run,
+                PageId::CodexReward,
+                &view,
+                ActionTag::CodexRewardSelect,
+            )
+        };
         deliver(&mut run, now + 10, &select);
         view.codex
             .candidates
@@ -1212,7 +1235,21 @@ fn training_confirms_directly_and_consultation_requires_verified_ocr() {
         view.common.clinic.patient_present = Some(true);
         view.common.clinic.patient_focused = Some(true);
         view.common.clinic.consultation_available = Some(true);
-        let (now, seq, action) = first_action(&mut round, page, &view, tag);
+        let (previous_at, previous_seq) = if page == PageId::Waypoint50 {
+            round.entry.begin_new_run(0);
+            let (now, seq, treat) = first_action(
+                &mut round,
+                PageId::CollapseNotice,
+                &view,
+                ActionTag::CollapseTreat,
+            );
+            deliver(&mut round, now + 10, &treat);
+            (now + 10, seq)
+        } else {
+            (0, 0)
+        };
+        let (now, seq, action) =
+            first_action_after(&mut round, page, &view, tag, previous_at, previous_seq);
         assert_eq!(action.input, InputCommand::Tap(LogicalPoint(point)));
         round.control(now + 10, EngineEvent::Delivery(action.attempt, report));
         assert_eq!(

@@ -46,7 +46,9 @@ pub enum Control {
     StartConfigured(ConfiguredStart),
     Pause,
     Resume,
+    ResumeWithPosition(sugar_core::GoalActor),
     StopRun,
+    ClearStatistics(Box<StatisticsSnapshot>),
     /// End the device session and terminate the actor.
     Stop,
     RouteNavigation(bool),
@@ -70,6 +72,8 @@ pub enum RunState {
 
 #[derive(Clone, Debug)]
 pub struct RunStatus {
+    pub run_start_us: Option<u64>,
+    pub confirmed_run_page: Option<PageId>,
     pub battle: Option<crate::BattleReport>,
     pub route_navigation: bool,
     pub state: RunState,
@@ -80,7 +84,9 @@ pub struct RunStatus {
     pub consecutive_rounds: u16,
     pub consecutive_limit: u16,
     pub qualified_saves: u16,
+    pub entry_stop: Option<sugar_core::entry::EntryStop>,
     pub qualified_limit: u16,
+    pub continue_after_goal: bool,
     pub plan: Arc<BuildPlan>,
     pub statistics: StatisticsSnapshot,
     pub checkpoint: f64,
@@ -219,7 +225,7 @@ impl<D: DeviceDriver, O: Observer> Runner<D, O> {
         let (events, event_rx) = broadcast::channel(256);
         let (status, status_rx) = watch::channel(status_from(
             &round,
-            (RunState::Idle, None),
+            (RunState::Idle, None, None),
             None,
             None,
             None,
@@ -491,7 +497,7 @@ impl<D: DeviceDriver> Actor<D> {
         let previous = Arc::clone(&self.status.borrow().ledger);
         self.status.send_replace(status_from(
             &self.round,
-            (self.state, self.pause),
+            (self.state, self.pause, self.run_start_us),
             Some(previous),
             self.diagnosis.clone(),
             self.image.clone(),
@@ -519,6 +525,10 @@ impl<D: DeviceDriver> Actor<D> {
 
     async fn command(&mut self, control: Control) {
         match control {
+            Control::ClearStatistics(empty) if self.state == RunState::Idle => {
+                self.statistics = RunStatistics::default();
+                self.statistics.restore(&empty);
+            }
             Control::StartConfigured(request) => {
                 self.configure_start(request).await;
                 return;
@@ -550,7 +560,14 @@ impl<D: DeviceDriver> Actor<D> {
                 }
                 self.release().await;
             }
-            Control::Resume if self.state == RunState::Paused => {
+            Control::Resume | Control::ResumeWithPosition(_) if self.state == RunState::Paused => {
+                if let Control::ResumeWithPosition(actor) = control {
+                    if self.pause != Some(PauseReason::FormationPosition) {
+                        return;
+                    }
+                    self.round.choose_cultivation(actor);
+                    self.sync_observation_config();
+                }
                 self.statistics.resume(self.now());
                 self.state = RunState::Running;
                 self.pause = None;
@@ -869,6 +886,14 @@ impl<D: DeviceDriver> Actor<D> {
                 }
                 Some(Arc::new(FrameDecision {
                     sequence: diagnosis.frame.sequence,
+                    verified_event_board: crate::player_diagnostics::verified_event_board(
+                        &observed.rules.route.event,
+                    ),
+                    confirmed_receipt: crate::player_diagnostics::confirmed_receipt(
+                        self.round.engine.frame_confirmed(diagnosis.frame),
+                        diagnosis.frame,
+                        &step.engine,
+                    ),
                     domain: step.domain,
                     step: step.engine.clone(),
                     modal_evidence: if step.modal_decision.is_some() || step.notice_reason.is_some()
@@ -959,20 +984,22 @@ impl<D: DeviceDriver> Actor<D> {
                     map: self.round.config.run_map().map(str::to_owned),
                 });
             }
-            let fallback_ordinal = event_decision
-                .as_ref()
-                .and_then(|decision| decision.choice.as_ref())
-                .filter(|choice| choice.fallback)
-                .map(|choice| choice.ordinal);
+            let event_decision = event_decision.map(Arc::new);
             self.emit(RunEvent::Decision(
                 engine.clone(),
-                event_decision.map(Arc::new),
+                event_decision.clone(),
                 route_decision.map(Arc::new),
                 self.diagnosis.clone(),
             ));
             self.publish();
             self.emit_frame_timing(timing, "observed");
-            self.observe_incident(&engine, &observed.rules, fallback_ordinal);
+            self.observe_incident(
+                &engine,
+                &observed.rules,
+                event_decision
+                    .as_ref()
+                    .and_then(|decision| decision.choice.as_ref()),
+            );
             self.apply_step(engine, true).await;
             due = Instant::now() + Duration::from_millis(interval).max(MIN_FRAME_INTERVAL);
         }
@@ -991,7 +1018,7 @@ impl<D: DeviceDriver> Actor<D> {
         &mut self,
         step: &EngineStep,
         rules: &RoundObservation,
-        fallback_ordinal: Option<usize>,
+        event_choice: Option<&sugar_core::route_events::EventDecisionChoice>,
     ) {
         let now_ms = self.now();
         let page_loop = self.round.engine.take_repeated_page_loop();
@@ -1019,7 +1046,7 @@ impl<D: DeviceDriver> Actor<D> {
             image,
             diagnosis,
             rules,
-            fallback_ordinal,
+            event_choice,
         };
         let progressed = trace.progress(&view, round, escaping, self.round.common.flow.escape_seen);
         if trace.intervening() {
@@ -1101,6 +1128,7 @@ impl<D: DeviceDriver> Actor<D> {
     fn emit_incident(&self, mut incident: DiagnosticIncident) {
         use serde_json::json;
         let config = &self.round.config;
+        let position = self.round.cultivation_position();
         if let Some(run_start_us) = self.run_start_us {
             incident.details["runStartUs"] = json!(run_start_us);
         }
@@ -1110,7 +1138,13 @@ impl<D: DeviceDriver> Actor<D> {
             "element": config.run_element(),
             "map": config.run_map(),
             "configuredDifficulty": format!("{:?}", config.entry.difficulty),
-            "actor": format!("{:?}", config.recipient.actor),
+            "actor": position.map(|position| format!("{:?}", position.actor)),
+            "cultivation": {
+                "character": config.entry.auto_character,
+                "formationSlot": config.entry.formation_slot.map(|slot| slot.label()),
+                "position": position.map_or("待定位", |position| position.actor.label()),
+                "source": position.map(|position| position.source.label()),
+            },
         });
         if incident.details["recoveryEpisode"] == true {
             incident.details["goals"] = json!(self.round.goals.progress_rows().iter().map(|row| json!({
@@ -1547,12 +1581,21 @@ impl<D: DeviceDriver> Actor<D> {
     fn sync_observation_config(&mut self) {
         let before = &self.observation_config;
         let after = &self.round.config;
-        if before.entered_codex != after.entered_codex
+        // Only the formation needs job recognition.
+        let auto_character = after
+            .entry
+            .auto_character
+            .filter(|_| matches!(self.round.entry.last_business(), Some(PageId::Formation)));
+        if before.entry.auto_character != auto_character
+            || before.recipient.actor != after.recipient.actor
+            || before.entered_codex != after.entered_codex
             || before.run_season() != after.run_season()
             || before.run_element() != after.run_element()
             || before.run_map() != after.run_map()
         {
-            self.observation_config = Arc::new(after.clone());
+            let mut observation = after.clone();
+            observation.entry.auto_character = auto_character;
+            self.observation_config = Arc::new(observation);
         }
     }
 
@@ -1592,14 +1635,23 @@ fn page_signature(
 
 fn status_from(
     round: &Round,
-    (state, pause): (RunState, Option<PauseReason>),
+    (state, pause, run_start_us): (RunState, Option<PauseReason>, Option<u64>),
     previous: Option<Arc<GoalLedger>>,
     diagnosis: Option<Arc<Diagnosis>>,
     latest_image: Option<RgbaFrame>,
     frame_ms: Option<f64>,
     statistics: StatisticsSnapshot,
 ) -> RunStatus {
+    let page = diagnosis.as_ref().map(|view| view.frame);
     RunStatus {
+        run_start_us,
+        confirmed_run_page: page
+            .filter(|frame| {
+                frame.indicates_run()
+                    && crate::player_diagnostics::business_frame(*frame)
+                    && round.engine.frame_confirmed(*frame)
+            })
+            .map(|frame| frame.page),
         battle: crate::BattleReport::from_round(
             round,
             statistics.elapsed_ms.unwrap_or_default(),
@@ -1608,13 +1660,19 @@ fn status_from(
         route_navigation: !round.config.disable_route_survey,
         state,
         mode: round.engine.mode(),
-        page: diagnosis.as_ref().map(|view| view.frame),
+        page,
         status: round.goals.status(),
-        completed_rounds: round.entry.completed_rounds(),
-        consecutive_rounds: round.entry.consecutive_rounds(),
+        completed_rounds: statistics
+            .elapsed_ms
+            .map_or(0, |_| round.entry.completed_rounds()),
+        consecutive_rounds: statistics
+            .elapsed_ms
+            .map_or(0, |_| round.entry.consecutive_rounds()),
         consecutive_limit: round.config.entry.complete_rounds,
-        qualified_saves: round.qualified_saves(),
+        qualified_saves: statistics.elapsed_ms.map_or(0, |_| round.qualified_saves()),
+        entry_stop: round.entry.stop,
         qualified_limit: round.config.entry.qualified_saves,
+        continue_after_goal: round.config.entry.continue_after_goal,
         plan: Arc::new(BuildPlan::from_round(round)),
         statistics,
         checkpoint: round.goals.checkpoint(),
@@ -1777,9 +1835,63 @@ mod tests {
         )
     }
 
+    #[test]
+    fn diagnostic_uses_the_effective_cultivation_source_and_hides_unlocated_legacy_actor() {
+        use serde_json::json;
+        use sugar_core::entry::{CultivationTarget, FormationSlot, RegisteredFormation};
+
+        let mut base = round();
+        let target = CultivationTarget::from_name("海德玛丽").unwrap();
+        base.config.entry.auto_character = Some(target);
+        base.config.entry.formation_slot = Some(FormationSlot::Middle);
+        let registered = RegisteredFormation::new(
+            ["九", "海德玛丽", "罗丝薇瑟"].map(CultivationTarget::from_name),
+            target,
+        );
+        for (formation, manual, actor, position, source) in [
+            (None, None, None, "待定位", None),
+            (registered, None, Some("Bottom"), "下位", Some("已登记编队")),
+            (
+                registered,
+                Some(GoalActor::Middle),
+                Some("Middle"),
+                "中位",
+                Some("本次手选"),
+            ),
+        ] {
+            let mut config = base.config.clone();
+            config.entry.registered_formation = formation;
+            let mut round = Round::new(EngineConfig::default(), config, base.goals.clone(), 0);
+            if let Some(actor) = manual {
+                round.choose_cultivation(actor);
+            }
+            let (runner, mut channels) = Runner::new(
+                TimedDriver::new(ReplayDriver::new(Vec::new(), None), Duration::from_secs(1)),
+                NoFrames,
+                round,
+            );
+            runner.actor.emit_incident(DiagnosticIncident {
+                key: "test".into(),
+                title: "test".into(),
+                frames: vec![],
+                details: json!({}),
+            });
+            let RunEvent::DiagnosticIncident(record) = channels.events.try_recv().unwrap() else {
+                panic!("expected diagnostic");
+            };
+            assert_eq!(record.details["task"]["actor"], json!(actor));
+            assert_eq!(
+                record.details["task"]["cultivation"],
+                json!({
+                    "character": "海德玛丽", "formationSlot": "中间", "position": position, "source": source,
+                })
+            );
+        }
+    }
+
     #[tokio::test]
     async fn battle_takeover_keeps_the_trigger_frame_after_engine_hold() {
-        use sugar_core::combat::Strategy;
+        use sugar_core::combat::{GAME_AUTO_UNAVAILABLE, Strategy};
 
         struct LockedAuto;
         impl Observer for LockedAuto {
@@ -1862,10 +1974,7 @@ mod tests {
         assert_eq!(record.details["reason"], "BattleTakeover");
         assert_eq!(record.details["sequence"], frame.frame.sequence);
         assert_eq!(record.details["pageId"], PageId::Battle.raw());
-        assert_eq!(
-            record.details["combatReason"],
-            "本场游戏自律已锁定，可切换友纪出牌"
-        );
+        assert_eq!(record.details["combatReason"], GAME_AUTO_UNAVAILABLE);
         let index = record.details["evidenceFrames"]["failure"]["index"]
             .as_u64()
             .unwrap() as usize;
@@ -2453,6 +2562,8 @@ mod tests {
         let mut round = round();
         round.config.entry.chapter = Chapter::Zero;
         round.config.codex.zero_chapter = true;
+        round.config.codex.target =
+            sugar_core::codex_entry::CodexTarget::Remembered { element: None };
         round.config.season.season = Season::S5;
         round.config.neutral_season = Some(5);
         round.config.codex.maps = ["预设地图", "实际地图"]
@@ -2531,6 +2642,23 @@ mod tests {
             recorded.recv().await.unwrap(),
             (Season::S3, Some("实际地图".into()), Some(3), 1)
         );
+
+        let next_actor = if actor.round.goals.actor() == sugar_core::GoalActor::Top {
+            sugar_core::GoalActor::Bottom
+        } else {
+            sugar_core::GoalActor::Top
+        };
+        actor.command(Control::Pause).await;
+        actor.command(Control::ResumeWithPosition(next_actor)).await;
+        assert_eq!(actor.state, RunState::Paused);
+        assert_ne!(actor.round.goals.actor(), next_actor);
+        actor.round.config.entry.auto_character =
+            sugar_core::entry::CultivationTarget::from_name("海德玛丽");
+        actor.pause = Some(PauseReason::FormationPosition);
+        actor.command(Control::ResumeWithPosition(next_actor)).await;
+        assert_eq!(actor.state, RunState::Running);
+        assert_eq!(actor.status.borrow().ledger.actor(), next_actor);
+        assert_eq!(actor.observation_config.recipient.actor, next_actor);
 
         let previous = Arc::clone(&actor.observation_config);
         actor.command(Control::StopRun).await;

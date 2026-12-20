@@ -4,7 +4,7 @@ use std::{
 };
 
 use sugar_core::Recovery;
-use sugar_driver::{AdbDriver, TimedDriver};
+use sugar_driver::{AdbDriver, DriverAccess, LdAdbBinding, TimedDriver};
 use sugar_runner::{CN_GAME_PACKAGE, RecoveryFuture};
 use tokio::{process::Command, sync::oneshot};
 
@@ -16,16 +16,20 @@ const REFRESH_TIMEOUT: Duration = Duration::from_secs(3);
 const START_TIMEOUT: Duration = Duration::from_secs(10);
 const VERIFY_START_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// A game restart is tied to the selected serial and the recovery policy of the active run.
+/// A game restart keeps the device selected for the active run.
 #[derive(Clone)]
-pub(super) struct RestartGame {
-    adb: PathBuf,
-    serial: String,
+pub(super) enum RestartGame {
+    Serial { adb: PathBuf, serial: String },
+    LdPlayer(LdAdbBinding),
 }
 
 impl RestartGame {
     pub fn new(adb: PathBuf, serial: String) -> Self {
-        Self { adb, serial }
+        Self::Serial { adb, serial }
+    }
+
+    pub fn ldplayer(binding: LdAdbBinding) -> Self {
+        Self::LdPlayer(binding)
     }
 
     pub fn restart(
@@ -73,9 +77,14 @@ struct AdbSession<'a> {
 
 impl<'a> AdbSession<'a> {
     fn new(target: &'a RestartGame) -> Result<Self, String> {
-        let probe = AdbDriver::read_only(&target.adb, target.serial.clone())
-            .map_err(|error| format!("{error:?}"))?
-            .with_loopback_reconnect();
+        let probe = match target {
+            RestartGame::Serial { adb, serial } => AdbDriver::read_only(adb, serial)
+                .map(AdbDriver::with_loopback_reconnect)
+                .map_err(|error| format!("{error:?}")),
+            RestartGame::LdPlayer(binding) => binding
+                .driver(DriverAccess::ReadOnly)
+                .map_err(super::display_driver_error),
+        }?;
         Ok(Self {
             target,
             probe: TimedDriver::new(probe, super::DRIVER_TIMEOUT),
@@ -92,7 +101,13 @@ impl RecoveryDevice for AdbSession<'_> {
     }
 
     async fn shell(&mut self, arguments: &[&str]) -> Result<String, String> {
-        adb_shell(&self.target.adb, &self.target.serial, arguments).await
+        match self.target {
+            RestartGame::Serial { adb, serial } => adb_shell(adb, serial, arguments).await,
+            RestartGame::LdPlayer(binding) => binding
+                .recovery_shell(arguments)
+                .await
+                .map_err(super::display_driver_error),
+        }
     }
 }
 

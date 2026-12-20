@@ -543,6 +543,15 @@ impl CommonState {
                 self.allow_treatment =
                     page == PageId::CollapseNotice && self.linked_page != Some(PageId::Waypoint50);
                 self.linked_page = Some(page);
+                if !matches!(
+                    page,
+                    PageId::CollapseNotice
+                        | PageId::Waypoint50
+                        | PageId::ClinicReport
+                        | PageId::Story
+                ) {
+                    self.clinic_requested = false;
+                }
                 if !reward_page(page) {
                     self.extra_reward_handled = false;
                 }
@@ -1080,7 +1089,9 @@ pub(crate) fn decide_common_after_priority(
         ExplorationResult => tap(ExplorationResultContinue, CONTINUE, Advanced),
         StorageList => storage(ctx, cfg, obs, state),
         CollapseNotice => {
-            let treat = cfg.clinic != ClinicMode::Disabled && state.allow_treatment;
+            let treat = obs.storage.owned_run
+                && cfg.clinic != ClinicMode::Disabled
+                && state.allow_treatment;
             if treat {
                 tap(CollapseTreat, LogicalPoint::new(865, 659), Departed)
             } else {
@@ -1094,12 +1105,13 @@ pub(crate) fn decide_common_after_priority(
         Waypoint50 => clinic_room(ctx, cfg, obs, state),
         ClinicReport => tap(ClinicReportConfirm, LogicalPoint::new(1000, 587), Departed),
         Clinic => {
-            if state.clinic_payment.is_some() {
-                RuleDecision::Idle
-            } else if cfg.clinic == ClinicMode::Gold {
-                transaction(ClinicConfirm, LogicalPoint::new(888, 504), obs.transaction)
-            } else {
+            if cfg.clinic != ClinicMode::Gold || (obs.storage.owned_run && !state.clinic_requested)
+            {
                 tap(ClinicCancel, LogicalPoint::new(445, 506), Departed)
+            } else if state.clinic_payment.is_some() {
+                RuleDecision::Idle
+            } else {
+                transaction(ClinicConfirm, LogicalPoint::new(888, 504), obs.transaction)
             }
         }
         _ => return None,
@@ -1353,6 +1365,9 @@ fn clinic_room(
 ) -> RuleDecision {
     use ActionTag::*;
     let back = || tap(WaypointReturn, WAYPOINT_RETURN, Completion::Departed);
+    if cfg.clinic == ClinicMode::Disabled || !obs.storage.owned_run || !state.clinic_requested {
+        return back();
+    }
     let age = ctx.now_ms.saturating_sub(state.entered_at);
     if let Some(payment) = state.clinic_payment {
         if payment.token.is_some() {
@@ -1376,9 +1391,6 @@ fn clinic_room(
             WAYPOINT_RETURN,
             Completion::Departed,
         );
-    }
-    if cfg.clinic == ClinicMode::Disabled {
-        return back();
     }
     match obs.clinic.patient_present {
         Some(true) => {}
@@ -1441,8 +1453,11 @@ fn storage(
     state: &mut CommonState,
 ) -> RuleDecision {
     let mut evidence = obs.storage;
+    let owned = evidence.owned_run;
+    let debug = cfg.debug && owned;
     let cultivation = usize::from(evidence.cultivation_slot);
-    if cfg.debug && cultivation >= evidence.removable.len() {
+    let cultivation_known = cultivation < evidence.removable.len();
+    if debug && !cultivation_known {
         return hold();
     }
     let flow = state.flow;
@@ -1450,13 +1465,13 @@ fn storage(
     let save_unqualified = cfg.save_cleared_runs || evidence.save_unqualified_clear;
     let clear = flow.boss && flow.cleared;
     let failed_or_aborted = flow.failed || flow.escape_seen;
-    let keep = !evidence.owned_run
-        || !failed_or_aborted
-            && (qualified
-                || evidence.required_status == Some(GoalStatus::Unverified)
-                || flow.result && (evidence.season_preferences_only || save_unqualified && clear));
-    // Without a verified cultivation index, no row may be assumed safe to delete.
-    let can_delete = cultivation < evidence.removable.len() && !ctx.has_suspended;
+    let keep = owned
+        && !failed_or_aborted
+        && (qualified
+            || evidence.required_status == Some(GoalStatus::Unverified)
+            || flow.result && (evidence.season_preferences_only || save_unqualified && clear));
+    // A known run can retain its cultivation row. An unowned settlement discards all visible rows.
+    let can_delete = (!owned || cultivation_known) && !ctx.has_suspended;
     for (slot, removable) in evidence.removable.iter_mut().enumerate() {
         if keep && slot == cultivation {
             continue;
@@ -1487,14 +1502,10 @@ fn storage(
             return tap(ActionTag::StorageDelete, point, Completion::SamePage);
         }
     }
-    if !evidence.owned_run {
-        state.storage_offer = None;
-        return tap(ActionTag::StorageContinue, CONTINUE, Completion::Advanced);
-    }
     let mut disposition = StorageDisposition::Discard;
-    if !cfg.debug {
+    if !debug {
         let target = evidence.removable.get(cultivation).copied().flatten();
-        let uncertain = cultivation >= evidence.removable.len()
+        let uncertain = (owned && !cultivation_known)
             || evidence.removable.iter().enumerate().any(|(slot, ready)| {
                 if keep && slot == cultivation {
                     ready.is_none()
@@ -1552,7 +1563,7 @@ fn storage(
             || evidence.track_cultivation_receipt
             || save_unqualified
             || evidence.season_preferences_only);
-    state.storage_offer = Some(StorageReturn {
+    state.storage_offer = owned.then_some(StorageReturn {
         disposition,
         untreated_collapse: evidence.cultivation_collapsed,
         manual_collapse: false,

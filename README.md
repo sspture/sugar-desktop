@@ -30,6 +30,8 @@ python tools/public_portable.py ./kits/Sugar-v0.2.18-win-x64.zip target/public-c
 
 公开包统一通过此入口生成。脚本核对来源包、程序提交、累计说明、模型、内层文件清单和资源摘要，再复查成包内容。运行资源或依赖有变更时先独立复核新清单。不要从测试包、本机安装目录或 Oracle 测试数据直接打包。输出仅供本地复审，不自动上传。
 
+GitHub 使用上面的默认构建，公开包省略游戏角色头像和装备图标。本地测试版和群便携版构建时追加 `--features catalog-art --target-dir target/catalog-art`，以独立目录保存有图版。程序从 EXE 同级的 `resources/ui-preview/` 读取 `character.json`、`weapon.json`、`armor.json`、`accessory.json` 和 `rarity.json`。群便携版随包加入素材前，按 [资源审计](ASSET-PROVENANCE.md) 核对素材的分发范围。
+
 ## 本地依赖
 
 桌面版只使用国服资料。旧配置中的识别语言会自动转为简体，刷取参数保留。完整构建需要获得授权的本地资料。用同一次生成的八份目录文件和运行资源构建，旧的双服资源仅作历史对照。
@@ -39,6 +41,13 @@ python tools/public_portable.py ./kits/Sugar-v0.2.18-win-x64.zip target/public-c
 ```powershell
 python tools/cn_runtime.py ./kits/runtime-data.zip ./catalogs ./snapshot/zh-CN ./cn
 $env:SUGAR_LOCAL_CATALOGS = (Resolve-Path ./cn/catalogs).Path
+```
+
+生成新版国服事件资源时，使用上一步的审计归档、国服分类数据库和对应国服原始快照。脚本补齐事件装备来源和「记忆之末」的缺失阶段，并更新婚戒路线配置。请先创建独立输出目录。
+
+```powershell
+New-Item -ItemType Directory -Path ./eq
+python tools/cn_event_rewards.py ./cn/runtime-data.zip ./snapshot/分类数据库 ./snapshot/zh-CN ./eq/runtime-data.zip
 ```
 
 把 `runtime-data.zip` 放在程序同级的 `resources/`，或在「设置」中选择其路径。编译前，把 `SUGAR_LOCAL_CATALOGS` 指向包含以下文件的绝对路径。

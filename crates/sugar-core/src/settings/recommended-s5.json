@@ -1,0 +1,873 @@
+{
+  "guide": [
+    "蓝色de羽毛 · 卡组汇总（S5 赛季）",
+    "https://www.bilibili.com/opus/1261951087711092740"
+  ],
+  "items": [
+    {
+      "id": "混沌之识",
+      "name": "混沌之识",
+      "slot": "weapon",
+      "source": "击败章鱼，在战后的阿卡利翁装备中找「混沌之识」。",
+      "unlock": ""
+    },
+    {
+      "id": "乱世之触",
+      "name": "乱世之触",
+      "slot": "weapon",
+      "source": "击败章鱼，在战后的阿卡利翁装备中找「乱世之触」。",
+      "unlock": ""
+    },
+    {
+      "id": "精灵王的金冠",
+      "name": "精灵王的金冠",
+      "slot": "armor",
+      "source": "在裁决之沼看商店和含当地装备的传说奖励。",
+      "unlock": ""
+    },
+    {
+      "id": "深绿黑夜",
+      "name": "深绿黑夜",
+      "slot": "accessory",
+      "source": "裁决之沼 → 森林在提问。可选「对提问作出回应 → 回答为了终结」（检定成功后获得），或「观察枷锁 → 观察昏暗处」。",
+      "unlock": ""
+    },
+    {
+      "id": "凝结的光辉残片",
+      "name": "凝聚的辉光残片",
+      "slot": "weapon",
+      "source": "天幕 → 前往更深处 → 劈下地脉。",
+      "unlock": ""
+    },
+    {
+      "id": "符文图样之锤",
+      "name": "符文纹样锤",
+      "slot": "weapon",
+      "source": "在天幕看商店和传说武器奖励。",
+      "unlock": ""
+    },
+    {
+      "id": "坠落的王冠",
+      "name": "堕落之冠",
+      "slot": "armor",
+      "source": "天幕探索度达到 15 后，再看天幕商店和传说盔甲奖励。",
+      "unlock": "天幕 15"
+    },
+    {
+      "id": "超负荷动力机关",
+      "name": "过载动力机关",
+      "slot": "accessory",
+      "source": "天幕探索度达到 30 后，再看天幕商店和传说饰品奖励。",
+      "unlock": "天幕 30"
+    },
+    {
+      "id": "奥义师战斗强化服",
+      "name": "奥义师战斗强化服",
+      "slot": "armor",
+      "source": "先在雾之都市把探索度升到 30，再到天幕看商店和通用传说盔甲奖励。",
+      "unlock": "雾之都市 30"
+    },
+    {
+      "id": "裂开的设计核心",
+      "name": "破碎核心",
+      "slot": "accessory",
+      "source": "天幕 → 创世前的计划 → 拔出核心、带走终端或一同否认。",
+      "unlock": ""
+    },
+    {
+      "id": "最后的指令声",
+      "name": "终极指令",
+      "slot": "accessory",
+      "source": "天幕 → 最深处 → 理解他们的意图。",
+      "unlock": ""
+    },
+    {
+      "id": "平行宇宙耦合体",
+      "name": "平行宇宙耦合体",
+      "slot": "accessory",
+      "source": "留意商店和通用稀有饰品奖励，天幕可与章鱼刀同刷。",
+      "unlock": ""
+    }
+  ],
+  "builds": [
+    {
+      "id": "S5-01",
+      "memory": 13,
+      "character": "海德玛丽",
+      "aliases": [
+        "市长"
+      ],
+      "style": "单人全自动",
+      "season": "S5",
+      "mode": "零式",
+      "map": "裁决之沼",
+      "seasonFeature": "凝结于雪上的约定",
+      "flexibleMap": false,
+      "equipmentChoices": {
+        "weapon": [
+          "混沌之识"
+        ],
+        "armor": [
+          "精灵王的金冠"
+        ],
+        "accessory": [
+          "深绿黑夜"
+        ]
+      },
+      "gamePresetCode": "v6l8QGO1b_-IeyLI25-9NVMJEfaO2BzENQaVMhNTcS8QKSphxLuPv90SUrOkMpDmIfLq-BHf-PZbjUcgVcFrsfHfdbCmNS9H1_swMOuWDIrX2Ij_Ur5M_aAeOCZQeG6qV-OZ6VPE3mGFCiMJRT6-"
+    },
+    {
+      "id": "S5-02",
+      "memory": 13,
+      "character": "海德玛丽",
+      "aliases": [
+        "市长"
+      ],
+      "style": "单人手动",
+      "season": "S5",
+      "mode": "零式",
+      "map": "裁决之沼",
+      "seasonFeature": "凝结于雪上的约定",
+      "flexibleMap": false,
+      "equipmentChoices": {
+        "weapon": [
+          "混沌之识"
+        ],
+        "armor": [
+          "精灵王的金冠"
+        ],
+        "accessory": [
+          "深绿黑夜"
+        ]
+      },
+      "gamePresetCode": "v6l8QGO1b_-IeyLI25-9NVMJEfaO2BxEbKFfH7dUMB8qgELL7TdZeNrg9i-op8Z34kf_exmEUt-N7T9HttHz71v7Yh0rw6M-R3Ugoc_-ApuvTQ_E7P5K7lgInyn_YlFG5XVZGmS0nYqBFFW9H-6fjg"
+    },
+    {
+      "id": "S5-03",
+      "memory": 8,
+      "character": "海德玛丽",
+      "aliases": [
+        "市长"
+      ],
+      "style": "夹击",
+      "season": "S5",
+      "mode": "零式",
+      "map": "裁决之沼",
+      "seasonFeature": "凝结于雪上的约定",
+      "flexibleMap": false,
+      "equipmentChoices": {
+        "weapon": [
+          "混沌之识"
+        ],
+        "armor": [
+          "精灵王的金冠"
+        ],
+        "accessory": [
+          "深绿黑夜"
+        ]
+      },
+      "gamePresetCode": "v6l8QGO1b9-IeyLI25-9NVMJEfaO9BzEBjKcwpRlWPUdUoei5CwJoZANclGh6DX3FrbsgqFz0nBKyRhtg4hDlYkT9hcOHnodXPStSa7dYqrdnsWaRufltfxTlKbY7_ZV5EBPwFowAXzAqzir"
+    },
+    {
+      "id": "S5-04",
+      "memory": 17,
+      "character": "海德玛丽",
+      "aliases": [
+        "市长"
+      ],
+      "style": "核爆",
+      "season": "S5",
+      "mode": "零式",
+      "map": "裁决之沼",
+      "seasonFeature": "凝结于雪上的约定",
+      "flexibleMap": false,
+      "equipmentChoices": {
+        "weapon": [
+          "混沌之识"
+        ],
+        "armor": [
+          "精灵王的金冠"
+        ],
+        "accessory": [
+          "深绿黑夜"
+        ]
+      },
+      "gamePresetCode": "v6l8QGO1b_-IeyLI25-9NVMJEfaOhhxEbKFfH7dUEB8qgELL7TepVNahIkJMIM5yKkowexWEWtaN1TdHttHzj4MFsgUavl-dVPqvsnePB2kn_VO0NB4fsd1p4l-jYXkSg8SLOKs"
+    },
+    {
+      "id": "S5-05",
+      "memory": 19,
+      "character": "达莉安",
+      "aliases": [
+        "青梅"
+      ],
+      "style": "单人",
+      "season": "S5",
+      "mode": "赛季",
+      "map": "天幕",
+      "seasonFeature": "凝结于雪上的约定",
+      "flexibleMap": false,
+      "equipmentChoices": {
+        "weapon": [
+          "凝结的光辉残片"
+        ],
+        "armor": [
+          "坠落的王冠"
+        ],
+        "accessory": [
+          "超负荷动力机关"
+        ]
+      },
+      "gamePresetCode": "v6l8cOviNrvFzwd5bz8N5GD2ZkVEaMFcDySVsXo21kG_aSfDbOXxeNNF4n2rGRxMO9-_fp6ypqpRXG5pkwxXAP06ePR8vBhEEXr8UPf6HItsfLBI7n7ufEgvreA0Cn-ycyRYm_r6FK-ttHSCg0IzwWvlwNMDkcT5yoBKdJwXi_36urEI81A"
+    },
+    {
+      "id": "S5-06",
+      "memory": 18,
+      "character": "达莉安",
+      "aliases": [
+        "青梅"
+      ],
+      "style": "0 命 · 辅助",
+      "season": "S5",
+      "mode": "赛季",
+      "map": "天幕",
+      "seasonFeature": "凝结于雪上的约定",
+      "flexibleMap": false,
+      "equipmentChoices": {
+        "weapon": [
+          "乱世之触"
+        ],
+        "armor": [
+          "坠落的王冠"
+        ],
+        "accessory": [
+          "裂开的设计核心"
+        ]
+      },
+      "gamePresetCode": "v6l8cOviNqvFzwd5bz8N5GD2ZkVEaO1cD4cvI5cDs2LIUK3tSrmf-hnrSpn-9drZR5x9h45C_y5gfQIHc6xZC7GlspUqKWJ92Dyob_9rfRMuX62QcqrgAJi5AGlifuZD94BjdZqKw_XJXD8PoWkmSMZv0UbxgzeGvSxOkSMMTjrnLMxI9Oed"
+    },
+    {
+      "id": "S5-07",
+      "memory": 18,
+      "character": "达莉安",
+      "aliases": [
+        "青梅"
+      ],
+      "style": "2 命 · 双输出",
+      "season": "S5",
+      "mode": "赛季",
+      "map": "天幕",
+      "seasonFeature": "凝结于雪上的约定",
+      "flexibleMap": false,
+      "equipmentChoices": {
+        "weapon": [
+          "凝结的光辉残片"
+        ],
+        "armor": [
+          "坠落的王冠"
+        ],
+        "accessory": [
+          "超负荷动力机关"
+        ]
+      },
+      "gamePresetCode": "v6l8cOviNrvFzwd5bz8N5GD2ZkVEaO1cD4cvI5crs2IIUK3tSrmf-hnrSpn-9drZR6yPrhlIYj6NB6G518kTs7grpXLiKHiOEnKItftGMrnZPcb2206wpTAMqm0lrlb_7jdGllr16SQLbR9ac_52T48iNG52-eqejg"
+    },
+    {
+      "id": "S5-08",
+      "memory": 17,
+      "character": "达莉安",
+      "aliases": [
+        "青梅"
+      ],
+      "style": "6 命 · 主输出",
+      "season": "S5",
+      "mode": "赛季",
+      "map": "天幕",
+      "seasonFeature": "凝结于雪上的约定",
+      "flexibleMap": false,
+      "equipmentChoices": {
+        "weapon": [
+          "凝结的光辉残片"
+        ],
+        "armor": [
+          "坠落的王冠"
+        ],
+        "accessory": [
+          "超负荷动力机关"
+        ]
+      },
+      "gamePresetCode": "v6l8cOviNqvFzwd5bz8N5GD2ZkVEaO1cDySVsXo-2ScMzeG72PtEEtKLdWGWG-HIMLrhp6CjMyVU11iVi1toSPEdVvki9qFuIpMndCs3SOKPIXOMsD4J2rEXYB02RUd4R_jZ6TmxNOBBkYny2hJ6ruX8ag9YeOkCmpElOG0U7vrqt4by3HOJMREW"
+    },
+    {
+      "id": "S5-09",
+      "memory": 17,
+      "character": "达莉安",
+      "aliases": [
+        "青梅"
+      ],
+      "style": "6 命 · 连击变异",
+      "season": "S5",
+      "mode": "赛季",
+      "map": "天幕",
+      "seasonFeature": "凝结于雪上的约定",
+      "flexibleMap": false,
+      "equipmentChoices": {
+        "weapon": [
+          "凝结的光辉残片"
+        ],
+        "armor": [
+          "坠落的王冠"
+        ],
+        "accessory": [
+          "超负荷动力机关"
+        ]
+      },
+      "gamePresetCode": "v6l8cOviNrPFzwd5bz8N5GD2ZkVEaO1cD4cvI5crs2LIUK3tSrmf-hnrSpn-9drZR6xvNWSvtgCN6hGNj6E9EVORJzF8jXRrsqpB9DbDB7y7NI3831rgJ76DhK5suhVdAvTmweJN0Wu8usgt-c7eP11-jl43uJX7OGpKawFFgnQ2Di4aRZYRZ1F3I3dEjWEjw-Y"
+    },
+    {
+      "id": "S5-10",
+      "memory": 17,
+      "character": "罗丝薇瑟",
+      "aliases": [
+        "螺丝",
+        "罗斯薇瑟"
+      ],
+      "style": "单人 · 0 命",
+      "season": "S5",
+      "mode": "赛季",
+      "map": "天幕",
+      "seasonFeature": "凝结于雪上的约定",
+      "flexibleMap": false,
+      "equipmentChoices": {
+        "weapon": [
+          "混沌之识"
+        ],
+        "armor": [
+          "坠落的王冠"
+        ],
+        "accessory": [
+          "超负荷动力机关"
+        ]
+      },
+      "gamePresetCode": "v6l8cOjiNrvFzwd5bz8N5Gb2ZkVEaO1cD4cvI5crs2LIUK3tSrmf-hnrSpn-9drZQ6qPrhlIYj6NB1HQP_c9YfhKcCY441oS0ja79FM0a9If3Qcd78pB0ce0N-zWpFly5oIcl7-ngCtqWR6wc-l6ldOIsVMe1_sY6QJJ"
+    },
+    {
+      "id": "S5-11",
+      "memory": 17,
+      "character": "罗丝薇瑟",
+      "aliases": [
+        "螺丝",
+        "罗斯薇瑟"
+      ],
+      "style": "单人 · 2 命",
+      "season": "S5",
+      "mode": "赛季",
+      "map": "天幕",
+      "seasonFeature": "凝结于雪上的约定",
+      "flexibleMap": false,
+      "equipmentChoices": {
+        "weapon": [
+          "混沌之识"
+        ],
+        "armor": [
+          "坠落的王冠"
+        ],
+        "accessory": [
+          "超负荷动力机关"
+        ]
+      },
+      "gamePresetCode": "v6l8cOjiNufFzwd5bz8N5Gb2ZkVEaO1cD_GzNsFxtHFrBoNq8-nixtd5ZwXWIN7C94s3QBmS6C5OCTHjkEzvdkGtxRVRlzg0Rrv3HGcPK9lvW4i08qBUSh0uX3RtJVpMHaDKPedfiw_ekdrmV3-nHyKzYzqw2sCbjg"
+    },
+    {
+      "id": "S5-12",
+      "memory": 17,
+      "character": "罗丝薇瑟",
+      "aliases": [
+        "螺丝",
+        "罗斯薇瑟"
+      ],
+      "style": "大龟裂 · 主输出",
+      "season": "S5",
+      "mode": "赛季",
+      "map": "天幕",
+      "seasonFeature": "凝结于雪上的约定",
+      "flexibleMap": false,
+      "equipmentChoices": {
+        "weapon": [
+          "混沌之识"
+        ],
+        "armor": [
+          "坠落的王冠"
+        ],
+        "accessory": [
+          "超负荷动力机关"
+        ]
+      },
+      "gamePresetCode": "v6l8cOjiNufFzwd5bz8N5Gb2ZkVEaMFcD_GzNsFxtHFrBoNq8-vgxtd5ZwXWIN7C94s3YBmS6C5OCTHjkEs5huFf_Bk25XiH-bzwHu87YjhzlPPUrj3Vr9dRV1PFl0nG6eFGEduwv_lWBP-McFWlSHpu7W8WX_q3QQbMRw4G"
+    },
+    {
+      "id": "S5-13",
+      "memory": 18,
+      "character": "罗丝薇瑟",
+      "aliases": [
+        "螺丝",
+        "罗斯薇瑟"
+      ],
+      "style": "大龟裂 · 双输出",
+      "season": "S5",
+      "mode": "赛季",
+      "map": "天幕",
+      "seasonFeature": "凝结于雪上的约定",
+      "flexibleMap": false,
+      "equipmentChoices": {
+        "weapon": [
+          "混沌之识"
+        ],
+        "armor": [
+          "坠落的王冠"
+        ],
+        "accessory": [
+          "超负荷动力机关"
+        ]
+      },
+      "gamePresetCode": "v6l8cOjiNvvFzwd5bz8N5Gb2ZkVEaMFcD_GzNsFxtHFrBoNq8-nixtd5ZwXWIN7C95M3QIPwS-zTzkMx9Ub1YTjhMjwXqXodrHNjqYXh0txd9WaI8z_XkPhmeL7YB3t3ddxTNorMFEpZh6FtkreZlSQxMkYHunmEjMtFOZOliKcFL6pp5lA"
+    },
+    {
+      "id": "S5-14",
+      "memory": 18,
+      "character": "罗丝薇瑟",
+      "aliases": [
+        "螺丝",
+        "罗斯薇瑟"
+      ],
+      "style": "大龟裂 · 辅助",
+      "season": "S5",
+      "mode": "赛季",
+      "map": "天幕",
+      "seasonFeature": "凝结于雪上的约定",
+      "flexibleMap": false,
+      "equipmentChoices": {
+        "weapon": [
+          "乱世之触"
+        ],
+        "armor": [
+          "坠落的王冠"
+        ],
+        "accessory": [
+          "裂开的设计核心"
+        ]
+      },
+      "gamePresetCode": "v6l8cOjiNvvFzwd5bz8N5Gb2ZkVEaMFcD_GzNsFxtHFrBoNq8-vgxtd5ZwXWIN7C94s3YBmS6C5OCTHjkEs5huFf_Bk25XiH-bzwHu87YjhzlLOrJ1esoq1OFu0j1wDFRps8YtcOSVEEIAiIH-qf3i0652SqSIrbpjIqIA"
+    },
+    {
+      "id": "S5-15",
+      "memory": 17,
+      "character": "罗丝薇瑟",
+      "aliases": [
+        "螺丝",
+        "罗斯薇瑟"
+      ],
+      "style": "核爆 · 0 命",
+      "season": "S5",
+      "mode": "赛季",
+      "map": "天幕",
+      "seasonFeature": "凝结于雪上的约定",
+      "flexibleMap": false,
+      "equipmentChoices": {
+        "weapon": [
+          "混沌之识"
+        ],
+        "armor": [
+          "坠落的王冠"
+        ],
+        "accessory": [
+          "超负荷动力机关"
+        ]
+      },
+      "gamePresetCode": "v6l8cOjiNrvFzwd5bz8N5Gb2ZkVEaMFcD4cvI5crs2IIUK3tSrmf-hnrSpn-9drZQ6qPrhlIYj6NB2Ew3bGfqvvbwv4yiNofNtYr9NKuxCLeACrZdHa0Z82lC6OHNajnyhEN0qalic5KCV4vd0G4jg"
+    },
+    {
+      "id": "S5-16",
+      "memory": 17,
+      "character": "罗丝薇瑟",
+      "aliases": [
+        "螺丝",
+        "罗斯薇瑟"
+      ],
+      "style": "核爆 · 2 命及以上",
+      "season": "S5",
+      "mode": "赛季",
+      "map": "天幕",
+      "seasonFeature": "凝结于雪上的约定",
+      "flexibleMap": false,
+      "equipmentChoices": {
+        "weapon": [
+          "混沌之识"
+        ],
+        "armor": [
+          "坠落的王冠"
+        ],
+        "accessory": [
+          "超负荷动力机关"
+        ]
+      },
+      "gamePresetCode": "v6l8cOjiNvvFzwd5bz8N5Gb2ZkVEaMFcD_GzNsFxtHFrBoNq8-nixtd5ZwXWLN7C94s3QBmS6C5OCTHjkEzvds1KMLCWbDJy_L5jUGKMCOy_1QcQ790j0Q6an99sJ6lOYiqABJWVJjR9Qh11JWOH_LHTsHUIe_M"
+    },
+    {
+      "id": "S5-17",
+      "memory": 19,
+      "character": "布蕾兹贝尔",
+      "aliases": [
+        "布雷兹",
+        "龙娘",
+        "布蕾兹"
+      ],
+      "style": "大龟裂 · 通用辅助",
+      "season": "S5",
+      "mode": "赛季",
+      "map": "天幕",
+      "seasonFeature": "凝结于雪上的约定",
+      "flexibleMap": false,
+      "equipmentChoices": {
+        "weapon": [
+          "符文图样之锤"
+        ],
+        "armor": [
+          "奥义师战斗强化服"
+        ],
+        "accessory": [
+          "最后的指令声"
+        ]
+      },
+      "gamePresetCode": "v6l8cO_iNqvNzwd5bz8N5G72euyrZJHNSWK_KfJWkS9aaJBeIWiEu_9cl9X2Vsk0_9bG0jaLJjwKwwUtUVhtxpuD7_E-kjBLcZZn-WdxlK_H-C7Qv273wT63beOywMLYCmpBaSq1C8J16d0Oc2mmlvmzxu4RA2mGlBR6KIOD0rhv54vJAsMQTG30Jqzm8u8ywA"
+    },
+    {
+      "id": "S5-18",
+      "memory": 12,
+      "character": "阿拉贝拉",
+      "aliases": [],
+      "style": "单人",
+      "season": "S5",
+      "mode": "零式",
+      "map": "裁决之沼",
+      "seasonFeature": "凝结于雪上的约定",
+      "flexibleMap": false,
+      "equipmentChoices": {
+        "weapon": [
+          "混沌之识"
+        ],
+        "armor": [
+          "精灵王的金冠"
+        ],
+        "accessory": [
+          "深绿黑夜"
+        ]
+      },
+      "gamePresetCode": "v6l88OLiNqvFzwd5bz8N7Hb2ZkVEaO1cDySVsXo21sG_aSeH4n0BeNq1c8uJGXretYrMzYD_Oseu0iT4UjD5gfcBTmTWkCwaomu9IXdxnq2wOWP44-SdXJqiFKxSjGVH5MHnBJxi2H-b-gijNNGJKzlqwmMFJjq_UCqXsBM_v2Ib7UBmgxb5OLgmoXa7_Ql1icuvhOA4UT-S"
+    },
+    {
+      "id": "S5-19",
+      "memory": 12,
+      "character": "阿拉贝拉",
+      "aliases": [],
+      "style": "对群",
+      "season": "S5",
+      "mode": "零式",
+      "map": "裁决之沼",
+      "seasonFeature": "凝结于雪上的约定",
+      "flexibleMap": false,
+      "equipmentChoices": {
+        "weapon": [
+          "混沌之识"
+        ],
+        "armor": [
+          "精灵王的金冠"
+        ],
+        "accessory": [
+          "深绿黑夜"
+        ]
+      },
+      "gamePresetCode": "v6l88OLiNrvFzwd5bz8N7Hb2ZkVEaO1cDySVsXo21sG_aSfhIPtNslyp9saosXMXQuCVUirSBxkVi9GMK6zzZbiBpQECKHhWTJ1t22_0gHpuwvm8l3wT0QFLF4B2yYL82-_oDIiohtxuLsiNtQ"
+    },
+    {
+      "id": "S5-20",
+      "memory": 17,
+      "character": "蒂菲拉",
+      "aliases": [],
+      "style": "预测 · 核爆辅助",
+      "season": "S5",
+      "mode": "赛季",
+      "map": "天幕",
+      "seasonFeature": "凝结于雪上的约定",
+      "flexibleMap": false,
+      "equipmentChoices": {
+        "weapon": [
+          "符文图样之锤"
+        ],
+        "armor": [],
+        "accessory": [
+          "最后的指令声"
+        ]
+      },
+      "gamePresetCode": "v6l8wGe1b9-IeyLI25-9XWCs07d0VtDQvogFKuTF4Ozc8pZN5X0duoXjTscyKYFtoPaKWVNL8jPQLhWOOwX_i1kdtTwm9hOacljQMRIkgkv5qG1cP8i9jX825w3lRF7xoPZA"
+    },
+    {
+      "id": "S5-21",
+      "memory": 17,
+      "character": "米卡",
+      "aliases": [],
+      "style": "回费辅助",
+      "season": "S5",
+      "mode": "赛季",
+      "map": "天幕",
+      "seasonFeature": "凝结于雪上的约定",
+      "flexibleMap": true,
+      "equipmentChoices": {
+        "weapon": [
+          "乱世之触"
+        ],
+        "armor": [],
+        "accessory": []
+      },
+      "gamePresetCode": "v6l8QPmY1t4CZgmTh0nZp6qyQJNN4NxA59lm6J4TGs434SyYmsXweNNF4iJQC9nnFc6EvcPtq_DowjEhXlpPLxj605HiZQ5hXcD4SD3J2iLOkIpWP3qvJYJ_Gs0XKks"
+    },
+    {
+      "id": "S5-22",
+      "memory": 9,
+      "character": "赛雷妮尔",
+      "aliases": [
+        "天使"
+      ],
+      "style": "天使 · 主输出",
+      "season": "S5",
+      "mode": "零式",
+      "map": "裁决之沼",
+      "seasonFeature": "凝结于雪上的约定",
+      "flexibleMap": false,
+      "equipmentChoices": {
+        "weapon": [
+          "混沌之识"
+        ],
+        "armor": [
+          "精灵王的金冠"
+        ],
+        "accessory": [
+          "深绿黑夜"
+        ]
+      },
+      "gamePresetCode": "v6l8UOPyNvvFzwd5bz8d4Hb2ZkVEaO1cD_GzNsFxtHFrBoNq8-t44_GoN_u0G_FHG8pu0qJbMy2uV44tkwxXJNqNmXKif7bvHk1FODWLxn7U1wBsIx6Pyp08ZYnSwklHxPEDNooMaKf8HVDX1w4s313jSnwXqnxsf4JQsa82hzI"
+    },
+    {
+      "id": "S5-23",
+      "memory": 9,
+      "character": "赛琳娜",
+      "aliases": [
+        "兔狙"
+      ],
+      "style": "回韧辅助",
+      "season": "S5",
+      "mode": "零式",
+      "map": "裁决之沼",
+      "seasonFeature": "凝结于雪上的约定",
+      "flexibleMap": false,
+      "equipmentChoices": {
+        "weapon": [
+          "混沌之识"
+        ],
+        "armor": [
+          "精灵王的金冠"
+        ],
+        "accessory": [
+          "深绿黑夜"
+        ]
+      },
+      "gamePresetCode": "v6l80NW2RPjR9FHP15_XCvPLQAxSBBB8vFN1sjTdQTS9IfffpdEKI2OkItvbCpc-F1LxchnSqC5OCTFjhMzAZs1LNhQ-K5XLFl67vBvJp8JMIciWU3a6DVduLuyhjHizw_I"
+    },
+    {
+      "id": "S5-24",
+      "memory": 8,
+      "character": "赛琳娜",
+      "aliases": [
+        "兔狙"
+      ],
+      "style": "夹击辅助",
+      "season": "S5",
+      "mode": "零式",
+      "map": "裁决之沼",
+      "seasonFeature": "凝结于雪上的约定",
+      "flexibleMap": false,
+      "equipmentChoices": {
+        "weapon": [
+          "混沌之识"
+        ],
+        "armor": [
+          "精灵王的金冠"
+        ],
+        "accessory": [
+          "深绿黑夜"
+        ]
+      },
+      "gamePresetCode": "v6l80NW2TPjR9FHP15_XCvPLQAxSBBB8vFN1sjTdQTS9Iffj2LzhZfZPZFqIGRj18nuhcKZmgq-iK-mHtgj7t7_a93KbtbYnt8rp7EMAkmLTO0nV8BjSoyKuh27tl3kvdXPZsSqdA5ss8B-bvfMrKPWpGxO4V8EUuYd-RkYM8XH-t-xosIS_3GwW"
+    },
+    {
+      "id": "S5-25",
+      "memory": 12,
+      "character": "希露德",
+      "aliases": [
+        "希尔德"
+      ],
+      "style": "过牌辅助",
+      "season": "S5",
+      "mode": "赛季",
+      "map": "天幕",
+      "seasonFeature": "凝结于雪上的约定",
+      "flexibleMap": true,
+      "equipmentChoices": {
+        "weapon": [
+          "乱世之触"
+        ],
+        "armor": [],
+        "accessory": []
+      },
+      "gamePresetCode": "v6l88ObiNrvFzwd5bz8NLAC848aw5ZB1qqIHXGdTlZaG4ytn4n3xZ06sRCqBBmhdW-eZztwr4rv3Jo1DNtkuEqEUtj0Cxnb8-OexbXvdDDs8Yw4IN1Ky-KDmJDFAeNJl_oBMwVswGQ"
+    },
+    {
+      "id": "S5-26",
+      "memory": 12,
+      "character": "卡修斯",
+      "aliases": [
+        "小丑"
+      ],
+      "style": "士气 · 对群",
+      "season": "S5",
+      "mode": "赛季",
+      "map": "天幕",
+      "seasonFeature": "凝结于雪上的约定",
+      "flexibleMap": true,
+      "equipmentChoices": {
+        "weapon": [
+          "乱世之触"
+        ],
+        "armor": [],
+        "accessory": []
+      },
+      "gamePresetCode": "v6l8MNe5ZPjR9FHP153UCvPLQAxSBBBHYrrzNjQNYeb_IMQOwGNakcUW7UHjy7PjfwMktsjDJrTalwKqisg2nKih7HjZNH5H8D7Q6LGBZKBAQTS05gmeplKnEp3iblZXo_wCKYMeiNRrnA"
+    },
+    {
+      "id": "S5-27",
+      "memory": 8,
+      "character": "卡修斯",
+      "aliases": [
+        "小丑"
+      ],
+      "style": "士气 · 夹击",
+      "season": "S5",
+      "mode": "赛季",
+      "map": "天幕",
+      "seasonFeature": "凝结于雪上的约定",
+      "flexibleMap": true,
+      "equipmentChoices": {
+        "weapon": [
+          "乱世之触"
+        ],
+        "armor": [],
+        "accessory": []
+      },
+      "gamePresetCode": "v6l8MNe5bPjR9FHP153UCvPLQAxSBBBHYrrzNjQNYeb_IMQOwGNakcUW7UHjy7PjfwMktsjDJrTalwKqisg2nKih7HjZNH5H8D7Q6LGBZKBAQTS05QmeplKnLIllsAl-irEkvrqOH0xBiEBjqWG-"
+    },
+    {
+      "id": "S5-28",
+      "memory": 10,
+      "character": "泰妮布里雅",
+      "aliases": [
+        "泰妮"
+      ],
+      "style": "迅捷主输出",
+      "season": "S5",
+      "mode": "零式",
+      "map": "裁决之沼",
+      "seasonFeature": "凝结于雪上的约定",
+      "flexibleMap": false,
+      "equipmentChoices": {
+        "weapon": [
+          "混沌之识"
+        ],
+        "armor": [
+          "精灵王的金冠"
+        ],
+        "accessory": [
+          "深绿黑夜"
+        ]
+      },
+      "gamePresetCode": "v6l88NW5ZPzR9FHP15nUimIfo2KgjflArpqADyXcN5e2Q7FLSiVVChVG3vUg45F0Pzw9pVLfF1Hdbqbn0tpnBvKr8l8I4-g7-LOy2WL2PSDH3OngFX9f6d2tAPa1cmpy5oLsl7-ngCtqWh4ycOl6ldOIM9sFO2HQyMZVMwI"
+    },
+    {
+      "id": "S5-29",
+      "memory": 10,
+      "character": "维罗妮卡",
+      "aliases": [
+        "鼠鼠"
+      ],
+      "style": "泰妮专用 · 过牌",
+      "season": "S5",
+      "mode": "赛季",
+      "map": "天幕",
+      "seasonFeature": "凝结于雪上的约定",
+      "flexibleMap": true,
+      "equipmentChoices": {
+        "weapon": [
+          "乱世之触"
+        ],
+        "armor": [],
+        "accessory": []
+      },
+      "gamePresetCode": "v6l8QPqYxtwCZgmTh_lGVOpYMWQV_E5kJOAqIxBHlhU23RfJuYOrbAb368_9tBPPa3-TGQ6pPDmoR4KNptgbR1G58Lr6MVhcpwblgMdefCmnOu10pyBtUa4NX47gant1xw"
+    },
+    {
+      "id": "S5-30",
+      "memory": 10,
+      "character": "蕾伊",
+      "aliases": [
+        "雷伊"
+      ],
+      "style": "泰妮专用 · 辅助",
+      "season": "S5",
+      "mode": "赛季",
+      "map": "天幕",
+      "seasonFeature": "凝结于雪上的约定",
+      "flexibleMap": true,
+      "equipmentChoices": {
+        "weapon": [
+          "乱世之触"
+        ],
+        "armor": [],
+        "accessory": []
+      },
+      "gamePresetCode": "v6l88N65YPzR9FHP15XbimIfo2KgjflArpqADyXcN5e2RakNDCX90vI-4PWjesvif8cpozKpLeXrCCsZ0w3pS_n_lFxyGUx57IhxQGAwZa5QfWnw8-gsXfws1RegXm7Hv2E4U43iqLUT9oUqNPMvlzHktS43G7CrYsyRDGdC84FTiPpR7MGkhxIwqw"
+    },
+    {
+      "id": "S5-31",
+      "memory": 17,
+      "character": "奥莱娅",
+      "aliases": [
+        "修女"
+      ],
+      "style": "核爆辅助",
+      "season": "S5",
+      "mode": "赛季",
+      "map": "天幕",
+      "seasonFeature": "凝结于雪上的约定",
+      "flexibleMap": true,
+      "equipmentChoices": {
+        "weapon": [
+          "乱世之触"
+        ],
+        "armor": [],
+        "accessory": [
+          "平行宇宙耦合体"
+        ]
+      },
+      "gamePresetCode": "v6l8wP6Ywt4CZgmTh83cp6qyQJNN4FxdCK0lKis7y-hqg-NLEgl9vtrp-gFsQFKtRGzY0AhuUnLJZkwzMRJbAb0KeAV2l1xPdjl4MlJsbcaNJRmxSy8w-L19LvRG1cbk_volkOP5_nXtdDir"
+    }
+  ]
+}

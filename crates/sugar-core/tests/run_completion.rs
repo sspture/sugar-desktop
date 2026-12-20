@@ -144,6 +144,434 @@ fn config(requires_storage: bool) -> RoundConfig {
     config
 }
 
+fn registered_mayor() -> RoundConfig {
+    use sugar_core::entry::{CultivationTarget, FormationSlot, RegisteredFormation};
+    let mut cfg = config(true);
+    let mayor = CultivationTarget::from_name("海德玛丽").unwrap();
+    cfg.entry.auto_character = Some(mayor);
+    cfg.entry.formation_slot = Some(FormationSlot::Middle);
+    cfg.entry.chapter = sugar_core::entry::Chapter::Season;
+    cfg.entry.registered_formation = RegisteredFormation::new(
+        ["九", "海德玛丽", "罗丝薇瑟"].map(CultivationTarget::from_name),
+        mayor,
+    );
+    cfg
+}
+
+#[test]
+fn registered_cultivation_starts_on_home_route_or_recipient_and_handles_team_conflict() {
+    use sugar_core::{
+        PauseReason,
+        entry::{CultivationSource, FormationJob::*},
+    };
+    let mut cfg = registered_mayor();
+    cfg.recipient.enabled = true;
+    let mut reward = RoundObservation::default();
+    reward.recipient.exempt = true;
+    let check_recipient = |run: &mut Replay| {
+        let select = run.send(
+            PageId::CardRecipient,
+            Some(1),
+            &reward,
+            ActionTag::SelectCard,
+        );
+        assert_eq!(select.input, InputCommand::Tap(LogicalPoint::new(832, 535)));
+    };
+    for initial in [None, Some(PageId::Home), Some(PageId::Route)] {
+        let mut run = Replay::new(cfg.clone(), vec![]);
+        assert_eq!(
+            run.round.cultivation_position().unwrap().source,
+            CultivationSource::RegisteredFormation
+        );
+        assert_eq!(run.round.config.recipient.actor, GoalActor::Bottom);
+        assert_eq!(run.round.config.equipment.actor, GoalActor::Bottom);
+        assert_eq!(run.round.config.cards.actor, Some(GoalActor::Bottom));
+        assert_eq!(run.round.config.power.actor, Some(GoalActor::Bottom));
+        assert_eq!(run.round.config.season.s4.actor, Some(GoalActor::Bottom));
+        if initial == Some(PageId::Home) {
+            run.send(
+                PageId::Home,
+                None,
+                &RoundObservation::default(),
+                ActionTag::HomeOpen,
+            );
+        } else if let Some(page) = initial {
+            assert!(!matches!(
+                run.observe(page, None, &RoundObservation::default()),
+                EngineStep::HoldForUser(_)
+            ));
+        }
+        check_recipient(&mut run);
+        assert_eq!(run.round.qualified_saves(), 0);
+    }
+
+    for jobs in [
+        [None; 3],
+        [Some(Guardian), None, Some(Vanguard)],
+        [Guardian, Ranger, Vanguard].map(Some),
+    ] {
+        let mut run = Replay::new(cfg.clone(), vec![]);
+        run.round.entry.accept_verified_team();
+        let mut formation = RoundObservation::default();
+        formation.entry.mode = Some(TeamMode::Normal);
+        formation.entry.team_storage = Some(true);
+        formation.entry.jobs = jobs;
+        run.send(PageId::Formation, None, &formation, ActionTag::TeamEnter);
+        assert_eq!(run.round.goals.actor(), GoalActor::Bottom);
+    }
+    let mut run = Replay::new(cfg.clone(), vec![]);
+    run.round.entry.accept_verified_team();
+    run.round.choose_cultivation(GoalActor::Middle);
+    let mut formation = RoundObservation::default();
+    formation.entry.mode = Some(TeamMode::Normal);
+    formation.entry.team_storage = Some(true);
+    // The non-target slot can contradict the registration even if other icons are unread.
+    formation.entry.jobs = [Some(Controller), None, None];
+    let pause = (0..4)
+        .map(|_| run.observe(PageId::Formation, None, &formation))
+        .find(|step| !matches!(step, EngineStep::Wait(_)))
+        .unwrap();
+    assert!(matches!(
+        pause,
+        EngineStep::HoldForUser(PauseReason::FormationBlocked(_))
+    ));
+    formation.entry.jobs = [Guardian, Ranger, Vanguard].map(Some);
+    run.round
+        .control(run.sequence * 600 + 1, EngineEvent::Resume);
+    run.send(PageId::Formation, None, &formation, ActionTag::TeamEnter);
+    assert_eq!(run.round.goals.actor(), GoalActor::Middle);
+    assert_eq!(
+        run.round.cultivation_position().unwrap().source,
+        CultivationSource::TemporaryManual
+    );
+    let initial = Replay::new(cfg, vec![]).round.goals;
+    run.round.restart(run.sequence * 600 + 1, &initial);
+    assert_eq!(run.round.goals.actor(), GoalActor::Bottom);
+    assert_eq!(
+        run.round.cultivation_position().unwrap().source,
+        CultivationSource::RegisteredFormation
+    );
+    check_recipient(&mut run);
+
+    use sugar_core::entry::{CultivationTarget, FormationSlot, RegisteredFormation};
+    let mut switched = run.round.config.clone();
+    let other = CultivationTarget::from_name("九").unwrap();
+    switched.entry.auto_character = Some(other);
+    switched.entry.formation_slot = Some(FormationSlot::Left);
+    switched.entry.registered_formation = RegisteredFormation::new(
+        ["九", "海德玛丽", "罗丝薇瑟"].map(CultivationTarget::from_name),
+        other,
+    );
+    run.round.restart_with_config(
+        run.sequence * 600 + 1,
+        EngineConfig::default(),
+        switched,
+        initial,
+    );
+    let choose = run.send(
+        PageId::CardRecipient,
+        Some(1),
+        &reward,
+        ActionTag::SelectCard,
+    );
+    assert_eq!(choose.input, InputCommand::Tap(LogicalPoint::new(832, 215)));
+}
+
+#[test]
+fn two_registered_rounds_assign_equipment_and_keep_only_the_actual_cultivation_slot() {
+    use sugar_core::{
+        GearQuality,
+        reward_equipment::{EngravingRead, GearEvidence, GearIdentity},
+        rules_common::StorageResult,
+    };
+    let mut cfg = registered_mayor();
+    cfg.entry.qualified_saves = 2;
+    cfg.recipient.enabled = true;
+    cfg.equipment.enabled = true;
+    let mut run = Replay::new(
+        cfg,
+        vec![GoalTarget::collection(
+            GoalKind::Gear(GearSlot::Weapon),
+            "混沌之识",
+            vec!["混沌之识".into()],
+            1,
+            true,
+        )],
+    );
+    run.send(
+        PageId::SeasonList,
+        None,
+        &RoundObservation::default(),
+        ActionTag::SeasonEnter,
+    );
+    for n in 1..=2 {
+        run.begin();
+        let mut reward = RoundObservation::default();
+        reward.equipment.recipient = GearEvidence {
+            identity: GearIdentity::Known,
+            slot: Some(GearSlot::Weapon),
+            name: Some("混沌之识".into()),
+            quality: Some(GearQuality::Mythic),
+            mark: EngravingRead::Blank,
+        };
+        reward.equipment.refine_ready = true;
+        reward.equipment.empty_actors = Some([true; 3]);
+        let pick = run.send(
+            PageId::EquipmentRecipient,
+            None,
+            &reward,
+            ActionTag::SelectCard,
+        );
+        assert_eq!(pick.input, InputCommand::Tap(LogicalPoint::new(807, 535)));
+        reward.recipient.selected[2] = Some(true);
+        reward.recipient.free_ready = Some(true);
+        run.send(
+            PageId::EquipmentRecipient,
+            None,
+            &reward,
+            ActionTag::FreeRewardConfirm,
+        );
+        let mut receipt = RoundObservation::default();
+        receipt.recipient.readback.purchase_gear = Some((GearSlot::Weapon, "混沌之识".into()));
+        for _ in 0..3 {
+            run.observe(PageId::ItemReceipt, None, &receipt);
+        }
+        assert_eq!(
+            run.round
+                .goals
+                .worn_gear(GearSlot::Weapon)
+                .unwrap()
+                .name
+                .as_str(),
+            "混沌之识"
+        );
+        run.finish_boss();
+        let mut warehouse = three_slots(2);
+        for i in 0..2 {
+            let deletion = run.send(
+                PageId::StorageList,
+                None,
+                &warehouse,
+                ActionTag::StorageDelete,
+            );
+            assert_eq!(
+                deletion.input,
+                InputCommand::Tap(warehouse.common.storage.delete_points[i].unwrap())
+            );
+            warehouse.common.storage.removable[i] = Some(false);
+        }
+        run.send(
+            PageId::StorageList,
+            None,
+            &warehouse,
+            ActionTag::StorageContinue,
+        );
+        run.settle();
+        assert_eq!(run.round.qualified_saves(), n);
+        assert_eq!(
+            run.round.entry.settlement().unwrap().storage,
+            Some(StorageResult::Qualified)
+        );
+    }
+    assert_eq!(run.round.entry.stop, Some(EntryStop::QualifiedSaves(2)));
+
+    let mut cold = Replay::new(registered_mayor(), vec![]);
+    let mut warehouse = three_slots(2);
+    for i in 0..3 {
+        let deletion = cold.send(
+            PageId::StorageList,
+            None,
+            &warehouse,
+            ActionTag::StorageDelete,
+        );
+        assert_eq!(
+            deletion.input,
+            InputCommand::Tap(warehouse.common.storage.delete_points[i].unwrap())
+        );
+        warehouse.common.storage.removable[i] = Some(false);
+    }
+    cold.send(
+        PageId::StorageList,
+        None,
+        &warehouse,
+        ActionTag::StorageContinue,
+    );
+    cold.settle();
+    assert_eq!(cold.round.qualified_saves(), 0);
+    assert_eq!(cold.round.entry.completed_rounds(), 0);
+}
+
+#[test]
+fn recommended_season_requires_verified_entrance_and_reuses_it_on_restart() {
+    use sugar_core::entry::{CultivationTarget, FormationJob, FormationSlot};
+    let mut cfg = config(true);
+    cfg.entry.auto_character = CultivationTarget::from_name("达莉安");
+    cfg.entry.formation_slot = Some(FormationSlot::Middle);
+    let pending = RoundObservation::default();
+    let mut formation = RoundObservation::default();
+    formation.entry.mode = Some(TeamMode::Normal);
+    formation.entry.team_storage = Some(true);
+    formation.entry.jobs = [
+        FormationJob::Mystic,
+        FormationJob::Hunter,
+        FormationJob::Ranger,
+    ]
+    .map(Some);
+    let mut run = Replay::new(cfg.clone(), vec![]);
+    run.send(
+        PageId::Formation,
+        None,
+        &formation,
+        ActionTag::WaypointReturn,
+    );
+    let mut old = config(true);
+    old.entry.chapter = sugar_core::entry::Chapter::Zero;
+    let mut run = Replay::new(old, vec![]);
+    for _ in 0..2 {
+        assert!(matches!(
+            run.observe(PageId::Formation, None, &formation),
+            EngineStep::Wait(_)
+        ));
+    }
+    let goals = run.round.goals.clone();
+    run.round.restart_with_config(
+        run.sequence * 600 + 2,
+        EngineConfig::default(),
+        cfg.clone(),
+        goals,
+    );
+    run.send(
+        PageId::Formation,
+        None,
+        &formation,
+        ActionTag::WaypointReturn,
+    );
+    run.send(PageId::Home, None, &pending, ActionTag::HomeOpen);
+    run.send(
+        PageId::SeasonActivity,
+        None,
+        &pending,
+        ActionTag::EnterSeason,
+    );
+    run.send_with_report(
+        PageId::SeasonList,
+        None,
+        &pending,
+        ActionTag::SeasonEnter,
+        DeliveryReport::NotSent,
+    );
+    run.send(
+        PageId::Formation,
+        None,
+        &formation,
+        ActionTag::WaypointReturn,
+    );
+    run.send(PageId::SeasonList, None, &pending, ActionTag::SeasonEnter);
+    run.send(PageId::Formation, None, &formation, ActionTag::TeamEnter);
+    run.observe(PageId::Route, None, &pending);
+    run.observe(PageId::Route, None, &pending);
+    run.send(PageId::Formation, None, &formation, ActionTag::TeamEnter);
+    let goals = run.round.goals.clone();
+    run.round.restart_with_config(
+        run.sequence * 600 + 2,
+        EngineConfig::default(),
+        cfg.clone(),
+        goals.clone(),
+    );
+    run.send(PageId::Formation, None, &formation, ActionTag::TeamEnter);
+
+    // A different chapter is not authorized by the remembered season entry.
+    cfg.entry.chapter = sugar_core::entry::Chapter::Zero;
+    run.round
+        .restart_with_config(run.sequence * 600 + 2, EngineConfig::default(), cfg, goals);
+    run.send(
+        PageId::Formation,
+        None,
+        &formation,
+        ActionTag::WaypointReturn,
+    );
+}
+
+#[test]
+fn season_entry_proof_cannot_come_from_a_manual_formation_or_stale_filters() {
+    use sugar_core::{
+        codex_affixes::{AffixExclusions, AffixFamily, AffixThresholds},
+        entry::{CultivationTarget, FormationJob, FormationSlot},
+    };
+    let mut cfg = config(true);
+    cfg.entry.auto_character = CultivationTarget::from_name("达莉安");
+    cfg.entry.formation_slot = Some(FormationSlot::Middle);
+    cfg.codex.season_minimum_pt = 140;
+    let mut formation = RoundObservation::default();
+    formation.entry.team_storage = Some(true);
+    formation.entry.mode = Some(TeamMode::Normal);
+    formation.entry.jobs = [
+        FormationJob::Mystic,
+        FormationJob::Hunter,
+        FormationJob::Ranger,
+    ]
+    .map(Some);
+    let mut season = RoundObservation::default();
+    season.codex.season_pt = Some(160);
+    let mut legacy = cfg.clone();
+    legacy.entry.auto_character = None;
+    legacy.entry.formation_slot = None;
+    let mut run = Replay::new(legacy, vec![]);
+    for _ in 0..2 {
+        assert!(matches!(
+            run.observe(PageId::Formation, None, &formation),
+            EngineStep::Wait(_)
+        ));
+    }
+    let ledger = run.round.goals.clone();
+    run.round.restart_with_config(
+        run.sequence * 600 + 2,
+        EngineConfig::default(),
+        cfg.clone(),
+        ledger,
+    );
+    run.send(
+        PageId::Formation,
+        None,
+        &formation,
+        ActionTag::WaypointReturn,
+    );
+
+    for case in 0..5 {
+        let mut run = Replay::new(cfg.clone(), vec![]);
+        run.send(PageId::SeasonList, None, &season, ActionTag::SeasonEnter);
+        for _ in 0..2 {
+            assert!(matches!(
+                run.observe(PageId::Formation, None, &formation),
+                EngineStep::Wait(_)
+            ));
+        }
+        let mut next = cfg.clone();
+        match case {
+            0 => {}
+            1 => next.codex.season_minimum_pt = 170,
+            2 => next.codex.season_requirements = AffixThresholds::new([(AffixFamily::Elite, 2)]),
+            3 => next.codex.season_exclusions = AffixExclusions::new([(AffixFamily::Elite, 2)]),
+            // Editing the unused Zero profile must not affect a verified season entrance.
+            4 => next.codex.codex_minimum_pt = 170,
+            _ => unreachable!(),
+        }
+        let ledger = run.round.goals.clone();
+        run.round.restart_with_config(
+            run.sequence * 600 + 2,
+            EngineConfig::default(),
+            next,
+            ledger,
+        );
+        let expected = if matches!(case, 0 | 4) {
+            ActionTag::TeamEnter
+        } else {
+            ActionTag::WaypointReturn
+        };
+        run.send(PageId::Formation, None, &formation, expected);
+    }
+}
+
 #[test]
 fn u01_opening_plan_uses_new_codex_after_a_saved_run() {
     use sugar_core::{codex_entry::StorageClass, strategy::BuildPlan};
@@ -448,6 +876,7 @@ fn codex_quota(limit: u16, section: GoalSection) -> RoundConfig {
     cfg.entry.chapter = sugar_core::entry::Chapter::Zero;
     cfg.entry.qualified_saves = limit;
     cfg.codex.zero_chapter = true;
+    cfg.codex.target = sugar_core::codex_entry::CodexTarget::Remembered { element: None };
     cfg.season.season = Season::S3;
     cfg.season_cohorts.push(SeasonRunCohort {
         season: Season::Unspecified,
@@ -839,61 +1268,30 @@ fn z03_leaving_or_changing_codex_before_formation_discards_old_facts() {
 }
 
 #[test]
-fn z03_empty_existing_slot_exits_once_and_respects_slot_mode_on_resume() {
-    use sugar_core::codex_entry::CodexSlot;
-    for mode in [CodexSlot::Current, CodexSlot::Fixed(0)] {
+fn y04_unconfigured_codex_prompts_for_a_map_without_any_input() {
+    use sugar_core::codex_entry::CodexTarget;
+    for page in [
+        PageId::CodexSystem,
+        PageId::CodexSlot,
+        PageId::CodexSynthesis,
+        PageId::CodexChoice,
+    ] {
         let mut cfg = codex_quota(0, GoalSection::FullFlow);
-        cfg.codex.slot = mode;
+        cfg.codex.target = CodexTarget::Unconfigured;
         let mut replay = Replay::new(cfg, vec![]);
         let mut obs = RoundObservation::default();
         obs.codex.selected_slot = Some(0);
-        obs.codex.slot_empty = Some(true);
-        if mode == CodexSlot::Fixed(0) {
-            replay.send(PageId::CodexSlot, None, &obs, ActionTag::SelectCard);
-        }
-        replay.send(PageId::CodexSlot, None, &obs, ActionTag::RecoveryBack);
-        replay.send(
-            PageId::CodexSystem,
-            None,
-            &RoundObservation::default(),
-            ActionTag::CodexOpen,
-        );
-        if mode == CodexSlot::Fixed(0) {
-            replay.send(PageId::CodexSlot, None, &obs, ActionTag::SelectCard);
-        }
-        let stopped = (0..10).find_map(|_| match replay.observe(PageId::CodexSlot, None, &obs) {
-            EngineStep::Wait(_) => None,
+        obs.codex.slot_empty = Some(false);
+        obs.codex.slot_enter_ready = Some(true);
+        obs.codex.synthesis.ready = [Some(true); 2];
+        let stopped = (0..10).find_map(|_| match replay.observe(page, None, &obs) {
             EngineStep::HoldForUser(sugar_core::PauseReason::CodexSlotBlocked(reason)) => {
                 Some(reason)
             }
+            EngineStep::Wait(_) => None,
             other => panic!("{other:?}"),
         });
-        assert!(stopped.is_some_and(|reason| reason.contains("空")));
-
-        // 玩家在暂停期间换到第三槽，再继续同一轮。
-        obs.codex.selected_slot = Some(2);
-        obs.codex.slot_empty = Some(false);
-        obs.codex.slot_enter_ready = Some(true);
-        obs.codex.slot_details = CodexDetails {
-            map: Some(4),
-            element: Some(3),
-        };
-        replay
-            .round
-            .control(replay.sequence * 600 + 1, EngineEvent::Resume);
-        if mode == CodexSlot::Fixed(0) {
-            replay.send(PageId::CodexSlot, None, &obs, ActionTag::SelectCard);
-            assert_eq!(replay.round.config.entered_codex, None);
-        } else {
-            replay.send(PageId::CodexSlot, None, &obs, ActionTag::CodexEnter);
-            for _ in 0..3 {
-                replay.observe(PageId::Formation, None, &RoundObservation::default());
-            }
-            assert_eq!(
-                replay.round.config.entered_codex,
-                Some(obs.codex.slot_details)
-            );
-        }
+        assert!(stopped.is_some_and(|reason| reason.contains("选择目标地图")));
     }
 }
 
@@ -953,6 +1351,180 @@ fn z03_only_persistent_enter_rejection_stops_even_for_a_late_button() {
             sent.then_some(obs.codex.slot_details)
         );
     }
+}
+
+#[test]
+fn y05_slot_scroll_keeps_the_actual_season_and_checks_both_ends_before_entry() {
+    use sugar_core::codex_affixes::{AffixEvidence, AffixFamily::*, AffixThresholds, VisibleAffix};
+    for (required, excluded, minimum, scroll, expected) in [
+        (vec![(Rage, 1)], vec![], 140, true, ActionTag::CodexEnter),
+        (
+            vec![(Armor, 2)],
+            vec![(Loss, 1)],
+            140,
+            true,
+            ActionTag::CodexEnter,
+        ),
+        (vec![], vec![(Rage, 1)], 140, true, ActionTag::CodexReplace),
+        (vec![(Loss, 1)], vec![], 140, true, ActionTag::CodexReplace),
+        (
+            vec![],
+            vec![(Elite, 3)],
+            140,
+            false,
+            ActionTag::CodexReplace,
+        ),
+        (vec![], vec![(Loss, 1)], 150, false, ActionTag::CodexReplace),
+        (vec![(Armor, 2)], vec![], 140, false, ActionTag::CodexEnter),
+    ] {
+        let mut cfg = codex_quota(0, GoalSection::FullFlow);
+        cfg.codex.target = sugar_core::codex_entry::CodexTarget::Map(1);
+        cfg.codex.maps = vec![sugar_core::codex_entry::CodexMap {
+            name: "裁决之沼".into(),
+            fixed_element: None,
+        }];
+        cfg.codex.regular_element = 5;
+        cfg.codex.codex_minimum_pt = minimum;
+        cfg.codex.codex_requirements = AffixThresholds::new(required);
+        cfg.codex.codex_exclusions = AffixThresholds::new(excluded);
+        let mut r = Replay::new(cfg, vec![]);
+        let mut v = RoundObservation::default();
+        r.send(PageId::CodexSystem, None, &v, ActionTag::CodexOpen);
+        v.codex.selected_slot = Some(0);
+        v.codex.slot_empty = Some(false);
+        v.codex.slot_enter_ready = Some(true);
+        let actual = CodexDetails {
+            map: Some(1),
+            element: Some(5),
+        };
+        v.codex.slot_details = actual;
+        v.codex.slot_pt = Some(140);
+        v.codex.slot_affixes = Some(AffixEvidence {
+            visible: vec![
+                VisibleAffix {
+                    family: Armor,
+                    tier: 2,
+                },
+                VisibleAffix {
+                    family: Elite,
+                    tier: 3,
+                },
+            ],
+            unread_rows: 1,
+            ..Default::default()
+        });
+        if scroll {
+            r.send(PageId::CodexSlot, None, &v, ActionTag::Scroll);
+            v.codex.slot_details = CodexDetails::default();
+            v.codex.slot_pt = None;
+            v.codex.slot_affixes = Some(AffixEvidence {
+                visible: vec![
+                    VisibleAffix {
+                        family: Elite,
+                        tier: 3,
+                    },
+                    VisibleAffix {
+                        family: Rage,
+                        tier: 1,
+                    },
+                ],
+                bottom_clear: true,
+                ..Default::default()
+            });
+        }
+        r.send(PageId::CodexSlot, None, &v, expected);
+        if expected == ActionTag::CodexEnter {
+            for _ in 0..3 {
+                r.observe(PageId::Formation, None, &RoundObservation::default());
+            }
+            assert_eq!(r.round.config.entered_codex, Some(actual));
+        }
+    }
+}
+
+#[test]
+fn y05_slot_stuck_scroll_is_bounded_and_resume_keeps_the_confirmed_heading() {
+    use sugar_core::codex_affixes::{AffixEvidence, AffixFamily::*, AffixThresholds, VisibleAffix};
+    for report in [
+        DeliveryReport::Sent,
+        DeliveryReport::DeliveryUnknown,
+        DeliveryReport::NotSent,
+    ] {
+        let mut cfg = codex_quota(0, GoalSection::FullFlow);
+        cfg.codex.target = sugar_core::codex_entry::CodexTarget::Remembered { element: Some(5) };
+        cfg.codex.codex_exclusions = AffixThresholds::new([(Loss, 1)]);
+        let mut r = Replay::new(cfg, vec![]);
+        let mut v = RoundObservation::default();
+        v.codex.selected_slot = Some(0);
+        v.codex.slot_empty = Some(false);
+        v.codex.slot_enter_ready = Some(true);
+        v.codex.slot_details = CodexDetails {
+            map: Some(4),
+            element: Some(5),
+        };
+        v.codex.slot_affixes = Some(AffixEvidence {
+            visible: vec![VisibleAffix {
+                family: Elite,
+                tier: 3,
+            }],
+            unread_rows: 1,
+            ..Default::default()
+        });
+        for second_visit in [false, true] {
+            r.send(PageId::CodexSystem, None, &v, ActionTag::CodexOpen);
+            r.send_with_report(PageId::CodexSlot, None, &v, ActionTag::Scroll, report);
+            let result = (0..15)
+                .map(|_| r.observe(PageId::CodexSlot, None, &v))
+                .find(|step| !matches!(step, EngineStep::Wait(_)))
+                .expect("bounded review");
+            if second_visit {
+                assert!(
+                    matches!(
+                        result,
+                        EngineStep::HoldForUser(sugar_core::PauseReason::CodexSlotBlocked(_))
+                    ),
+                    "{report:?} {result:?}"
+                );
+            } else {
+                let EngineStep::Act(back) = result else {
+                    panic!("{report:?} {result:?}")
+                };
+                assert_eq!(back.action, ActionTag::RecoveryBack);
+                r.round.control(
+                    r.sequence * 600 + 1,
+                    EngineEvent::Delivery(back.attempt, DeliveryReport::Sent),
+                );
+            }
+        }
+        r.sequence += 200;
+        r.round.control(r.sequence * 600 + 1, EngineEvent::Resume);
+        v.codex.slot_details.element = None;
+        let bottom = v.codex.slot_affixes.as_mut().unwrap();
+        bottom.bottom_clear = true;
+        bottom.unread_rows = 0;
+        r.send(PageId::CodexSlot, None, &v, ActionTag::CodexEnter);
+    }
+}
+
+#[test]
+fn y05_slot_resume_has_a_fresh_review_window_even_after_a_long_pause() {
+    let mut r = Replay::new(codex_quota(0, GoalSection::FullFlow), vec![]);
+    let mut v = RoundObservation::default();
+    v.codex.selected_slot = Some(0);
+    v.codex.slot_empty = Some(false);
+    v.codex.slot_enter_ready = Some(true);
+    for _ in 0..6 {
+        r.observe(PageId::CodexSlot, None, &v);
+    }
+    r.round.control(r.sequence * 600 + 1, EngineEvent::Pause);
+    r.sequence += 300;
+    r.round.control(r.sequence * 600 + 1, EngineEvent::Resume);
+    for _ in 0..4 {
+        let step = r.observe(PageId::CodexSlot, None, &v);
+        assert!(matches!(step, EngineStep::Wait(_)), "{step:?}");
+    }
+    v.codex.slot_details.map = Some(4);
+    r.send(PageId::CodexSlot, None, &v, ActionTag::CodexEnter);
 }
 
 #[test]
@@ -1160,122 +1732,23 @@ fn f05_entering_a_stored_codex_keeps_verified_details_if_slot_text_fades() {
 }
 
 #[test]
-fn u02_only_synthesized_no_storage_entry_warns_for_save_quota() {
-    use sugar_core::{
-        codex_entry::{CodexTarget, StorageClass},
-        strategy::BuildPlan,
-    };
-    for saves in [false, true] {
-        for kind in ["existing", "normal", "god", "free"] {
-            let mut cfg = codex_quota(u16::from(saves), GoalSection::FullFlow);
-            cfg.entry.complete_rounds = u16::from(!saves);
-            cfg.codex.allow_god = kind != "normal";
-            if kind != "existing" {
-                cfg.codex.target = CodexTarget::Remembered { element: None };
-            }
-            let mut replay = Replay::new(cfg, vec![card_target()]);
-            let warned = |r: &Replay| BuildPlan::from_round(&r.round).focus.contains("无法留档");
-            assert!(!warned(&replay));
-            let mut ev = RoundObservation::default();
-            if kind != "existing" {
-                for card in &mut ev.codex.candidates {
-                    card.storage = if kind == "normal" {
-                        StorageClass::Ordinary
-                    } else {
-                        StorageClass::GodNoStorage
-                    };
-                    card.details = CodexDetails {
-                        map: Some(1),
-                        element: Some(0),
-                    };
-                }
-                let free = kind == "free";
-                let page = if free {
-                    PageId::CodexReward
-                } else {
-                    PageId::CodexChoice
-                };
-                replay.send(page, None, &ev, ActionTag::CodexRewardSelect);
-                ev.codex.candidates[1].highlighted = Some(true);
-                replay.send(
-                    page,
-                    None,
-                    &ev,
-                    if free {
-                        ActionTag::CodexFreeClaim
-                    } else {
-                        ActionTag::CodexStore
-                    },
-                );
-                assert!(!warned(&replay));
-                if kind != "normal" {
-                    let blank = RoundObservation::default();
-                    for _ in 0..2 {
-                        assert!(!matches!(
-                            replay.observe(PageId::NetworkDialog, Some(0), &blank),
-                            EngineStep::Act(_)
-                        ));
-                    }
-                    replay.send(
-                        PageId::NetworkDialog,
-                        Some(0),
-                        &blank,
-                        ActionTag::CodexGodConfirm,
-                    );
-                    assert!(!warned(&replay));
-                }
-                if free {
-                    continue;
-                }
-            }
-            let mut slot = RoundObservation::default();
-            slot.codex.selected_slot = Some(1);
-            slot.codex.slot_empty = Some(false);
-            slot.codex.slot_enter_ready = Some(true);
-            slot.codex.slot_details = CodexDetails {
-                map: Some(1),
-                element: Some(0),
-            };
-            if kind != "existing" {
-                for _ in 0..2 {
-                    assert!(!matches!(
-                        replay.observe(PageId::CodexSlot, None, &slot),
-                        EngineStep::Act(_)
-                    ));
-                }
-            }
-            let expected = saves && kind == "god";
-            let mut notice = None;
-            for _ in 0..8 {
-                replay.sequence += 1;
-                let now = replay.sequence * 600;
-                let step = replay.round.on_frame(
-                    now,
-                    FrameSnapshot::known(replay.sequence, PageId::CodexSlot),
-                    &slot,
-                );
-                if let EngineStep::Act(intent) = step.engine {
-                    assert_eq!(intent.action, ActionTag::CodexEnter);
-                    notice = Some(step.notice_reason);
-                    replay.round.control(
-                        now + 1,
-                        EngineEvent::Delivery(intent.attempt, DeliveryReport::Sent),
-                    );
-                    break;
-                }
-            }
-            assert_eq!(warned(&replay), expected, "{kind} {saves}");
-            assert_eq!(
-                notice.unwrap().is_some_and(|s| s.contains("无法留档")),
-                expected
-            );
-            assert_eq!(replay.round.entry.stop, None);
-            assert_eq!(replay.round.qualified_saves(), 0);
+fn y04_paid_codex_never_stores_a_no_storage_card() {
+    use sugar_core::codex_entry::StorageClass;
+    let mut replay = Replay::new(codex_quota(1, GoalSection::FullFlow), vec![card_target()]);
+    let mut ev = RoundObservation::default();
+    ev.codex.candidates.iter_mut().for_each(|card| {
+        card.storage = StorageClass::GodNoStorage;
+        card.highlighted = Some(true);
+    });
+    for _ in 0..18 {
+        if let EngineStep::Act(intent) = replay.observe(PageId::CodexChoice, None, &ev) {
+            assert_eq!(intent.action, ActionTag::RecoveryBack);
         }
     }
+    assert_eq!(replay.round.qualified_saves(), 0);
 }
 
-fn actual_codex_without_element(replay: &mut Replay) {
+fn slot_without_element() -> RoundObservation {
     let mut slot = RoundObservation::default();
     slot.codex.selected_slot = Some(1);
     slot.codex.slot_empty = Some(false);
@@ -1284,6 +1757,11 @@ fn actual_codex_without_element(replay: &mut Replay) {
         map: Some(2),
         element: Some(0),
     };
+    slot
+}
+
+fn actual_codex_without_element(replay: &mut Replay) {
+    let slot = slot_without_element();
     for _ in 0..10 {
         match replay.observe(PageId::CodexSlot, None, &slot) {
             EngineStep::Act(intent) => {
@@ -1452,18 +1930,22 @@ fn actual_codex_quota_settles_previous_run_before_switching_goals() {
         );
         view.codex.candidates[1].highlighted = Some(true);
         replay.send(PageId::CodexReward, None, &view, ActionTag::CodexFreeClaim);
-        actual_codex_without_element(&mut replay);
         let count = u16::from(qualified);
-        let mut view = RoundObservation::default();
-        view.entry.nightmare_confirm_ready = true;
-        let step = (0..6)
-            .find_map(|_| {
-                let step = replay.observe(page, None, &view);
-                (!matches!(step, EngineStep::Wait(_))
-                    || replay.round.entry.round_outcome().is_some())
-                .then_some(step)
-            })
-            .expect("the previous round must settle before a decision on the new entry");
+        let reached = count == limit;
+        let slot = slot_without_element();
+        if reached {
+            let step = (0..6)
+                .map(|_| replay.observe(PageId::CodexSlot, None, &slot))
+                .find(|step| !matches!(step, EngineStep::Wait(_) | EngineStep::Collected(_)));
+            assert_eq!(
+                step,
+                Some(EngineStep::HoldForUser(
+                    sugar_core::PauseReason::RunComplete
+                ))
+            );
+        } else {
+            actual_codex_without_element(&mut replay);
+        }
         assert_eq!(
             replay.round.qualified_saves(),
             count,
@@ -1478,23 +1960,17 @@ fn actual_codex_quota_settles_previous_run_before_switching_goals() {
             replay.round.entry.round_outcome(),
             Some(RoundOutcome::Completed)
         );
-        let reached = count == limit;
-        if reached {
-            assert_eq!(
-                step,
-                EngineStep::HoldForUser(sugar_core::PauseReason::RunComplete)
-            );
-        } else {
-            assert!(matches!(step, EngineStep::Wait(_)));
-        }
         // Reprocessing the same capture must not settle it twice or swap the old ledger.
-        let frame = FrameSnapshot::known(replay.sequence, page);
+        let frame = FrameSnapshot::known(replay.sequence, PageId::CodexSlot);
         replay
             .round
-            .on_frame(replay.sequence * 600 + 1, frame, &view);
+            .on_frame(replay.sequence * 600 + 1, frame, &slot);
         assert_eq!(replay.round.qualified_saves(), count);
+        assert_eq!(replay.round.entry.completed_rounds(), 1);
         assert_eq!(replay.round.config.run_season(), Season::S3);
 
+        let mut view = RoundObservation::default();
+        view.entry.nightmare_confirm_ready = true;
         if shared_goal {
             replay.send(page, None, &view, ActionTag::NightmareConfirm);
             replay.begin();
@@ -1740,6 +2216,185 @@ fn save_quota_stops_before_preparing_a_replacement_codex_for_the_next_run() {
         }
     }
     assert_eq!(replay.round.entry.stop, Some(EntryStop::QualifiedSaves(1)));
+}
+
+#[test]
+fn y05_early_free_receipt_waits_for_the_actual_warehouse_result() {
+    use sugar_core::codex_entry::StorageClass;
+    for row in [Some(true), None] {
+        let mut replay = Replay::new(codex_quota(1, GoalSection::FullFlow), vec![card_target()]);
+        replay.begin();
+        receive_card(&mut replay);
+        replay.finish_boss();
+        let mut view = RoundObservation::default();
+        for candidate in &mut view.codex.candidates {
+            candidate.storage = StorageClass::Ordinary;
+        }
+        replay.send(
+            PageId::CodexReward,
+            None,
+            &view,
+            ActionTag::CodexRewardSelect,
+        );
+        view.codex.candidates[1].highlighted = Some(true);
+        replay.send(PageId::CodexReward, None, &view, ActionTag::CodexFreeClaim);
+
+        let receipt = (0..5)
+            .map(|_| replay.observe(PageId::StorageList, None, &view))
+            .find(|step| !matches!(step, EngineStep::Wait(_)));
+        assert!(
+            matches!(receipt, Some(EngineStep::Collected(r)) if r.action == ActionTag::CodexFreeClaim)
+        );
+        assert_eq!(replay.round.entry.settlement(), None);
+        replay.warehouse(row);
+        assert_eq!(replay.round.qualified_saves(), 0);
+        let step = (0..6)
+            .map(|_| replay.observe(PageId::CodexSystem, None, &view))
+            .find(|step| !matches!(step, EngineStep::Wait(_)));
+        if row.is_some() {
+            assert_eq!(
+                step,
+                Some(EngineStep::HoldForUser(
+                    sugar_core::PauseReason::RunComplete
+                ))
+            );
+            assert_eq!(replay.round.entry.stop, Some(EntryStop::QualifiedSaves(1)));
+        } else {
+            assert_eq!(replay.round.entry.settlement(), None);
+            assert_eq!(replay.round.entry.stop, None);
+        }
+        assert_eq!(
+            replay.round.entry.completed_rounds(),
+            u64::from(row.is_some())
+        );
+        assert_eq!(replay.round.qualified_saves(), u16::from(row.is_some()));
+    }
+}
+
+#[test]
+fn y05_free_fallback_settles_then_checks_next_entry_without_spending_after_stop() {
+    use sugar_core::{
+        BoardFingerprint,
+        codex_affixes::AffixSignature,
+        codex_entry::{CodexMap, CodexTarget, StorageClass},
+    };
+    let details = CodexDetails {
+        map: Some(1),
+        element: Some(0),
+    };
+    let receipt = |replay: &mut Replay, page, view: &RoundObservation, expected| {
+        assert!((0..5).any(|_| match replay.observe(page, None, view) {
+            EngineStep::Collected(receipt) => {
+                assert_eq!(receipt.action, expected);
+                true
+            }
+            EngineStep::Wait(_) => false,
+            other => panic!("expected {expected:?} receipt on {page:?}, got {other:?}"),
+        }));
+    };
+    for (save_quota, next_slot_pt) in [(1, 140), (2, 140), (2, 170)] {
+        let mut cfg = codex_quota(save_quota, GoalSection::FullFlow);
+        cfg.codex.target = CodexTarget::Map(1);
+        cfg.codex.codex_minimum_pt = 170;
+        cfg.codex.maps = vec![CodexMap {
+            name: "蓝罐".into(),
+            fixed_element: None,
+        }];
+        let mut replay = Replay::new(cfg, vec![card_target()]);
+        replay.begin();
+        receive_card(&mut replay);
+        replay.finish_boss();
+        replay.warehouse(Some(true));
+
+        let mut board = RoundObservation::default();
+        for (index, candidate) in board.codex.candidates.iter_mut().enumerate() {
+            let signature = BoardFingerprint(index as u64 + 1);
+            candidate.details = details;
+            candidate.storage = StorageClass::Ordinary;
+            candidate.pt = Some([140, 140, 160][index]);
+            candidate.signature = Some(AffixSignature {
+                header: signature,
+                body: signature,
+            });
+        }
+        replay.send(
+            PageId::CodexReward,
+            None,
+            &board,
+            ActionTag::CodexRewardSelect,
+        );
+        board.codex.candidates[1].highlighted = Some(true);
+        replay.send(PageId::CodexReward, None, &board, ActionTag::CodexFreeClaim);
+
+        let mut formation = RoundObservation::default();
+        formation.entry.mode = Some(TeamMode::Normal);
+        formation.entry.team_storage = Some(true);
+        receipt(
+            &mut replay,
+            PageId::Formation,
+            &formation,
+            ActionTag::CodexFreeClaim,
+        );
+        if save_quota == 1 {
+            for _ in 0..5 {
+                assert!(!matches!(
+                    replay.observe(PageId::Formation, None, &formation),
+                    EngineStep::Act(_)
+                ));
+            }
+            assert_eq!(replay.round.entry.stop, Some(EntryStop::QualifiedSaves(1)));
+            continue;
+        }
+        // A post-claim formation cannot bypass the actual slot assessment.
+        replay.send(
+            PageId::Formation,
+            None,
+            &formation,
+            ActionTag::WaypointReturn,
+        );
+        assert_eq!(replay.round.qualified_saves(), 1);
+        let mut slot = RoundObservation::default();
+        slot.codex.selected_slot = Some(0);
+        slot.codex.slot_empty = Some(false);
+        slot.codex.slot_enter_ready = Some(true);
+        slot.codex.slot_details = details;
+        slot.codex.slot_pt = Some(next_slot_pt);
+        slot.codex.slot_storage = StorageClass::Ordinary;
+        if next_slot_pt < 170 {
+            replay.send(PageId::CodexSlot, None, &slot, ActionTag::CodexReplace);
+            let mut synthesis = RoundObservation::default();
+            synthesis.codex.synthesis.details = details;
+            synthesis.codex.synthesis.ready[0] = Some(true);
+            replay.send(
+                PageId::CodexSynthesis,
+                None,
+                &synthesis,
+                ActionTag::CodexSynthesis,
+            );
+
+            board.codex.candidates[1].pt = Some(170);
+            board.codex.candidates[1].highlighted = Some(false);
+            receipt(
+                &mut replay,
+                PageId::CodexChoice,
+                &board,
+                ActionTag::CodexSynthesis,
+            );
+            replay.send(
+                PageId::CodexChoice,
+                None,
+                &board,
+                ActionTag::CodexRewardSelect,
+            );
+            board.codex.candidates[1].highlighted = Some(true);
+            replay.send(PageId::CodexChoice, None, &board, ActionTag::CodexStore);
+            slot.codex.slot_pt = Some(170);
+            receipt(&mut replay, PageId::CodexSlot, &slot, ActionTag::CodexStore);
+        }
+        replay.send(PageId::CodexSlot, None, &slot, ActionTag::CodexEnter);
+        replay.send(PageId::Formation, None, &formation, ActionTag::TeamEnter);
+        assert_eq!(replay.round.entry.stop, None);
+    }
 }
 
 #[test]
@@ -2413,7 +3068,7 @@ fn three_slots(cultivation: u8) -> RoundObservation {
 }
 
 #[test]
-fn e06_rejoining_storage_keeps_only_the_cultivation_slot_without_claiming_a_save() {
+fn e06_unowned_storage_is_disassembled_without_claiming_a_save() {
     for origin in [
         "cold",
         "restart",
@@ -2439,21 +3094,18 @@ fn e06_rejoining_storage_keeps_only_the_cultivation_slot_without_claiming_a_save
         if origin == "restart_after_withdrawal" {
             run.round.common.flow.escape_seen = true;
         }
-        let mut view = three_slots(1);
-        for slot in [0, 2] {
+        let mut view = three_slots(match origin {
+            "cold" | "reopen" => 0,
+            "restart" | "midgame" => 1,
+            _ => 2,
+        });
+        for (slot, point) in view.common.storage.delete_points.into_iter().enumerate() {
             let action = run.send(PageId::StorageList, None, &view, ActionTag::StorageDelete);
-            assert_eq!(
-                action.input,
-                InputCommand::Tap(view.common.storage.delete_points[slot].unwrap()),
-                "{origin}"
-            );
+            assert_eq!(action.input, InputCommand::Tap(point.unwrap()), "{origin}");
             view.common.storage.removable[slot] = Some(false);
         }
         run.send(PageId::StorageList, None, &view, ActionTag::StorageContinue);
-        assert_ne!(
-            run.round.common.storage_disposition(),
-            Some(StorageDisposition::Keep)
-        );
+        assert_eq!(run.round.common.storage_disposition(), None);
         run.settle();
         assert_eq!(run.round.qualified_saves(), 0);
         assert_eq!(run.round.entry.consecutive_rounds(), 0);
@@ -2462,15 +3114,66 @@ fn e06_rejoining_storage_keeps_only_the_cultivation_slot_without_claiming_a_save
 }
 
 #[test]
-fn e06_rejoining_respects_the_selected_position_and_requires_visible_delete_icons() {
+fn unowned_warehouse_and_collapse_continue_without_requesting_treatment() {
+    use sugar_core::{entry::CultivationTarget, rules_common::ClinicMode};
+    for clinic in [
+        ClinicMode::Disabled,
+        ClinicMode::Consultation,
+        ClinicMode::Gold,
+    ] {
+        for chapter in [
+            sugar_core::entry::Chapter::Season,
+            sugar_core::entry::Chapter::Zero,
+        ] {
+            let mut cfg = config(true);
+            cfg.entry.chapter = chapter;
+            cfg.entry.auto_character = CultivationTarget::from_name("海德玛丽");
+            cfg.common.clinic = clinic;
+            let mut run = Replay::new(cfg, vec![card_target()]);
+            let mut storage = three_slots(1);
+            storage.common.storage.removable = [Some(false); 3];
+            storage.common.storage.cultivation_collapsed = true;
+            run.send(
+                PageId::StorageList,
+                None,
+                &storage,
+                ActionTag::StorageContinue,
+            );
+            run.send(
+                PageId::CollapseNotice,
+                None,
+                &RoundObservation::default(),
+                ActionTag::CollapseContinue,
+            );
+            run.settle();
+            assert_eq!(run.round.common.storage_disposition(), None);
+            assert_eq!(run.round.qualified_saves(), 0);
+            assert_eq!(run.round.entry.completed_rounds(), 0);
+            assert_eq!(run.round.entry.consecutive_rounds(), 0);
+        }
+    }
+}
+
+#[test]
+fn e06_rejoining_leaves_locked_slots_and_requires_visible_delete_icons() {
     for actor in [0, 1, 2, u8::MAX] {
         let mut run = Replay::new(config(true), vec![]);
         let mut view = three_slots(actor);
-        // One other save is locked, another lacks a verified delete button.
-        if actor < 3 {
-            let other = (usize::from(actor) + 1) % 3;
-            view.common.storage.removable[other] = Some(false);
-            view.common.storage.delete_points[(other + 1) % 3] = None;
+        // The left save is locked and the right has no verified delete button.
+        view.common.storage.removable[0] = Some(false);
+        view.common.storage.delete_points[2] = None;
+        let deletion = run.send(PageId::StorageList, None, &view, ActionTag::StorageDelete);
+        assert_eq!(
+            deletion.input,
+            InputCommand::Tap(LogicalPoint::new(834, 583))
+        );
+        view.common.storage.removable[1] = Some(false);
+        // Keep observing long enough for the existing unread fallback.
+        for _ in 0..6 {
+            assert!(matches!(
+                run.observe(PageId::StorageList, None, &view),
+                EngineStep::Wait(_)
+            ));
         }
         run.send(PageId::StorageList, None, &view, ActionTag::StorageContinue);
         assert_eq!(run.round.common.storage_disposition(), None);

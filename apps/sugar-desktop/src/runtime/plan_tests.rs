@@ -80,6 +80,46 @@ fn mixed_card_rows_split_required_and_preferred_without_hiding_quantities() {
     assert_mixed_cards(&rows);
 }
 
+#[test]
+fn equipment_rows_keep_icon_ids_and_the_selected_priority_order() {
+    use sugar_core::{GearChoice, GearQuality, GearSlot};
+    let ledger = GoalLedger::new(GoalConfig {
+        actor: GoalActor::Middle,
+        section: GoalSection::FullFlow,
+        opening_chapter: false,
+        linked_s3: false,
+        targets: vec![
+            GoalTarget::gear_priorities(
+                GearSlot::Weapon,
+                true,
+                vec![
+                    GearChoice {
+                        name: "凝结的光辉残片".into(),
+                        display_name: "凝聚的辉光残片".into(),
+                        quality: Some(GearQuality::Legendary),
+                    },
+                    GearChoice {
+                        name: "RFS-17".into(),
+                        display_name: "RFS-17".into(),
+                        quality: Some(GearQuality::Rare),
+                    },
+                ],
+            )
+            .unwrap(),
+        ],
+        quotas: Default::default(),
+    });
+    let rows = serde_json::to_value(plan::goal_rows(&ledger)).unwrap();
+    assert_eq!(
+        rows[0]["equipment"],
+        json!([
+            {"slot":"weapon","id":"凝结的光辉残片","name":"凝聚的辉光残片","rarity":"传说"},
+            {"slot":"weapon","id":"RFS-17","name":"RFS-17","rarity":"稀有"}
+        ])
+    );
+    assert_eq!(rows[0]["remaining"], 1);
+}
+
 fn assert_mixed_cards(rows: &Value) {
     assert_eq!(rows.as_array().unwrap().len(), 2);
     for (index, name, required, count) in [(0, "梦之边境", true, 1), (1, "环绕之光", false, 2)]
@@ -127,7 +167,7 @@ fn sample(catalog: &SettingsCatalog<'_>, required: bool) -> SugarSettings {
 }
 
 #[test]
-fn a07_non_full_run_and_sortie_limits_are_scoped_to_their_own_tasks() {
+fn a07_farm_limits_are_scoped_and_hidden_tasks_cannot_start_from_desktop() {
     let profile = || {
         let mut rules = RoundConfig::default();
         rules.routes.map.general_weights = Some([20; 8]);
@@ -157,46 +197,60 @@ fn a07_non_full_run_and_sortie_limits_are_scoped_to_their_own_tasks() {
                 .unwrap_err()
                 .contains("完整通关")
         );
-        for mode in [TaskMode::Assist, TaskMode::Current, TaskMode::Sortie] {
-            let task = CombatConfig {
-                mode,
-                strategy: Strategy::Yuki,
-                ..Default::default()
-            };
-            let run = configure_task(profile(), task, limit).unwrap();
-            assert_eq!(run.rules.combat, task);
-            assert_eq!(run.rules.routes.map.general_weights, Some([20; 8]));
-            assert_eq!(run.goals.configured_goals().count(), 0);
-            assert_eq!(
-                (
-                    run.rules.entry.complete_rounds,
-                    run.rules.entry.qualified_saves
-                ),
-                (0, 0)
-            );
-        }
+        let task = CombatConfig {
+            mode: TaskMode::Current,
+            strategy: Strategy::Suggest,
+            ..Default::default()
+        };
+        let run = configure_task(profile(), task, limit).unwrap();
+        assert_eq!(run.rules.combat, task);
+        assert_eq!(run.rules.routes.map.general_weights, Some([20; 8]));
+        assert_eq!(run.goals.configured_goals().count(), 0);
+        assert_eq!(
+            (
+                run.rules.entry.complete_rounds,
+                run.rules.entry.qualified_saves
+            ),
+            (0, 0)
+        );
     }
     let mut task = CombatConfig {
         strategy: Strategy::Yuki,
+        auto_end_turn: true,
         round_limit: 0,
         difficulty: Some(99),
         ..Default::default()
     };
-    assert!(configure_task(profile(), task, RunLimit::default()).is_ok());
+    let farm = configure_task(profile(), task, RunLimit::default()).unwrap();
+    assert_eq!(farm.rules.combat.mode, TaskMode::Farm);
+    assert_eq!(farm.rules.combat.strategy, Strategy::Auto);
+    assert!(!farm.rules.combat.auto_end_turn);
+    assert_eq!(farm.goals.configured_goals().count(), 1);
     task.mode = TaskMode::Assist;
-    assert!(configure_task(profile(), task, qualified(3)).is_ok());
+    assert!(
+        configure_task(profile(), task, qualified(3))
+            .unwrap_err()
+            .contains("智能辅助暂未开放")
+    );
+    task.mode = TaskMode::Current;
+    assert!(
+        configure_task(profile(), task, qualified(3))
+            .unwrap_err()
+            .contains("友纪出牌暂未开放")
+    );
     task.mode = TaskMode::Sortie;
+    task.round_limit = 2;
+    task.difficulty = Some(65);
+    task.accept_entry_cost = true;
     assert!(
         configure_task(profile(), task, qualified(3))
             .unwrap_err()
-            .contains("出击次数")
+            .contains("独立出击暂未开放")
     );
-    task.round_limit = 1;
-    assert!(
-        configure_task(profile(), task, qualified(3))
-            .unwrap_err()
-            .contains("出击难度")
-    );
+    let mut underlying = profile();
+    underlying.set_combat(task).unwrap();
+    assert_eq!(underlying.rules.combat, task);
+    assert_eq!(underlying.goals.configured_goals().count(), 0);
 }
 
 async fn replay_session(
@@ -296,48 +350,71 @@ async fn a07_invalid_farm_limit_only_blocks_farm_start() {
                 .unwrap_err()
                 .contains("必达目标")
         );
-        for mode in [TaskMode::Assist, TaskMode::Sortie] {
-            let battle = CombatConfig {
-                mode,
-                strategy: Strategy::Yuki,
-                round_limit: 2,
-                ..Default::default()
-            };
-            start(battle).await.unwrap();
-            await_status(&mut status, |s| s.state == RunState::Running)
+        let assist = CombatConfig {
+            mode: TaskMode::Assist,
+            strategy: Strategy::Yuki,
+            ..Default::default()
+        };
+        assert!(
+            start(assist)
                 .await
-                .unwrap();
-            {
-                let live = status.borrow();
-                assert_eq!(live.battle.as_ref().unwrap().config, battle);
-                assert_eq!((live.consecutive_limit, live.qualified_limit), (0, 0));
-                assert_eq!(live.ledger.configured_goals().count(), 0);
-            }
+                .unwrap_err()
+                .contains("智能辅助暂未开放")
+        );
+        let sortie = CombatConfig {
+            mode: TaskMode::Sortie,
+            strategy: Strategy::Yuki,
+            round_limit: 2,
+            accept_entry_cost: true,
+            ..Default::default()
+        };
+        assert!(
+            start(sortie)
+                .await
+                .unwrap_err()
+                .contains("独立出击暂未开放")
+        );
+        assert_eq!(status.borrow().state, RunState::Idle);
+        let battle = CombatConfig {
+            mode: TaskMode::Current,
+            strategy: Strategy::Suggest,
+            round_limit: 2,
+            ..Default::default()
+        };
+        start(battle).await.unwrap();
+        await_status(&mut status, |s| s.state == RunState::Running)
+            .await
+            .unwrap();
+        {
+            let live = status.borrow();
+            assert_eq!(live.battle.as_ref().unwrap().config, battle);
+            assert_eq!((live.consecutive_limit, live.qualified_limit), (0, 0));
+            assert_eq!(live.ledger.configured_goals().count(), 0);
+        }
+        manager
+            .control(
+                ControlRequest {
+                    action: ControlAction::Stop,
+                    battle: Default::default(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
             manager
                 .control(
                     ControlRequest {
-                        action: ControlAction::Stop,
-                        battle: Default::default(),
+                        action: ControlAction::Start,
+                        battle: Default::default()
                     },
-                    None,
+                    None
                 )
                 .await
-                .unwrap();
-            assert!(
-                manager
-                    .control(
-                        ControlRequest {
-                            action: ControlAction::Start,
-                            battle: Default::default()
-                        },
-                        None
-                    )
-                    .await
-                    .unwrap_err()
-                    .contains("必达目标")
-            );
-            assert_eq!(status.borrow().state, RunState::Idle);
-        }
+                .unwrap_err()
+                .contains("必达目标")
+        );
+        assert_eq!(status.borrow().state, RunState::Idle);
         assert_eq!(
             manager.snapshot().await.session_id.as_deref(),
             Some(id.as_str())
@@ -372,7 +449,11 @@ async fn stopped_session_applies_a_changed_basis_even_when_the_limit_and_script_
         manager.control(
             ControlRequest {
                 action: ControlAction::Start,
-                battle: Default::default(),
+                battle: CombatConfig {
+                    strategy: Strategy::Yuki,
+                    auto_end_turn: true,
+                    ..Default::default()
+                },
             },
             Some((Arc::clone(&local), limit)),
         )
@@ -393,6 +474,11 @@ async fn stopped_session_applies_a_changed_basis_even_when_the_limit_and_script_
             .unwrap();
         {
             let live = status.borrow();
+            let battle = &live.battle.as_ref().unwrap().config;
+            assert_eq!(
+                (battle.mode, battle.strategy, battle.auto_end_turn),
+                (TaskMode::Farm, Strategy::Auto, false)
+            );
             assert_eq!((live.consecutive_limit, live.qualified_limit), expected);
             assert_eq!(live.qualified_saves, 0);
             assert_eq!(
@@ -442,7 +528,16 @@ async fn stopped_session_applies_a_changed_basis_even_when_the_limit_and_script_
             .await
             .unwrap();
         assert_eq!(status.borrow().qualified_limit, expected);
-        assert_eq!(status.borrow().battle.is_some(), battle == advice);
+        let actual = status.borrow().battle.as_ref().unwrap().config;
+        assert_eq!(actual.mode, battle.mode);
+        assert_eq!(
+            actual.strategy,
+            if battle == advice {
+                Strategy::Suggest
+            } else {
+                Strategy::Auto
+            }
+        );
         manager
             .control(
                 ControlRequest {
@@ -555,4 +650,155 @@ fn dashboard_player_replay() {
         assert!(!output.contains(&format!("\"{key}\":")));
     }
     fs::write(dir.join("dashboard-fixture.json"), output).unwrap();
+}
+
+#[test]
+#[ignore = "national runtime catalog"]
+fn mayor_limits_are_local_to_the_active_plan_across_restart() {
+    use crate::platform::PlatformStore;
+    let zip = PathBuf::from(std::env::var_os("SUGAR_AUDIT_ASSETS").unwrap());
+    let assets = Assets::load_runtime(&zip).unwrap();
+    let catalog = SettingsCatalog::new(&assets).unwrap();
+    for base in [
+        RunLimit {
+            basis: StopBasis::Consecutive,
+            count: 3,
+        },
+        RunLimit::default(),
+        qualified(2),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let open = || PlatformStore::open(root.into(), vec![zip.clone()], None, false).unwrap();
+        let platform = open();
+        let local = LocalSettings::new(root.into());
+        let mut prefs = platform.preferences().unwrap();
+        prefs.set_run_limit(base);
+        prefs.adb_path = "custom-adb".into();
+        platform.save(prefs).unwrap();
+        let mut draft: Value =
+            serde_json::from_slice(&local.active(&assets).unwrap().encode_active().unwrap())
+                .unwrap();
+        for id in [3, 7, 10, 13, 17, 20] {
+            draft["values"][format!("c{id}")] = false.into();
+        }
+        draft["seasonOptions"]["targetEnabled"] =
+            json!({"mask":false,"engraving":false,"memory":false});
+        if base == qualified(2) {
+            draft["values"]["c7"] = true.into();
+            draft["values"]["c8"] = 1.into();
+            draft["equipmentChoices"]["weapon"] = json!(["混沌之识"]);
+        }
+        local.action(&assets, "save", draft).unwrap();
+        let id = local
+            .action(
+                &assets,
+                "profile_save",
+                json!({"name":"个人","useActiveSettings":true}),
+            )
+            .unwrap()["selected"]
+            .clone();
+        let profiles = root.join("settings-profiles.json");
+        let original = fs::read(&profiles).unwrap();
+        let check = |expected: RunLimit| {
+            let reopened = open();
+            let settings = LocalSettings::new(root.into());
+            let view = settings.preferences_view(&reopened).unwrap();
+            assert_eq!(view.preferences.run_limit(), expected);
+            assert_eq!(view.preferences.adb_path, "custom-adb");
+            assert_eq!(reopened.preferences().unwrap().run_limit(), base);
+            let (current, limit) = settings.active_for_start(&assets, base).unwrap();
+            assert_eq!(limit, expected);
+            let profile = compile_profile(&assets, &current).unwrap();
+            if expected == base && base.basis == StopBasis::Consecutive {
+                assert!(
+                    !profile
+                        .goals
+                        .progress_rows()
+                        .iter()
+                        .any(|goal| goal.required)
+                );
+            }
+            let configured = configure_task(profile, CombatConfig::default(), limit).unwrap();
+            let entry = configured.rules.entry;
+            assert_eq!(
+                (entry.complete_rounds, entry.qualified_saves),
+                if limit.basis == StopBasis::Consecutive {
+                    (limit.count, 0)
+                } else {
+                    (0, limit.count)
+                }
+            );
+        };
+        check(base);
+        local
+            .action(
+                &assets,
+                "profile_recommended",
+                json!({"id":"S5-01","confirmed":true}),
+            )
+            .unwrap();
+        let active = local.active(&assets).unwrap();
+        assert_eq!(active.run().formation_slot, None);
+        assert!(
+            configure_task(
+                compile_profile(&assets, &active).unwrap(),
+                CombatConfig::default(),
+                qualified(1)
+            )
+            .is_err()
+        );
+        assert!(
+            local
+                .action(&assets, "set_formation_slot", json!("bad"))
+                .is_err()
+        );
+        local
+            .action(&assets, "set_formation_slot", json!("right"))
+            .unwrap();
+        assert_eq!(
+            LocalSettings::new(root.into())
+                .active(&assets)
+                .unwrap()
+                .run()
+                .formation_slot,
+            Some(sugar_core::entry::FormationSlot::Right)
+        );
+        let selected = local.active(&assets).unwrap();
+        let code = SettingsProfile::new("编队格", selected.clone())
+            .unwrap()
+            .export_ds1()
+            .unwrap();
+        let imported = SettingsProfile::import_ds1(&code, None, &catalog).unwrap();
+        assert_eq!(imported.settings(), &selected);
+        check(qualified(1));
+        let mut updated = local.preferences_view(&platform).unwrap().preferences;
+        updated.complete_rounds = 4;
+        local.save_preferences(&platform, updated).unwrap();
+        let stale = local.active(&assets).unwrap().encode_active().unwrap();
+        local
+            .action(
+                &assets,
+                "save_script",
+                serde_json::from_slice(&stale).unwrap(),
+            )
+            .unwrap();
+        check(qualified(4));
+        assert!(
+            local
+                .action(
+                    &assets,
+                    "profile_load",
+                    json!({"confirmed":true,"id":"bad"})
+                )
+                .is_err()
+        );
+        check(qualified(4));
+        local
+            .action(&assets, "profile_load", json!({"confirmed":true,"id":id}))
+            .unwrap();
+        check(base);
+        assert_eq!(local.active(&assets).unwrap().run().formation_slot, None);
+        assert_eq!(fs::read(&profiles).unwrap(), original);
+    }
 }

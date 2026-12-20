@@ -2,6 +2,15 @@
 //! The parent ranks options. Only this module interprets feedback for a pending pick.
 use super::*;
 
+fn same_panel_text(before: &[String], after: &[String]) -> bool {
+    before
+        .iter()
+        .flat_map(|line| line.chars().filter(|ch| !ch.is_whitespace()))
+        .eq(after
+            .iter()
+            .flat_map(|line| line.chars().filter(|ch| !ch.is_whitespace())))
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Selection {
     layout: usize,
@@ -12,6 +21,7 @@ pub(super) struct Selection {
     source_visit: PageVisit,
     option: EventOption,
     pub(super) kind: SelectionKind,
+    preference_rank: Option<usize>,
     panels: Vec<FallbackPanel>,
     panel_boards: Vec<Option<BoardFingerprint>>,
     panel_lines: Vec<Vec<String>>,
@@ -55,6 +65,56 @@ impl DialogueReturn {
 }
 
 impl RouteEvents {
+    pub(super) fn select_preferred(
+        &mut self,
+        ctx: &RuleContext,
+        view: &EventEvidence,
+        layout: usize,
+        ordinal: usize,
+        rank: usize,
+    ) -> RuleDecision {
+        let decision = self.select(ctx, view, layout, ordinal, SelectionKind::Catalog, None);
+        self.mark_preferred(rank);
+        decision
+    }
+
+    pub(super) fn mark_preferred(&mut self, rank: usize) {
+        if let Some(selection) = &mut self.selected {
+            selection.preference_rank = Some(rank);
+        }
+    }
+
+    pub(super) fn select_readable_preference(
+        &mut self,
+        ctx: &RuleContext,
+        view: &EventEvidence,
+        layout: usize,
+        preference: (usize, usize),
+        candidate: &EventCandidate,
+    ) -> RuleDecision {
+        let (ordinal, rank) = preference;
+        let decision = self.select(ctx, view, layout, ordinal, SelectionKind::TextChoice, None);
+        if matches!(decision, RuleDecision::Offer(_))
+            && let Some(selected) = &mut self.selected
+        {
+            // The current slot is known even though the whole board was not bound.
+            let option = &candidate.options[ordinal - 1];
+            selected.option.key.clone_from(&option.key);
+            if view
+                .text_review
+                .as_ref()
+                .is_some_and(|review| review.issue == Some(EventReviewIssue::IncompleteOptions))
+            {
+                selected
+                    .option
+                    .automatic_cards
+                    .clone_from(&option.automatic_cards);
+            }
+            selected.preference_rank = Some(rank);
+        }
+        decision
+    }
+
     pub(super) fn select(
         &mut self,
         ctx: &RuleContext,
@@ -69,13 +129,18 @@ impl RouteEvents {
         };
         let x = CENTERS[layout - 1][index];
         // A proven escape does not verify the catalog row that happened to occupy its slot.
-        let option = if kind == SelectionKind::TextChoice
+        let mut option = if kind.is_text_choice()
             || matches!(kind, SelectionKind::Fallback(panel) if panel.safe_exit)
         {
             EventOption::default()
         } else {
             view.options.get(index).cloned().unwrap_or_default()
         };
+        if kind == SelectionKind::VisibleEquipment {
+            option
+                .visible_equipment
+                .clone_from(&view.options[index].visible_equipment);
+        }
         let target = match kind {
             SelectionKind::Fixed | SelectionKind::Fallback(_) => {
                 LogicalPoint::new(FIXED_POINTS[layout - 1][index], 664)
@@ -83,7 +148,9 @@ impl RouteEvents {
             SelectionKind::OpeningGlyph | SelectionKind::Preset => LogicalPoint::new(x, 575),
             SelectionKind::Catalog
             | SelectionKind::OpeningNeutral
-            | SelectionKind::VerifiedFixed
+            | SelectionKind::VerifiedFixed { .. }
+            | SelectionKind::Consensus
+            | SelectionKind::VisibleEquipment
             | SelectionKind::TextChoice => option.target.unwrap_or(LogicalPoint::new(x, 575)),
         };
         if !target.in_bounds() || self.rejected.contains(&ordinal) {
@@ -100,6 +167,7 @@ impl RouteEvents {
             waypoint_activation: waypoint_activation(view, &option, index),
             option,
             kind,
+            preference_rank: None,
             panels: view.fallback_panels.clone(),
             panel_boards: view.panel_boards.clone(),
             panel_lines: view
@@ -138,7 +206,7 @@ impl RouteEvents {
             .as_mut()
             .expect("an event selection is active");
         let blocked = view.other_transaction_pending || ctx.has_suspended;
-        if selected.kind == SelectionKind::VerifiedFixed && blocked {
+        if selected.kind.is_verified_fixed() && blocked {
             return RuleDecision::Idle;
         }
         let same_catalog = selected.same_catalog(view);
@@ -193,7 +261,7 @@ impl RouteEvents {
         }
         let elapsed = ctx.now_ms.saturating_sub(selected.at_ms);
         let ordinary = selected.kind == SelectionKind::Catalog && !selected.panel_boards.is_empty()
-            || selected.kind == SelectionKind::TextChoice;
+            || selected.kind.is_text_choice();
         let folded = lifted && selected.heading_folded(view);
         let same_board =
             (folded || ordinary) && selected.matches_visible_board(ctx.visit, view, lifted);
@@ -304,12 +372,43 @@ impl RouteEvents {
     /// Apply confirmed business transitions even when the destination belongs to another rule.
     pub fn observe_transition(&mut self, ctx: &RuleContext, view: &EventEvidence) {
         let page = ctx.frame.page;
+        if ctx.frame.is_complete()
+            && !ctx.frame.flags.network_retry
+            && matches!(
+                page,
+                PageId::FlashList | PageId::FlashEffect | PageId::FlashEffectNext
+            )
+            && let Some(attempt) = &mut self.event_bonus
+            && attempt.divine
+        {
+            attempt.closed = true;
+        }
         if !ctx.frame.is_complete()
             || crate::is_interrupt_page(page)
             || ctx.frame.flags.network_retry
             || page == PageId::Event && !matches!(ctx.frame.subtype, Some(1..=3))
         {
             return;
+        }
+        if page != PageId::Event
+            && !(page == PageId::FlashList
+                && self
+                    .event_bonus
+                    .as_ref()
+                    .is_some_and(|attempt| attempt.divine))
+        {
+            self.event_bonus = None;
+        } else if page == PageId::Event
+            && let Some(attempt) = &mut self.event_bonus
+        {
+            if evidence_conflicts(attempt.event.as_ref(), view.event_id.as_ref())
+                || evidence_conflicts(attempt.stage.as_ref(), view.stage.as_ref())
+            {
+                self.event_bonus = None;
+            } else {
+                attempt.event = attempt.event.take().or_else(|| view.event_id.clone());
+                attempt.stage = attempt.stage.take().or_else(|| view.stage.clone());
+            }
         }
         if page != PageId::Event {
             self.review_retry = None;
@@ -322,7 +421,7 @@ impl RouteEvents {
             .subtype
             .filter(|_| view.require_verified_options && !view.partial)
         {
-            self.observe_heading(layout, view);
+            self.observe_heading(layout, ctx.visit, view);
         }
         let waypoint_equipment = waypoint_reward_page(ctx.frame);
         if page != PageId::Story
@@ -355,6 +454,9 @@ impl RouteEvents {
                 });
             if selected.confirmation.is_some() || known_followup {
                 self.review_retry = None;
+                if page == PageId::Event {
+                    self.event_bonus = None;
+                }
                 if matches!(page, PageId::Story | PageId::CardRecipient) {
                     self.automatic_cards = selected.option.automatic_cards.clone();
                 }
@@ -541,7 +643,13 @@ impl RouteEvents {
                     selection.read_options.get(selection.ordinal - 1).cloned().flatten()
                 }),
                 confirming: selection.confirmation.is_some_and(|(seq, _)| seq > selection.sequence),
-                fallback: matches!(selection.kind, SelectionKind::Fallback(_) | SelectionKind::TextChoice),
+                fallback: matches!(selection.kind, SelectionKind::Fallback(_))
+                    || selection.kind == SelectionKind::TextChoice && selection.preference_rank.is_none(),
+                consensus: selection.kind == SelectionKind::Consensus,
+                preference_rank: selection.preference_rank,
+                verified_default: selection.kind.is_verified_fixed()
+                    && selection.preference_rank.is_none(),
+                preference_conflict: matches!(selection.kind, SelectionKind::VerifiedFixed { preference_conflict: true }),
             })
         });
         let fallback_ocr_lines = choice.as_ref().filter(|choice| choice.fallback).map(|_| {
@@ -569,6 +677,8 @@ impl RouteEvents {
                 .or_else(|| confirmed_title?.read_title.as_deref())
                 .map(str::to_owned),
             choice,
+            declaration_reason: None,
+            declaration_stage: None,
             text_review: review,
             fallback_ocr_lines,
             recovery_reason: self
@@ -619,8 +729,11 @@ impl Selection {
     }
 
     fn same_verified_fixed(&self, view: &EventEvidence, layout: usize) -> bool {
-        self.kind == SelectionKind::VerifiedFixed
+        self.kind.is_verified_fixed()
             && (view.verified_fixed_choice == Some(self.ordinal)
+                || self.preference_rank.is_some()
+                    && view.verified_fixed_choice.is_some()
+                    && !view.catalog_candidates.is_empty()
                 || view.verified_fixed_choice.is_none()
                     && view.identity != EventIdentity::Verified
                     && self.panels.len() == layout
@@ -682,6 +795,15 @@ impl Selection {
                         && treasury.visible.contains(&Some(true))
                 })
             || self.new_option_set(view)
+            || !view.partial
+                && view.selected == SelectionProof::SameBoard
+                && view.selected_ordinal.is_none()
+                && evidence_conflicts(
+                    self.option.visible_equipment.as_ref(),
+                    view.options
+                        .get(self.ordinal - 1)
+                        .and_then(|option| option.visible_equipment.as_ref()),
+                )
         {
             return true;
         }
@@ -690,7 +812,7 @@ impl Selection {
         let lifted = self.raised_on(view);
         if view.identity != EventIdentity::Verified
             || lifted && self.known_choice()
-            || self.kind == SelectionKind::TextChoice
+            || self.kind.is_text_choice()
                 && self.stage.is_none()
                 && (self.confirmation.is_none()
                     || lifted && self.matches_visible_board(ctx.visit, view, true))
@@ -703,10 +825,7 @@ impl Selection {
     }
 
     fn confirm_tag(&self) -> ActionTag {
-        if matches!(
-            self.kind,
-            SelectionKind::Fallback(_) | SelectionKind::TextChoice
-        ) {
+        if matches!(self.kind, SelectionKind::Fallback(_)) || self.kind.is_text_choice() {
             ActionTag::EventFallbackConfirm
         } else {
             ActionTag::EventConfirm
@@ -741,9 +860,20 @@ impl Selection {
                 .all(|s| s.as_ref().is_some_and(|s| !s.is_empty()))
     }
 
+    fn same_panel_ink(&self, view: &EventEvidence, index: usize) -> bool {
+        self.panel_boards
+            .get(index)
+            .is_some_and(|old| old.is_some() && Some(old) == view.panel_boards.get(index))
+    }
+
+    fn independent_pick(&self) -> bool {
+        self.kind == SelectionKind::VisibleEquipment
+            || self.kind == SelectionKind::TextChoice && self.preference_rank.is_some()
+    }
+
     pub(super) fn back_at_options(&self, cfg: &EventConfig, view: &EventEvidence) -> bool {
         self.layout > 1
-            && (self.known_choice() || self.kind == SelectionKind::TextChoice)
+            && (self.known_choice() || self.kind.is_text_choice())
             && !self.waypoint_activation
             && !view.messenger
             && view.treasury.is_none()
@@ -756,7 +886,13 @@ impl Selection {
                 .iter()
                 .chain(&self.option.downstream.equipment)
                 .any(|name| cfg.equipment_targets.contains_key(name))
-            && self.comparable_options(view)
+            && (self.comparable_options(view)
+                || self.independent_pick()
+                    && !view.partial
+                    && view.selected == SelectionProof::SameBoard
+                    && view.selected_ordinal.is_none()
+                    && self.read_options.len() == self.layout
+                    && (0..self.layout).all(|i| self.same_panel_ink(view, i)))
             && !evidence_conflicts(self.read_title.as_deref(), view.observed_title())
             && view.options.len() == self.layout
             && view.options[self.ordinal - 1].available == Some(true)
@@ -767,11 +903,7 @@ impl Selection {
                 .panel_lines
                 .iter()
                 .zip(&view.panel_text)
-                .all(|(old, panel)| {
-                    old.iter()
-                        .flat_map(|s| s.bytes())
-                        .eq(panel.lines.iter().flat_map(|s| s.bytes()))
-                })
+                .all(|(old, panel)| same_panel_text(old, &panel.lines))
     }
 
     fn known_choice(&self) -> bool {
@@ -847,12 +979,17 @@ impl Selection {
                 return false;
             };
             if i != picked {
-                if before.is_none() || before != after || old != &new.lines {
+                let same_ink = self.same_panel_ink(view, i);
+                if before != after
+                    || !same_panel_text(old, &new.lines)
+                    || before.is_none() && !same_ink
+                {
                     return false;
                 }
                 continue;
             }
-            if old.len() < 2 || new.lines.get(1..) != Some(&old[1..]) {
+            if old.len() < 2 || new.lines.len() < 2 || !same_panel_text(&old[1..], &new.lines[1..])
+            {
                 return false;
             }
             let (Some(a), Some(b)) = (before, after) else {
@@ -897,9 +1034,23 @@ impl Selection {
         {
             return false;
         }
+        if lifted
+            && self.independent_pick()
+            && self
+                .panel_lines
+                .get(index)
+                .zip(view.panel_text.get(index))
+                .is_some_and(|(old, new)| {
+                    old.len() >= 2
+                        && new.lines.len() >= 2
+                        && !same_panel_text(&old[1..], &new.lines[1..])
+                })
+        {
+            return false;
+        }
         if option_names_conflict(&self.read_options, options) {
             return lifted
-                && self.kind == SelectionKind::TextChoice
+                && self.kind.is_text_choice()
                 && self.heading_folded(view)
                 && self.matches_folded_text(view);
         }
@@ -908,9 +1059,7 @@ impl Selection {
         if lifted && self.heading_folded(view) {
             return true;
         }
-        let same_ink = |i: usize| {
-            self.panel_boards[i].is_some() && self.panel_boards[i] == view.panel_boards[i]
-        };
+        let same_ink = |i: usize| self.same_panel_ink(view, i);
         let same_title = self
             .read_title
             .as_deref()
@@ -921,7 +1070,7 @@ impl Selection {
             self.panel_lines
                 .get(i)
                 .zip(view.panel_text.get(i))
-                .is_some_and(|(old, new)| old.len() >= 2 && old == &new.lines)
+                .is_some_and(|(old, new)| old.len() >= 2 && same_panel_text(old, &new.lines))
         };
         if !lifted || self.layout > 1 {
             return (0..self.layout)

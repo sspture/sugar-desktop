@@ -1,9 +1,12 @@
 import { bindDiagnosticRecords } from "./diagnostic-records.js";
 import { bindProfiles } from "./profiles.js";
-import { bindStatistics, showLastReview } from "./statistics.js";
-import { bindPlan, planTitle, renderGoals } from "./plan.js";
+import { bindStatistics, duration as statisticsDuration, showLastReview } from "./statistics.js";
+import { bindPlan, planTitle, renderGoals, requiredProgress, stopDisplay } from "./plan.js";
 import { bindBattle, clock } from "./battle.js";
 import { bindPreview } from "./battle-preview.js";
+import { bindMini, renderClocks, rememberMiniPosition } from "./mini.js";
+import { bindPush } from "./push.js";
+import { catalogArt } from "./catalog-art.js";
 
 const byId = (id) => document.getElementById(id);
 const tauri = window.__TAURI__;
@@ -13,6 +16,9 @@ const invoke = (command, args) => {
   return tauri.core.invoke(command, args);
 };
 
+const loadPush = bindPush(byId, invoke);
+const art = catalogArt(invoke);
+let consoleFormation = "";
 const runStates = {
   idle: "空闲", running: "运行中", paused: "已暂停", stopped: "已停止",
   preview: "预览中", disconnected: "未连接", connecting: "连接中",
@@ -72,7 +78,23 @@ let preferences = null;
 let acceptanceReadOnly = false;
 let busy = false;
 let routeNavigation = localStorage.getItem(routePreference) !== "off";
-let refreshingDevices = false;
+const connectionPreference = "sugar.connection.source";
+const ldInstancePreference = "sugar.connection.ldPlayer.instance";
+const emulators = {
+  mumu: { name: "MuMu", directory: "mumu", list: "runtime_list_instances" },
+  ldPlayer: { name: "雷电", directory: "ld", list: "runtime_list_ld_instances" },
+};
+const instanceSearch = { mumu: {}, ldPlayer: {} };
+const instanceIssues = {
+  missingInstallation: name => "未找到" + name + "模拟器，请选择安装目录。",
+  invalidDirectory: name => name + " 安装目录已失效，请重新选择或恢复自动查找。",
+  missingManager: name => "未找到 " + name + " 管理工具，请检查安装目录。",
+  ambiguousInstallation: name => "发现多个 " + name + " 安装，请指定要使用的安装目录。",
+  queryFailed: name => "无法读取 " + name + " 实例，请刷新重试，或使用手动 ADB。",
+  timeout: name => name + " 响应超时，请稍后刷新。",
+  unsupportedResponse: name => "无法读取当前 " + name + " 版本的实例信息。",
+};
+const installationIssues = new Set(["missingInstallation", "invalidDirectory", "missingManager", "ambiguousInstallation"]);
 let pendingPreview = false;
 let savingDiagnostic = false;
 let pendingSnapshot = false;
@@ -83,17 +105,23 @@ const pages = ["console", "battle", "settings", "statistics", "profiles", "resou
 let runControlsLoaded = false;
 let loadingRunControls = null;
 let profileRevision = 0;
+let settingsEditorReady = false;
+let pendingSettingsEntry = null;
 
 function errorText(error) {
   if (typeof error === "string") return error;
   return error?.message || JSON.stringify(error) || "未知错误";
 }
 
-function announce(message, error = false) {
+function announce(message, error = false, page = "") {
   const notice = byId("notice");
+  notice.dataset.page = page;
   notice.textContent = message;
   notice.classList.toggle("is-error", error);
   notice.hidden = !message;
+  if (error && !byId("mini").hidden && !snapshot?.pause) {
+    byId("mini-action").textContent = message;
+  }
 }
 
 function pill(element, label, style = "neutral") {
@@ -117,6 +145,10 @@ function resetPreview() {
 
 function changePage(page) {
   if (!pages.includes(page)) return;
+  const noticePage = byId("notice").dataset.page;
+  if (noticePage && noticePage !== page) announce("");
+  if (page !== "profiles" && !byId("page-profiles").hidden) clearProfileCopyFeedback();
+  if (page !== "settings") pendingSettingsEntry = null;
   if (page !== "settings" && !byId("page-settings").hidden) {
     void Promise.resolve(flushParameters()).then(() => refreshPlan());
   }
@@ -126,8 +158,10 @@ function changePage(page) {
     else nav.removeAttribute("aria-current");
   }
   if (page === "console") renderStatus(snapshot);
-  if (page === "settings" && !byId("settings-frame").hasAttribute("src")) {
-    byId("settings-frame").src = "settings.html";
+  if (page === "settings") {
+    const frame = byId("settings-frame");
+    if (!frame.hasAttribute("src")) frame.src = "settings.html";
+    else frame.contentWindow?.refreshSugarSettingsContext?.();
   } else if (page === "profiles") {
     void refreshProfiles();
   } else if (page === "statistics") {
@@ -136,6 +170,7 @@ function changePage(page) {
     const scroll = byId("log-scroll");
     scroll.scrollTop = scroll.scrollHeight;
   } else if (page === "resources" && tauri) {
+    void loadPush();
     if (!preferences) void loadPreferences();
     if (!runControlsLoaded) void loadRunControls();
   }
@@ -148,22 +183,46 @@ function inputConnected() {
 
 function sourceSelection() {
   const source = byId("connection-source").value;
-  if (source === "mumu") {
+  if (emulators[source]) {
     const option = byId("mumu-instance").selectedOptions[0];
     if (!option?.value || option.disabled) return null;
-    return { source, instanceId: Number(option.value), label: option.dataset.label || option.textContent };
+    return { source, instanceId: Number(option.value), instanceListId: Number(option.dataset.listId),
+      label: option.dataset.label || option.textContent };
   }
   const adbSerial = byId("adb-serial").value.trim();
   if (!adbSerial) return null;
   return { source, adbSerial, label: adbSerial };
 }
 
+function canChooseCultivation() {
+  return inputConnected() && snapshot?.state === "paused" && !!snapshot.chooseCultivation;
+}
+
 function controls() {
-  byId("mumu-picker").hidden = byId("connection-source").value !== "mumu";
+  const source = byId("connection-source").value;
+  const emulator = emulators[source];
+  const search = instanceSearch[source];
+  const refreshing = !!search?.pending;
+  byId("mumu-picker").hidden = !emulator;
   byId("adb-picker").hidden = !byId("mumu-picker").hidden;
+  const mumuHint = byId("mumu-hint");
+  const selected = byId("mumu-instance").selectedOptions[0];
+  const missingPort = selected?.value && selected.dataset.adbAvailable === "false";
+  const issue = search?.result?.issue;
+  const hint = byId("mumu-picker").hidden || connection ? ""
+    : refreshing ? "正在查找 " + emulator.name + " 实例…"
+    : search.error || (missingPort ? "未获取到 ADB 端口，请检查模拟器设置。" : instanceStatus(source).hint);
+  mumuHint.hidden = !hint;
+  mumuHint.classList.toggle("is-error", !refreshing && !!(issue || search?.error));
+  if (mumuHint.textContent !== hint) mumuHint.textContent = hint;
   const disabled = busy || connection !== null;
+  const directoryIssue = installationIssues.has(issue);
+  byId("mumu-help-actions").hidden = !hint || refreshing || !(directoryIssue || (source === "ldPlayer" && (search.error || issue)));
+  byId("open-mumu-directory").hidden = !directoryIssue;
+  byId("open-mumu-directory").disabled = disabled || !preferences;
+  byId("use-manual-adb").disabled = disabled;
   byId("connection-source").disabled = disabled;
-  byId("mumu-instance").disabled = disabled || refreshingDevices;
+  byId("mumu-instance").disabled = disabled || refreshing;
   byId("adb-serial").disabled = disabled;
   const gameControls = inputConnected();
   const state = snapshot?.state || "idle";
@@ -181,12 +240,18 @@ function controls() {
   byId("connection-label").textContent = connection?.label || "";
   byId("connection-label").title = connection?.label || "";
   byId("mode-pill").hidden = connection?.mode !== "readOnly";
-  connect.disabled = busy || (!connection && (!sourceSelection() || !preferences));
+  connect.disabled = busy || (!connection && (!sourceSelection() || !preferences || refreshing));
   connect.textContent = connection ? "断开" : "连接";
   connect.classList.toggle("primary", !connection);
   connect.classList.toggle("quiet", !!connection);
-  byId("refresh-devices").disabled = busy || refreshingDevices || connection !== null;
-  byId("refresh-devices").title = refreshingDevices ? "正在查找…" : "刷新实例";
+  byId("refresh-devices").disabled = busy || refreshing || connection !== null;
+  byId("refresh-devices").title = refreshing ? "正在查找…" : "刷新实例";
+  for (const [key, { directory }] of Object.entries(emulators)) {
+    const editingDisabled = busy || instanceSearch[key].pending || !preferences;
+    byId("choose-" + directory + "-directory").disabled = editingDisabled;
+    byId("save-" + directory + "-directory").disabled = editingDisabled || !byId(directory + "-directory").value.trim();
+    byId("reset-" + directory + "-directory").disabled = editingDisabled;
+  }
   for (const [name, show] of Object.entries({
     start: state === "idle", pause: state === "running", resume: state === "paused",
     stop: state === "running" || state === "paused",
@@ -195,6 +260,10 @@ function controls() {
     button.hidden = !(gameControls && show);
     button.disabled = button.hidden || busy;
   }
+  byId("console-edit-formation").disabled = busy;
+  const choices = byId("cultivation-choice");
+  choices.hidden = !canChooseCultivation();
+  for (const button of choices.querySelectorAll("button")) button.disabled = choices.hidden || busy;
   byId("refresh-preview").hidden = !connection;
   byId("refresh-preview").disabled = !connection || !hasFrame || busy || pendingPreview;
   byId("save-diagnostics").hidden = !connection;
@@ -206,9 +275,7 @@ function controls() {
 }
 
 function renderStatistics(force = false) {
-  const active = ["paused", "running"].includes(snapshot?.state);
-  byId("statistics-live").hidden = !active;
-  if (active) renderGoals(snapshot.goals, byId("statistics-goals"));
+  if (!byId("statistics-live").hidden) renderGoals(snapshot?.goals, byId("statistics-goals"), true, art);
   updateStatistics(snapshot, force);
 }
 
@@ -217,7 +284,7 @@ function eventChoiceText(choice) {
   const verb = choice.fallback
     ? (choice.confirming ? "兜底确认" : "兜底选择")
     : (choice.confirming ? "确认" : "选择");
-  return `${verb}第 ${choice.ordinal} 项${choice.label ? `「${choice.label}」` : ""}`;
+  return `${verb}第 ${choice.ordinal} 项${choice.label ? `「${choice.label}」` : ""}${choice.reason ? ` · ${choice.reason}` : ""}`;
 }
 
 function renderEventReview(review) {
@@ -462,7 +529,7 @@ function renderDecision() {
     : connection.mode === "readOnly" ? "只读预览"
     : state === "paused" ? snapshot.pause || "已暂停"
     : state === "running" && standalone && snapshot.battle.decision ? snapshot.battle.decision
-    : state === "running" && !decision?.waiting ? decision?.text || actionNames[decision?.action] || thinking
+    : state === "running" ? decision?.text || actionNames[decision?.action] || thinking
     : state === "stopped" ? "已停止" : thinking;
   const active = connection && (state === "running" || state === "paused");
   const value = byId("decision-value");
@@ -498,6 +565,7 @@ function renderDecision() {
       : latestAction.name;
     byId("decision-delivery").textContent = latestAction.delivery || thinking;
   }
+  return text;
 }
 
 function sceneTitle(view) {
@@ -508,34 +576,132 @@ function sceneTitle(view) {
   return `${label} · ${new Date(captured).toTimeString().slice(0, 8)} 采集`;
 }
 
+function renderCultivation(task, draft, run) {
+  const farm = task?.mode === "farm";
+  const view = run || draft;
+  const plan = view?.plan;
+  const profile = view?.cultivationProfile;
+  const character = farm ? plan?.character : null;
+  const actor = plan?.cultivationPending ? null : plan?.actor;
+  const position = actor ? (character && draft ? "预计培养" : "培养") + actor
+    : character ? "培养位待定位" : "";
+  const members = farm ? profile?.formationMembers || draft?.formationMembers || [] : [];
+  const slot = character && ["左侧", "中间", "右侧"][members.indexOf(character)];
+  const runPlacement = run && actor && character && plan.cultivation?.replace(`${character} · `, "");
+  const placement = runPlacement || (slot ? `编队${slot}${actor ? " → " : " · "}${position}` : position);
+  const title = character || (farm && position) || (task?.mode === "sortie" ? "独立出击"
+    : task?.mode === "assist" ? "智能辅助" : snapshot?.pageName || "等待识别");
+  const map = farm && plan ? planTitle(plan) : "";
+  const style = character ? profile?.recommendedStyle : null;
+  const required = requiredProgress(view?.goals || []);
+  byId("status-title").textContent = draft ? "下次刷取" : plan && farm ? "培养角色" : sceneTitle(snapshot);
+  byId("page-name").textContent = title;
+  byId("page-name").title = title;
+  byId("cultivation-style").hidden = !style;
+  byId("cultivation-style").textContent = style || "";
+  const context = [map, character ? placement : "", !farm && run ? run.pageName : ""].filter(Boolean).join(" · ");
+  byId("cultivation-context").hidden = !context;
+  byId("cultivation-context").textContent = context;
+  const portrait = character || (farm && actor ? actor[0] : null);
+  art.renderAvatar(byId("cultivation-portrait"), portrait);
+  byId("cultivation-metrics").hidden = !farm;
+  byId("cultivation-rounds").textContent = (run?.completedRounds ?? 0) + " 轮";
+  byId("cultivation-saves").textContent = (run?.qualifiedSaves ?? 0) + " 份";
+  const editable = farm && !!draft;
+  const hasMembers = members.some(Boolean);
+  byId("formation-slot-panel").hidden = !editable && !hasMembers;
+  byId("console-edit-formation").hidden = !editable;
+  byId("console-recommendations").hidden = !editable || hasMembers || !!character;
+  const label = byId("formation-slot-label");
+  label.textContent = hasMembers ? "编队" : character ? "请登记游戏中的编队位置" : "未登记编队";
+  label.title = draft?.formationSummary || plan?.cultivation || "";
+  const key = JSON.stringify([members, character]);
+  if (consoleFormation !== key) {
+    consoleFormation = key;
+    byId("console-formation-portraits").replaceChildren(...(hasMembers ? members.map(name => {
+      const chip = document.createElement("span");
+      chip.className = "formation-chip";
+      if (name && name === character) {
+        chip.classList.add("is-cultivation");
+        chip.title = "培养角色";
+      }
+      const text = document.createElement("span");
+      text.textContent = name || "未登记";
+      chip.append(art.avatar(name), text);
+      return chip;
+    }) : []));
+  }
+  return { title, portrait, character, position, map, required };
+}
+
+const isActiveRun = (view) => view?.state === "running" || view?.state === "paused";
+window.sugarSettingsContext = () => ({
+  preferences: preferences && { complete_rounds: preferences.complete_rounds, stop_basis: preferences.stop_basis },
+  active: isActiveRun(snapshot),
+});
+
 function renderStatus(value) {
+  const wasActive = isActiveRun(snapshot);
   snapshot = value || null;
+  if (wasActive !== isActiveRun(snapshot) && !byId("page-settings").hidden) {
+    byId("settings-frame").contentWindow?.refreshSugarSettingsContext?.();
+  }
   const state = snapshot?.state || "idle";
   const previewing = connection?.mode === "readOnly" && snapshot?.previewSequence != null;
   const collecting = Boolean(connection && snapshot?.collectionEnabled && state === "idle");
-  const stateName = collecting ? "采集中" : previewing ? "只读中" : runStates[state] || state;
+  const stateName = collecting ? "采集中" : previewing ? "只读中"
+    : state === "idle" && snapshot?.elapsedMs != null ? "已停止" : runStates[state] || state;
   const style = state === "paused" ? "warn" : state === "running" || state === "preview" || previewing || collecting ? "good" : "neutral";
   pill(byId("run-state"), stateName, style);
-  const task = ["running", "paused"].includes(state) && snapshot?.battle ? snapshot.battle.config : battle.config();
-  const draft = !previewing && !collecting && ["idle", "disconnected", "stopped"].includes(state) ? dashboard.preview() : null;
-  byId("status-title").textContent = draft ? "下次运行" : sceneTitle(snapshot);
-  byId("page-name").textContent = draft ? planTitle(draft.plan) : snapshot?.pageName || "等待识别";
+  const run = ["running", "paused"].includes(state) ? snapshot : null;
+  const task = run?.battle?.config || battle.config();
+  const pendingPlan = run ? null : dashboard.preview();
+  const draft = !previewing && !collecting ? pendingPlan : null;
+  const cultivation = renderCultivation(task, draft, run);
+  byId("preset-reminder").hidden = !!run;
+  if (!run) {
+    const name = pendingPlan?.plan?.character || "当前培养角色";
+    const reminderCharacter = byId("preset-reminder-character");
+    if (reminderCharacter.textContent !== name) reminderCharacter.textContent = name;
+  }
+  const stop = stopDisplay(run, draft, preferences, task, cultivation.required);
+  const liveFarm = Boolean(run && task?.mode === "farm");
+  byId("statistics-live").hidden = !liveFarm;
+  if (liveFarm) {
+    art.renderAvatar(byId("statistics-portrait"), cultivation.character);
+    byId("statistics-character").textContent = cultivation.character || cultivation.position || "培养位待核实";
+    byId("statistics-context").textContent =
+      [cultivation.character ? cultivation.position : "", cultivation.map].filter(Boolean).join(" · ");
+    const time = statisticsDuration(run.elapsedMs);
+    byId("statistics-elapsed").textContent = "本次用时 " + time;
+    const { required } = cultivation;
+    byId("statistics-required").textContent = !required.total ? "" : required.done == null
+      ? "本轮必达待核实" : "本轮必达 " + required.done + " / " + required.total;
+    byId("statistics-consecutive").textContent = stop.text;
+    byId("statistics-pause").textContent = run.pause || (state === "paused" ? "已暂停" : "");
+    byId("statistics-pause").hidden = !byId("statistics-pause").textContent;
+  }
+  const stopButton = byId("plan-limit");
+  if (stopButton.textContent !== (stop.text || "—")) stopButton.textContent = stop.text || "—";
   if (!connection) latestAction = null;
-  renderDecision();
-  byId("progress-label").textContent = draft ? "目标角色" : "本次通关";
-  byId("progress-value").textContent = draft ? draft.plan.actor
-    : Number.isFinite(snapshot?.completedRounds) ? snapshot.completedRounds + " 轮" : "—";
-  byId("checkpoint-label").textContent = draft ? "目标项数" : "当前楼层";
-  byId("checkpoint").textContent = draft ? draft.goals.length : snapshot?.checkpoint > 0 ? snapshot.checkpoint + " 层" : "—";
+  const action = renderDecision();
+  const waiting = collecting ? "正在采集手动画面" : previewing || run ? action : "等待开始运行";
+  renderClocks({ run, stop, task, cultivation, action: waiting, stateName, style,
+    chooseCultivation: canChooseCultivation(), deviceLabel: connection?.label || "" }, pill, art);
+  byId("task-metric").hidden = task?.mode === "farm" || !task;
+  byId("progress-label").textContent = "状态";
+  byId("progress-value").textContent = "—";
+  byId("checkpoint-label").textContent = "当前楼层";
+  byId("checkpoint-label").parentElement.hidden = !run && task?.mode === "farm";
+  byId("checkpoint").textContent = run?.checkpoint > 0 ? run.checkpoint + " 层" : "—";
   byId("remove-label").textContent = draft ? "删卡配额" : "删卡剩额";
   byId("copy-label").textContent = draft ? "复制配额" : "复制剩额";
-  byId("remove-quota").textContent = (draft || snapshot)?.quotas?.remove ?? "—";
-  byId("copy-quota").textContent = (draft || snapshot)?.quotas?.copy ?? "—";
-  if (task && task.mode !== "farm" && (draft || ["running", "paused"].includes(state))) {
-    const reports = snapshot?.battle;
+  byId("remove-quota").textContent = (draft || run)?.quotas?.remove ?? "—";
+  byId("copy-quota").textContent = (draft || run)?.quotas?.copy ?? "—";
+  if (task && task.mode !== "farm" && (draft || run)) {
+    const reports = run?.battle;
 
     const sortie = task.mode === "sortie";
-    if (draft) byId("page-name").textContent = sortie ? "出击" : "智能辅助";
     byId("checkpoint-label").textContent = "战斗方式";
     byId("checkpoint").textContent = task.strategy === "auto" ? "自律" : "友纪出牌";
     byId("remove-label").textContent = draft ? "难度" : "战斗场次";
@@ -552,9 +718,9 @@ function renderStatus(value) {
       byId("progress-value").textContent = auto ? task.difficulty ?? "当前" : reports?.cardsPlayed ?? "—";
     }
   }
-  byId("runtime-alerts").hidden = !snapshot?.pause;
-  byId("pause-reason").textContent = snapshot?.pause || "";
-  dashboard.render(snapshot, preferences, battle.config());
+  byId("runtime-alerts").hidden = !run?.pause;
+  byId("pause-reason").textContent = run?.pause || "";
+  dashboard.render(snapshot, battle.config());
   if (!byId("page-statistics").hidden) renderStatistics();
   if (snapshot?.error && snapshot.error !== lastError) {
     announce(snapshot.error, true);
@@ -563,36 +729,79 @@ function renderStatus(value) {
   controls();
 }
 
-async function refreshDevices() {
-  if (refreshingDevices || connection) return;
-  refreshingDevices = true;
-  controls();
+function instanceStatus(source) {
+  const search = instanceSearch[source];
+  const emulator = emulators[source];
+  if (!search?.result) return { hint: "", prompt: "等待查找实例" };
+  const { instances = [], issue } = search.result;
+  const name = emulator.name;
+  if (issue) return {
+    hint: (instanceIssues[issue] || instanceIssues.queryFailed)(name),
+    prompt: installationIssues.has(issue) ? "需要检查安装目录" : "实例查询失败",
+  };
+  if (instances.some(item => item.running)) return { hint: "", prompt: "请选择运行中的实例" };
+  if (instances.some(item => item.processStarted)) return { hint: "模拟器正在启动，请稍后刷新。", prompt: "模拟器正在启动" };
+  if (instances.length) return { hint: "请启动一个 " + name + " 实例后刷新。", prompt: "没有运行中的实例" };
+  return { hint: "未发现 " + name + " 实例，请检查多开器。", prompt: "未发现 " + name + " 实例" };
+}
+
+function renderInstances() {
+  const source = byId("connection-source").value;
+  const search = instanceSearch[source];
+  if (!search) return;
+
   const select = byId("mumu-instance");
-  const selected = select.value;
+  select.setAttribute("aria-label", emulators[source].name + " 实例");
+  select.replaceChildren(new Option(instanceStatus(source).prompt, ""));
+  const { instances = [], listId } = search.result || {};
+  for (const item of instances) {
+    const port = item.adbPort ?? item.adb_port;
+    const status = item.running ? "运行中" : item.processStarted ? "启动中" : "已停止";
+    const label = "#" + item.id + " " + item.name;
+    const summary = label + " · " + status + (source === "mumu" ? " · " + (port ? "ADB " + port : "ADB 未知") : "");
+    const option = new Option(summary, item.id);
+    option.dataset.label = label;
+    option.dataset.listId = listId;
+    if (source === "mumu") option.dataset.adbAvailable = !!item.adbSerial;
+    option.disabled = !item.running;
+    select.add(option);
+  }
+  const running = instances.filter(item => item.running);
+  if (running.some(item => String(item.id) === search.selected)) {
+    select.value = search.selected;
+  } else if (running.length === 1) {
+    select.value = String(running[0].id);
+  }
+  search.selected = select.value;
+}
+
+async function refreshDevices(source = byId("connection-source").value) {
+  const search = instanceSearch[source];
+  if (!tauri || !search || search.pending || connection) return;
+  search.pending = true;
+  search.error = "";
+  controls();
   try {
-    const response = await invoke("runtime_list_instances");
-    const instances = Array.isArray(response) ? response : response?.instances || [];
-    const prompt = new Option(instances.length ? "请选择运行中的实例" : "未发现 MuMu 实例", "");
-    select.replaceChildren(prompt);
-    for (const item of instances) {
-      const port = item.adbPort ?? item.adb_port;
-      const option = new Option(`#${item.id} ${item.name} · ${item.running ? "运行中" : "已停止"} · ${port ? "ADB " + port : "ADB 未知"}`, item.id);
-      option.dataset.label = `#${item.id} ${item.name}`;
-      option.disabled = !item.running;
-      select.add(option);
+    search.result = await invoke(emulators[source].list) || {};
+    if (!search.result.sameInstallation) search.selected = "";
+    if (!search.selected && source === "ldPlayer" && search.result.installationKey) {
+      let remembered;
+      try { remembered = JSON.parse(localStorage.getItem(ldInstancePreference)); } catch { /* Optional local preference. */ }
+      if (remembered?.installation === search.result.installationKey
+          && search.result.instances?.some(row => row.id === remembered.id && row.name === remembered.name && row.running)) {
+        search.selected = String(remembered.id);
+      }
     }
-    if (instances.some((item) => String(item.id) === selected && item.running)) select.value = selected;
-    else if (instances.filter((item) => item.running).length === 1) {
-      select.value = String(instances.find((item) => item.running).id);
-    }
-  } catch (error) {
-    select.replaceChildren(new Option("无法获取 MuMu 实例，仍可使用 ADB", ""));
-    announce(errorText(error), true);
+  } catch {
+    search.result = { issue: "queryFailed" };
+    search.selected = "";
   } finally {
-    refreshingDevices = false;
+    search.pending = false;
+    if (byId("connection-source").value === source) renderInstances();
     controls();
   }
 }
+
 
 async function protectedAction(callback) {
   if (busy) return;
@@ -616,16 +825,35 @@ async function changeConnection() {
     lastError = null;
     resetPreview();
     renderStatus(null);
+    if (!instanceSearch[byId("connection-source").value]?.result) void refreshDevices();
     return;
   }
   const source = sourceSelection();
   if (!source) return;
   const mode = acceptanceReadOnly ? "readOnly" : "inputEnabled";
   const { label, ...request } = source;
-  const next = await invoke("runtime_connect", {
-    request: { ...request, mode, routeNavigation, approved: mode === "inputEnabled" },
-  });
-  connection = { label, mode };
+  let next;
+  try {
+    next = await invoke("runtime_connect", {
+      request: { ...request, mode, routeNavigation, approved: mode === "inputEnabled" },
+    });
+  } catch (error) {
+    if (source.source !== "ldPlayer") throw error;
+    instanceSearch.ldPlayer.error = errorText(error);
+    return;
+  }
+  if (instanceSearch[source.source]) instanceSearch[source.source].error = "";
+  if (!acceptanceReadOnly) {
+    localStorage.setItem(connectionPreference, source.source);
+    if (source.source === "ldPlayer") {
+      const { installationKey, instances } = instanceSearch.ldPlayer.result;
+      const instance = instances.find(row => row.id === source.instanceId);
+      if (installationKey && instance) localStorage.setItem(ldInstancePreference, JSON.stringify({
+        installation: installationKey, id: instance.id, name: instance.name,
+      }));
+    }
+  }
+  connection = { label: next?.deviceLabel || label, mode };
   resetPreview();
   if (next?.state) renderStatus(next);
   await refreshSnapshot();
@@ -685,12 +913,12 @@ async function refreshPreview() {
   }
 }
 
-async function control(action, assist = false) {
+async function control(action) {
   if (!inputConnected()) return;
   const request = { action };
   if (action === "start") {
-    request.battle = battle.startConfig(assist);
-    if (request.battle.mode === "farm" && !await flushParameters(!byId("page-settings").hidden)) {
+    request.battle = battle.config();
+    if (!await flushParameters(() => changePage("settings"))) {
       throw new Error("运行参数尚未保存，请在运行参数页修正输入或重试保存后再开始。");
     }
     latestAction = null;
@@ -710,6 +938,7 @@ function prepareLogClear() {
     for (const row of prior) row.remove();
     if (!log.childElementCount) log.append(emptyLog);
     followLog = true;
+    byId("log-latest").hidden = true;
   };
 }
 
@@ -748,11 +977,20 @@ function appendLog(event) {
   kind.append(tag);
   const context = event.data?.event;
   const label = event.kind === "action"
-    ? (event.data?.gatewayReason || event.data?.maskDetail || (context?.choice
-      ? `${context.name || context.status} · ${eventChoiceText(context.choice)}`
+    ? (event.data?.gatewayReason || event.data?.maskDetail || (context?.choice || context?.declarationReason
+      ? [context.name || context.status, eventChoiceText(context.choice), context.declarationReason].filter(Boolean).join(" · ")
       : [actionName, event.data?.route?.next].filter(Boolean).join(" · ")))
     : event.kind === "delivery" ? deliveryNames[event.data?.report] : null;
   detail.textContent = label || (typeof event.detail === "string" ? event.detail : JSON.stringify(event.detail ?? ""));
+  const incident = event.data?.incidentId;
+  if (event.kind === "diagnostic" && typeof incident === "string" && incident) {
+    const link = document.createElement("button");
+    link.type = "button";
+    link.className = "action quiet log-case";
+    link.textContent = "查看现场";
+    link.addEventListener("click", () => openDiagnosticRecord(incident));
+    detail.append(link);
+  }
   row.append(timestamp, kind, detail);
   container.append(row);
   while (container.childElementCount > 240) container.firstElementChild.remove();
@@ -764,18 +1002,47 @@ function setTextControl(id, value) {
   byId(id).value = value ?? "";
 }
 
+function renderEmulatorDirectory(directory, message = "") {
+  const path = preferences?.[directory + "_home"];
+  const displayPath = path?.replace(/^\\\\\?\\(UNC\\)?/i, (_, unc) => unc ? "\\\\" : "");
+  setTextControl(directory + "-directory", displayPath);
+  byId("reset-" + directory + "-directory").hidden = !path;
+  byId(directory + "-directory-hint").textContent = message || (path
+    ? "已指定安装目录。"
+    : "通常无需设置。自动查找失败时，可选择或粘贴安装目录。");
+}
+
+async function saveEmulatorDirectory(source, path) {
+  const { directory, name } = emulators[source];
+  const saved = await invoke("save_" + directory + "_directory", { path });
+  preferences[directory + "_home"] = saved;
+  const search = instanceSearch[source];
+  search.result = null;
+  search.selected = "";
+  search.error = "";
+  const message = saved ? "已找到 " + name + " 管理工具。" : "已恢复自动查找。";
+  renderEmulatorDirectory(directory, message + (connection ? "下次连接时生效。" : ""));
+  if (byId("connection-source").value === source) {
+    renderInstances();
+    if (!connection) await refreshDevices(source);
+  }
+}
+
 function renderPreferences(state) {
   preferences = state.preferences;
+  if (!byId("page-settings").hidden) {
+    byId("settings-frame").contentWindow?.refreshSugarSettingsContext?.();
+  }
   acceptanceReadOnly = !!state.acceptance_read_only;
   setTextControl("asset-path", preferences.assets_path);
   setTextControl("adb-path", preferences.adb_path);
+  for (const { directory } of Object.values(emulators)) renderEmulatorDirectory(directory);
   setTextControl("diagnostics-directory", preferences.diagnostics_directory);
   byId("diagnostics-directory").title = state.effective_diagnostics || "";
   setTextControl("ocr-directory", preferences.ocr_directory);
   setTextControl("complete-rounds", preferences.complete_rounds ?? 0);
   setTextControl("stop-basis", preferences.stop_basis || "consecutive");
   updateStopHint();
-  dashboard.render(snapshot, preferences, battle.config());
   for (const key of fileKeys) setTextControl("ocr-" + key, preferences.ocr_hashes?.[key]);
   const watchdog = ["pause", "adb_restart"].includes(preferences.watchdog)
     ? preferences.watchdog : "restart_round";
@@ -801,10 +1068,7 @@ function renderPreferences(state) {
     label.dataset.check = file?.status || "unconfigured";
     label.title = [file?.path, file?.sha256].filter(Boolean).join("\n");
   }
-  if (state.data_directory) {
-    byId("open-diagnostic-records").title = state.data_directory + "/logs/";
-  }
-  controls();
+  renderStatus(snapshot);
 }
 
 function ocrFileLabel(file) {
@@ -863,6 +1127,13 @@ async function readRunControls() {
 }
 
 async function savePreferences() {
+  const rounds = byId("complete-rounds");
+  if (!rounds.validity.valid) {
+    rounds.focus();
+    throw new Error(rounds.validity.valueMissing
+      ? "请填写停止数量。填 0 按运行参数执行。"
+      : "停止数量须为 0 至 65535 的整数。");
+  }
   const read = (id) => byId(id).value.trim();
   const directory = read("ocr-directory");
   const hashes = {};
@@ -876,8 +1147,6 @@ async function savePreferences() {
     hashes[key] = value;
   }
   const watchdog = document.querySelector('input[name="watchdog"]:checked')?.value || "restart_round";
-  const rounds = byId("complete-rounds");
-  if (!rounds.validity.valid) throw new Error("轮数须为 0 至 65535 的整数。");
   const newValues = {
     assets_path: read("asset-path") || null,
     adb_path: read("adb-path") || "adb",
@@ -887,7 +1156,7 @@ async function savePreferences() {
     watchdog,
     protect_qualified_on_stall: byId("protect-qualified").checked,
     stop_basis: read("stop-basis"),
-    complete_rounds: Number(rounds.value || 0),
+    complete_rounds: rounds.valueAsNumber,
   };
   const runControls = runControlsLoaded ? {
     cadence: Number(byId("run-cadence").value),
@@ -914,9 +1183,45 @@ async function savePreferences() {
 
 document.querySelectorAll(".navigation [data-page]").forEach((button) =>
   button.addEventListener("click", () => changePage(button.dataset.page)));
-for (const id of ["connection-source", "mumu-instance"]) byId(id).addEventListener("change", controls);
+byId("connection-source").addEventListener("change", () => {
+  renderInstances();
+  controls();
+  const source = byId("connection-source").value;
+  if (!instanceSearch[source]?.result) void refreshDevices(source);
+});
+byId("mumu-instance").addEventListener("change", () => {
+  const search = instanceSearch[byId("connection-source").value];
+  if (search) {
+    search.selected = byId("mumu-instance").value;
+    search.error = "";
+  }
+  controls();
+});
 byId("adb-serial").addEventListener("input", controls);
 byId("refresh-devices").addEventListener("click", () => void refreshDevices());
+byId("open-mumu-directory").addEventListener("click", () => {
+  const directory = emulators[byId("connection-source").value]?.directory;
+  if (!directory) return;
+  changePage("resources");
+  byId("choose-" + directory + "-directory").focus();
+});
+byId("use-manual-adb").addEventListener("click", () => {
+  byId("connection-source").value = "adb";
+  controls();
+  byId("adb-serial").focus();
+});
+for (const [source, { directory }] of Object.entries(emulators)) {
+  const input = byId(directory + "-directory");
+  input.addEventListener("input", controls);
+  byId("choose-" + directory + "-directory").addEventListener("click", () => void protectedAction(async () => {
+    const path = await invoke("choose_" + directory + "_directory");
+    if (path) await saveEmulatorDirectory(source, path);
+  }));
+  byId("save-" + directory + "-directory").addEventListener("click", () => void protectedAction(() =>
+    saveEmulatorDirectory(source, input.value.trim().replace(/^"(.*)"$/, "$1"))));
+  byId("reset-" + directory + "-directory").addEventListener("click", () => void protectedAction(() =>
+    saveEmulatorDirectory(source, null)));
+}
 byId("connect").addEventListener("click", () => void protectedAction(changeConnection));
 byId("route-navigation").addEventListener("click", () => void protectedAction(async () => {
   const enabled = !routeNavigation;
@@ -927,7 +1232,16 @@ byId("route-navigation").addEventListener("click", () => void protectedAction(as
 }));
 byId("log-scroll").addEventListener("scroll", (event) => {
   const scroll = event.currentTarget;
-  if (scroll.clientHeight) followLog = scroll.scrollTop + scroll.clientHeight >= scroll.scrollHeight - 15;
+  if (!scroll.clientHeight) return;
+  followLog = scroll.scrollTop + scroll.clientHeight >= scroll.scrollHeight - 15;
+  byId("log-latest").hidden = followLog;
+});
+byId("log-latest").addEventListener("click", () => {
+  const scroll = byId("log-scroll");
+  followLog = true;
+  scroll.scrollTop = scroll.scrollHeight;
+  scroll.focus({ preventScroll: true });
+  byId("log-latest").hidden = true;
 });
 byId("refresh-preview").addEventListener("click", () => void refreshPreview());
 // Waiting for a fresh screenshot must never disable Pause, Stop or Disconnect.
@@ -952,17 +1266,32 @@ byId("save-diagnostics").addEventListener("click", async () => {
     controls();
   }
 });
-byId("battle-assist").addEventListener("click", () => {
-  const active = ["running", "paused"].includes(snapshot?.state) && snapshot?.battle?.config?.mode === "assist";
-  if (!active && snapshot?.state !== "idle") return;
-  void protectedAction(() => active ? control("stop") : control("start", true));
-});
 const actions = {
+  "cultivate-top": "cultivateTop", "cultivate-middle": "cultivateMiddle", "cultivate-bottom": "cultivateBottom",
   "run-start": "start", "run-pause": "pause", "run-resume": "resume", "run-stop": "stop",
 };
 for (const [id, command] of Object.entries(actions)) {
   byId(id).addEventListener("click", () => void protectedAction(() => control(command)));
 }
+function openSettingsEditor(method) {
+  changePage("settings");
+  if (settingsEditorReady) byId("settings-frame").contentWindow[method]();
+  else pendingSettingsEntry = method;
+}
+
+byId("console-recommendations").addEventListener("click", () => {
+  changePage("profiles");
+  const recommended = byId("show-recommendations");
+  recommended.click();
+  recommended.focus();
+});
+byId("console-edit-formation").addEventListener("click", () => {
+  void protectedAction(async () => {
+    if (!await flushParameters()) throw new Error("请先保存运行参数。");
+    openSettingsEditor("openSugarFormation");
+  });
+});
+byId("adjust-plan").addEventListener("click", () => openSettingsEditor("openSugarGoals"));
 byId("run-debug").addEventListener("change", updateDebugRecovery);
 function updateStopHint() {
   const saves = byId("stop-basis").value === "qualified_saves";
@@ -977,61 +1306,91 @@ for (const id of ["advanced-run-settings", "advanced-diagnostics"]) {
     if (byId(id).open && !runControlsLoaded) void loadRunControls();
   });
 }
+byId("open-connection-controls").addEventListener("click", () => {
+  changePage("console");
+  if (connection) byId("page-console").scrollTop = 0;
+  else byId("connection-source").focus();
+});
 byId("reload-resources").addEventListener("click", () => void protectedAction(async () => {
   await loadPreferences(true);
   await loadRunControls();
 }));
 byId("save-resources").addEventListener("click", () => void protectedAction(savePreferences));
-function flushParameters(report = false) {
-  return byId("settings-frame").contentWindow?.flushSugarSettings?.(report) ?? true;
+function flushParameters(showEditor) {
+  return byId("settings-frame").contentWindow?.flushSugarSettings?.(showEditor) ?? true;
 }
 
 async function flushOnClose() {
   try {
     const editor = byId("settings-frame").contentWindow;
     if (editor?.hasPendingSugarSettings?.()) await flushParameters();
+    await rememberMiniPosition();
   } finally {
     await invoke("settings_close_ready");
   }
 }
 
-const refreshProfiles = bindProfiles({
-  invoke, errorText, flushParameters,
-  profileLoaded() {
-    battle.loadProfile();
-    void refreshPlan();
+const { refresh: refreshProfiles, clearCopyFeedback: clearProfileCopyFeedback } = bindProfiles({
+  invoke, errorText, flushParameters, art,
+  async profileLoaded(kind, limit) {
+    setTextControl("complete-rounds", limit.count);
+    setTextControl("stop-basis", limit.basis);
+    preferences = { ...preferences, complete_rounds: limit.count, stop_basis: limit.basis };
+    updateStopHint();
+    await refreshPlan();
     const editor = byId("settings-frame");
-    if (editor.hasAttribute("src")) editor.src = "settings.html";
+    if (editor.hasAttribute("src")) {
+      settingsEditorReady = false;
+      editor.src = "settings.html";
+    }
     profileRevision++;
     loadingRunControls = null;
     runControlsLoaded = false;
     byId("advanced-run-fields").disabled = true;
     byId("advanced-debug-fields").disabled = true;
     byId("debug-status").hidden = true;
-    announce(connection ? "存档已载入，下次开始运行时生效。" : "存档已载入。");
+    if (kind === "recommended") changePage("console");
+    announce(connection ? "方案已载入，下次开始运行时生效。" : "方案已载入。",
+      false, kind === "recommended" ? "console" : "profiles");
   },
 });
 
 window.addEventListener("message", (event) => {
   if (event.origin !== location.origin || event.source !== byId("settings-frame").contentWindow) return;
+  if (event.data?.type === "sugar-settings-ready") {
+    settingsEditorReady = true;
+    const method = pendingSettingsEntry;
+    pendingSettingsEntry = null;
+    if (method && !byId("page-settings").hidden) event.source[method]();
+  }
+  if (event.data?.type === "sugar-open-stop-settings") openStopSettings();
   if (event.data?.type === "sugar-settings-changed") {
     if (byId("page-settings").hidden) void refreshPlan();
     if (connection) announce("运行参数已保存，下次开始运行时生效。");
   }
 });
 
-const updateStatistics = bindStatistics({ invoke, errorText });
-const dashboard = bindPlan({ invoke, changePage, errorText });
+const updateStatistics = bindStatistics({ invoke, errorText, refreshSnapshot, announce, art });
+function openStopSettings() {
+  changePage("resources");
+  byId("stop-basis").focus();
+}
+const dashboard = bindPlan({ invoke, openStopSettings, errorText, art });
 function refreshPlan() {
   return dashboard.refresh(() => renderStatus(snapshot));
 }
 byId("review-link").addEventListener("click", () => changePage("statistics"));
-const refreshDiagnosticRecords = bindDiagnosticRecords({
-  invoke, errorText, prepareLogClear, announce,
+const { openRecords: openDiagnosticRecord, scheduleRefresh: refreshDiagnosticRecords } = bindDiagnosticRecords({
+  invoke, errorText, prepareLogClear, announce, refreshStatistics: () => renderStatistics(true),
 });
-const battle = bindBattle({ changePage, controls, pill });
-window.bindBattleEntry = battle.attachEntry;
+const battle = bindBattle({ changePage, pill });
 bindPreview(invoke);
+bindMini(() => renderStatus(snapshot), error => announce(errorText(error), true));
+const savedConnectionSource = localStorage.getItem(connectionPreference);
+if (["mumu", "ldPlayer", "adb"].includes(savedConnectionSource)) {
+  byId("connection-source").value = savedConnectionSource;
+  renderInstances();
+}
 renderStatus(null);
 if (tauri) {
   void tauri.event?.listen("sugar://closing", flushOnClose)

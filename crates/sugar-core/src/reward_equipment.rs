@@ -185,6 +185,8 @@ pub struct EquipmentEvidence {
     pub prior_page: Option<PageId>,
     pub gear_exempt: bool,
     pub engraving_only_shop: bool,
+    #[doc(hidden)]
+    pub s3_event_gear_first: bool,
     pub watch_first_floor: bool,
     pub refresh: FreeEquipmentRefresh,
 }
@@ -431,6 +433,7 @@ impl EquipmentState {
             ledger,
             marks,
             progress_known: !ledger.progress_unknown(),
+            s3_event_gear_first: view.s3_event_gear_first,
         };
         let candidate = match read_gear(
             &scope,
@@ -546,6 +549,7 @@ impl EquipmentState {
             ledger,
             marks,
             progress_known: !ledger.progress_unknown(),
+            s3_event_gear_first: view.s3_event_gear_first,
         };
         let priorities = GearSlot::ALL.into_iter().any(|slot| {
             ledger
@@ -888,14 +892,28 @@ impl EquipmentState {
         }
         let strict = required_mark(goal, Some(&choice.option.name));
         let slots = eligible_slots(strict);
-        let preferred = slots.clone().find(|(s, evidence)| {
-            strict
-                && matches!(evidence, EngravableSlot::Available(..))
-                && ledger
-                    .gear_targets(*s)
-                    .iter()
-                    .any(|name| octopus(canonical(cfg, name)))
-        });
+        let preferred = if strict {
+            slots
+                .clone()
+                .filter(|(_, evidence)| matches!(evidence, EngravableSlot::Available(..)))
+                .filter_map(|(slot, evidence)| {
+                    if ledger
+                        .gear_targets(slot)
+                        .iter()
+                        .any(|name| octopus(canonical(cfg, name)))
+                    {
+                        Some((0, (slot, evidence)))
+                    } else if view.s3_event_gear_first && ledger.unmarked_event_gear(slot) {
+                        Some((1, (slot, evidence)))
+                    } else {
+                        None
+                    }
+                })
+                .min_by_key(|(rank, _)| *rank)
+                .map(|(_, slot)| slot)
+        } else {
+            None
+        };
         for (slot, evidence) in preferred.into_iter().chain(slots) {
             match evidence {
                 EngravableSlot::Unread if age < 2500 => return wait(),
@@ -934,6 +952,7 @@ struct ScanScope<'a> {
     ledger: &'a GoalLedger,
     marks: Option<&'a GoalItem>,
     progress_known: bool,
+    s3_event_gear_first: bool,
 }
 
 impl ScanScope<'_> {
@@ -1136,8 +1155,14 @@ fn read_gear(
             true
         } else {
             let supplies_required = mark.name().is_some_and(|m| required_mark(target, Some(m)));
+            let can_mark_later = !shop
+                && scope.s3_event_gear_first
+                && slot.is_some_and(|slot| {
+                    crate::season_s3::event_gear(slot, &name) && scope.wants_body(slot, &name)
+                });
             reserved = scope.cfg.s3_linked
                 && !supplies_required
+                && !can_mark_later
                 && (preset || !off_target)
                 && slot.is_some_and(|s| scope.ledger.mark_reserved(s));
             reserved

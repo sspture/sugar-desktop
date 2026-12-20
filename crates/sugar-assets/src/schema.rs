@@ -77,6 +77,8 @@ records! {
         version: u32, categories: Vec<Value>, events: Vec<Value>, bindings: DataMap,
         legacy_preferences: DataMap, retired_preferences: DataMap, chains: Vec<Value>,
         next_stages: DataMap, transitions: Vec<Value>, equipment_labels: DataMap, title_calibration: DataMap,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        declaration_rewards: BTreeMap<String, Vec<String>>,
     }
 }
 

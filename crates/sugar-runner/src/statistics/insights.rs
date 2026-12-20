@@ -301,6 +301,44 @@ mod tests {
     }
 
     #[test]
+    fn retained_counts_use_only_completed_storage_evidence_in_each_scope() {
+        let record = |number, result, storage| old_record(number, result, storage, 60_000);
+        let mut qualified = record(23, "completed", Some("qualified"));
+        qualified["startsRun"] = json!(true);
+        let mut pending = record(24, "completed", None);
+        pending["keptUnverified"] = json!(true);
+        let mut discarded = record(28, "completed", Some("discarded"));
+        discarded["keptUnverified"] = json!(true);
+        let rounds = vec![
+            record(19, "completed", Some("kept")),
+            record(20, "failed", Some("kept")),
+            qualified,
+            pending,
+            record(25, "completed", Some("kept")),
+            record(27, "completed", Some("qualified")),
+            discarded,
+        ];
+        let data = json!({"version":1,"rounds":rounds,"unfinished":null});
+        let snapshot =
+            StatisticsSnapshot::from_archive(&serde_json::to_vec(&data).unwrap()).unwrap();
+        for (latest, total, verified) in [(false, 5, 5), (true, 4, 4)] {
+            let page = json!(snapshot.scoped_page(0, latest));
+            assert_eq!(page["retainedRounds"], total);
+            assert_eq!(page["retainedPendingRounds"], 1);
+            assert_eq!(page["storageRate"]["verifiedRounds"], verified);
+        }
+        let archive: Value = serde_json::from_slice(&snapshot.archive_bytes().unwrap()).unwrap();
+        assert!(
+            archive["rounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|round| round.get("retainedRounds").is_none()
+                    && round.get("retainedPendingRounds").is_none())
+        );
+    }
+
+    #[test]
     fn last_run_view_after_reopen_keeps_its_own_denominators_and_offsets() {
         let from_rows = |rounds| {
             let data = json!({"version":1,"rounds":rounds,"unfinished":null});

@@ -16,10 +16,6 @@ export function clock(ms) {
     pad(Math.floor(seconds / 60) % 60) + ":" + pad(seconds % 60);
 }
 
-function validLimit(config) {
-  return Number.isInteger(config.roundLimit) && config.roundLimit >= 1 && config.roundLimit <= 99;
-}
-
 // Catalog attribution describes a unique card definition. A portrait pin is
 // independent evidence and cannot identify the character holding this copy.
 export function cardIdentity(card, width = 1280, height = 720) {
@@ -214,130 +210,44 @@ function battleReadout(report, config, snapshot, pill) {
   counters(report, config);
 }
 
-export function bindBattle({ changePage, controls, pill }) {
+export function bindBattle({ changePage, pill }) {
   const fields = byId("battle-config");
   const storageKey = "sugar.battle";
-  let saved = {};
-  try { saved = JSON.parse(localStorage.getItem(storageKey)) || {}; } catch { /* use defaults */ }
-  let mode = saved.mode === "sortie" ? "sortie" : "farm";
-  let strategy = saved.strategy === "yuki" ? "yuki" : "auto";
-  let difficulty = [40, 50, 60, 65, 80].includes(saved.difficulty) ? saved.difficulty : null;
-  let roundLimit = validLimit(saved) ? saved.roundLimit : 1;
-  let acceptEntryCost = false;
-  let editor = null;
-  let editorKey = "";
-  let running = false;
+  try {
+    const saved = JSON.parse(localStorage.getItem(storageKey));
+    if (saved && (saved.mode !== "farm" || saved.strategy !== "auto")) {
+      localStorage.setItem(storageKey, JSON.stringify({ ...saved, mode: "farm", strategy: "auto" }));
+    }
+  } catch { /* use defaults */ }
 
-  function persist() {
-    // The one-time payment and battle assistance never survive a restart.
-    localStorage.setItem(storageKey, JSON.stringify({
-      mode, strategy, difficulty,
-      roundLimit: validLimit({ roundLimit }) ? roundLimit : 1,
-    }));
-  }
-
-  function config(task = mode) {
-    const sortie = task === "sortie";
-    const method = task === "farm" ? strategy : "yuki";
+  function config() {
     return {
-      mode: task, strategy: method, priority: method === "yuki" ? "tactical" : "balanced", target: "center",
-      autoEndTurn: method === "yuki", speedUp: false,
-      acceptEntryCost: sortie && acceptEntryCost,
-      difficulty: sortie ? difficulty : null,
-      roundLimit: sortie ? roundLimit : 1,
+      mode: "farm", strategy: "auto", priority: "balanced", target: "center",
+      autoEndTurn: false, speedUp: false, acceptEntryCost: false, difficulty: null, roundLimit: 1,
     };
-  }
-
-  function changeEntry(next) {
-    if (next !== mode) acceptEntryCost = false;
-    mode = next;
-    persist();
-    controls();
-  }
-
-  function attachEntry(doc, draw) {
-    const field = id => doc.getElementById(id);
-    const level = field("battle-difficulty");
-    const count = field("battle-round-limit");
-    const cost = field("battle-entry-cost");
-    level.value = difficulty ?? "";
-    count.value = Number.isInteger(roundLimit) ? roundLimit : "";
-    field("sortie-fields").addEventListener("input", () => {
-      difficulty = level.value ? Number(level.value) : null;
-      roundLimit = count.valueAsNumber;
-      acceptEntryCost = cost.checked;
-      persist();
-      controls();
-    });
-    editorKey = "";
-    editor = (locked) => {
-      field("sortie-fields").disabled = locked;
-      cost.checked = acceptEntryCost;
-      const invalid = mode === "sortie" && !validLimit({ roundLimit });
-      field("battle-limit-error").hidden = !invalid;
-      count.setAttribute("aria-invalid", String(invalid));
-      field("sortie-hint").textContent = acceptEntryCost
-        ? "友纪出牌 · 再次入场需要手动确认" : "友纪出牌 · 需要以太时暂停";
-      draw(mode, locked);
-    };
-    controls();
-    return changeEntry;
   }
 
   const render = ({ snapshot, connected, enabled, busy }) => {
-    const active = ["running", "paused"].includes(snapshot?.state);
-    if (running && !active) acceptEntryCost = false;
-    running = active;
+    const running = ["running", "paused"].includes(snapshot?.state);
     const report = running ? snapshot.battle : null;
     const task = report?.config ?? config();
-    const sortie = task.mode === "sortie";
-    const editorState = [mode, roundLimit, acceptEntryCost, busy || running].join("/");
-    if (editor && editorKey !== editorState) {
-      editorKey = editorState;
-      editor(busy || running);
-    }
     fields.disabled = busy || running;
-    byId("battle-strategies").hidden = sortie;
-    byId("battle-sortie-only").hidden = !sortie;
-    for (const radio of fields.querySelectorAll("input")) radio.checked = radio.value === task.strategy;
     byId("battle-preview-open").disabled = busy || running;
     const visible = !byId("page-battle").hidden;
-    const ready = validLimit(task);
-    const assist = byId("battle-assist");
-    const assisting = running && task.mode === "assist";
-    assist.setAttribute("aria-checked", String(assisting));
-    assist.disabled = busy || !enabled || (running ? !assisting : snapshot?.state !== "idle");
-    assist.title = !enabled ? "连接设备后可开启" : assisting ? "关闭智能辅助"
-      : running ? "停止当前任务后可开启" : "遇到战斗自动关闭游戏自律并出牌，其他时候由你操作";
-    write("run-start", sortie ? "开始出击" : "开始运行");
+    write("run-start", "开始运行");
     const manual = visible && task.strategy === "yuki";
     write("run-pause", manual ? "手动接管" : "暂停");
     byId("run-pause").title = manual ? "暂停友纪操作" : "暂停";
-    if (!ready) byId("run-start").disabled = true;
-    byId("run-start").title = ready ? "" : "请到运行参数检查出击次数";
     if (report?.phase === "finished") byId("run-resume").hidden = true;
     byId("battle-connect").hidden = connected;
     const state = !connected ? "未连接" : !enabled ? "只读连接"
       : snapshot?.state === "paused" ? snapshot.pause || "已暂停"
-      : running ? "运行中" : ready ? "已连接" : "请检查出击次数";
+      : running ? "运行中" : "已连接";
     write("battle-state", state);
     fields.hidden = running;
     byId("battle-live").hidden = !running;
     if (running && visible) battleReadout(report, task, snapshot, pill);
   };
-  fields.addEventListener("change", (event) => {
-    strategy = event.target.value;
-    persist();
-    controls();
-  });
   byId("battle-connect").addEventListener("click", () => changePage("console"));
-  return {
-    render, config, attachEntry,
-    loadProfile() { editor = null; changeEntry("farm"); },
-    startConfig(assist = false) {
-      const task = config(assist ? "assist" : mode);
-      if (!validLimit(task)) throw new Error("出击次数须为 1 到 99 之间的整数。");
-      return task;
-    },
-  };
+  return { render, config };
 }

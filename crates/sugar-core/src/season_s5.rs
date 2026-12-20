@@ -1,7 +1,7 @@
 //! S5 boss selection, child event, and memory route preferences.
 use crate::{
-    ActionTag, BoardFingerprint, Completion, GoalKind, GoalLedger, PageId, PageVisit, RuleContext,
-    TransactionId,
+    ActionTag, BoardFingerprint, Completion, GoalKind, GoalLedger, LogicalPoint, PageId, PageVisit,
+    RuleContext, TransactionId,
     reward_flow::RewardPlan,
     route_handlers::{RouteConfig, RouteObservation},
     seasons::{Season, SeasonConfig, SeasonEvidence, SeasonPlugin, idle, tap},
@@ -32,7 +32,6 @@ pub enum BossPreference {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct S5Config {
     pub boss: BossPreference,
-    pub child_reflash_first: bool,
     pub pause_qualified_final_shop: bool,
 }
 
@@ -42,10 +41,24 @@ pub struct S5Evidence {
     pub boss_selected: Option<usize>,
     pub bosses: [Option<BossId>; 2],
     pub child_title: bool,
-    pub child_badge: bool,
+    pub event_bonus: Option<EventBonus>,
     pub child_heal: bool,
     pub child_option_available: bool,
     pub workshop_event: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EventBonus {
+    Fragment(LogicalPoint),
+    DivineFlash(LogicalPoint),
+}
+
+impl EventBonus {
+    pub(crate) fn point(self) -> LogicalPoint {
+        match self {
+            Self::Fragment(point) | Self::DivineFlash(point) => point,
+        }
+    }
 }
 
 impl S5Evidence {
@@ -87,11 +100,14 @@ pub struct S5 {
     boss_press: Option<BossChoicePress>,
     name_unread: Option<u64>,
     highlight_unread: Option<u64>,
-    child_badge_spent: bool,
     child_selected: Option<(u16, u64, u64)>,
 }
 
 impl S5 {
+    pub(crate) fn child_selection_active(&self) -> bool {
+        self.child_selected.is_some()
+    }
+
     pub(crate) fn boss_choice_sent(&mut self, previous: &Self) {
         if let Some(press) = &mut self.boss_press
             && previous
@@ -115,12 +131,6 @@ impl S5 {
         }
         if ctx.frame.page != PageId::Event || !ev.s5.child_title {
             self.child_selected = None;
-            if matches!(
-                ctx.frame.page,
-                PageId::Route | PageId::Safety | PageId::Shop | PageId::Workshop
-            ) {
-                self.child_badge_spent = false;
-            }
         }
     }
 
@@ -237,18 +247,6 @@ impl S5 {
             .frame
             .subtype
             .filter(|layout| (2..=3).contains(layout))?;
-        if cfg.s5.child_reflash_first && ev.s5.child_badge && !self.child_badge_spent {
-            self.child_badge_spent = true;
-            return Some(tap(
-                ActionTag::EventBadge,
-                [940, 320],
-                Completion::OneOf(&[
-                    PageId::FlashEffect,
-                    PageId::FlashEffectNext,
-                    PageId::FlashList,
-                ]),
-            ));
-        }
         if !ev.s5.child_heal || !ev.s5.child_option_available {
             self.child_selected = None;
             return None;

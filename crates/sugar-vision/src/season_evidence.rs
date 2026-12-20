@@ -2,6 +2,7 @@
 use crate::glyph::fingerprint;
 use crate::item_ocr::ItemReader;
 use crate::m3_evidence::{desire_card_name, match_highlight};
+mod s5_event_bonus;
 use crate::{
     Config, Glyph, MaskPoint, Pixels, Recognition, Recognizer, Rect, RgbaFrame, similarity,
 };
@@ -23,6 +24,18 @@ const SPIRAL: [u32; 22] = [
     0, 6144, 1792, 896, 960, 1984, 65472, 254176, 508000, 1015904, 622690, 557154, 32892, 49276,
     57592, 65504, 31232, 28672, 12288, 6144, 1792, 0,
 ];
+
+pub(crate) fn provides_equipment_engraving(option: &Value) -> bool {
+    [
+        (&option["seasonTags"], "equipment-engraving"),
+        (&option["rewardTypes"], "equipmentEngraving"),
+    ]
+    .into_iter()
+    .any(|(tags, key)| {
+        tags.as_array()
+            .is_some_and(|tags| tags.iter().any(|tag| tag == key))
+    })
+}
 
 impl Recognizer<'_> {
     pub fn season_evidence(
@@ -141,8 +154,7 @@ impl Recognizer<'_> {
                                 let direct = &option["seasonTags"];
                                 let later = &option["downstream"]["seasonTags"];
                                 SeasonOption {
-                                    engraving_direct: has(direct, "equipment-engraving")
-                                        || has(&option["rewardTypes"], "equipmentEngraving"),
+                                    engraving_direct: provides_equipment_engraving(option),
                                     engraving_later: has(later, "equipment-engraving"),
                                     survival_direct: has(direct, "survival-desire")
                                         || option["outcomes"].as_array().is_some_and(|outcomes| {
@@ -211,6 +223,9 @@ impl Recognizer<'_> {
                             .and_then(DesireKind::from_catalog);
                 }
             } else if config.season == Some(5) {
+                if matches!(result.frame.subtype, Some(1..=3)) {
+                    evidence.s5.event_bonus = s5_event_bonus::find(pixels);
+                }
                 let child = &self.rule_assets().private().s5_child_event;
                 if let Some(labels) = child.get(locale)
                     && let Some(box_) = child.get("titleBox").and_then(rect_from_json)
@@ -218,18 +233,6 @@ impl Recognizer<'_> {
                         .is_some_and(|score| score >= 0.97)
                 {
                     evidence.s5.child_title = true;
-                    evidence.s5.child_badge = child
-                        .get("badge")
-                        .and_then(Value::as_array)
-                        .is_some_and(|rows| {
-                            let points = rows
-                                .iter()
-                                .filter_map(|row| {
-                                    serde_json::from_value::<(i32, i32, i32)>(row.clone()).ok()
-                                })
-                                .collect::<Vec<_>>();
-                            points.len() == rows.len() && mask(pixels, &points, 150)
-                        });
                     if let Some(layout @ (2 | 3)) = result.frame.subtype {
                         let start = if layout == 2 { 668 } else { 501 };
                         evidence.s5.child_heal = [0, -45].into_iter().any(|shift| {

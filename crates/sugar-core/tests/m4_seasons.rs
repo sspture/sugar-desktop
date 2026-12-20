@@ -859,6 +859,303 @@ fn s5(trace: &mut Vec<String>) {
 type BossNames = [Option<BossId>; 2];
 type BossAction = (sugar_core::ActionTag, InputCommand);
 
+#[test]
+fn s5_child_uses_the_available_preference_independently_of_the_scene_bonus() {
+    use sugar_core::{
+        ActionTag, DeliveryReport, EngineConfig, EngineEvent, EngineStep, LogicalPoint,
+        round::{Round, RoundConfig, RoundObservation},
+        route_events::{
+            EventCandidate, EventEvidence, EventIdentity, EventOption, EventReviewIssue,
+            EventTextReview, SelectionProof,
+        },
+        season_s5::EventBonus,
+    };
+
+    for (case, preferred, available, unread, expect_slot, choice_x, choice_y, bonus_taps) in [
+        ("left", Some(1), true, None, 1, 305, 575, 0),
+        ("right", Some(3), true, None, 3, 975, 575, 0),
+        ("disabled", Some(1), false, None, 2, 723, 664, 0),
+        ("automatic", None, true, None, 2, 723, 664, 0),
+        ("late badge", Some(3), true, None, 3, 975, 575, 0),
+        ("ignored badge twice", Some(1), true, None, 1, 305, 575, 2),
+        ("right unread", Some(1), true, Some(3), 1, 305, 575, 0),
+        ("left unread", Some(3), true, Some(1), 3, 975, 575, 0),
+        ("preferred unread", Some(1), true, Some(1), 2, 723, 664, 0),
+        (
+            "preferred disabled",
+            Some(1),
+            false,
+            Some(3),
+            2,
+            723,
+            664,
+            0,
+        ),
+        (
+            "automatic with unread neighbor",
+            None,
+            true,
+            Some(3),
+            2,
+            723,
+            664,
+            0,
+        ),
+        ("fragment granted", Some(3), true, Some(1), 3, 975, 575, 1),
+        (
+            "neighbor unread after two missed taps",
+            Some(1),
+            true,
+            Some(3),
+            1,
+            305,
+            575,
+            2,
+        ),
+    ] {
+        let mut config = RoundConfig::default();
+        config.season.season = Season::S5;
+        config.season.event_season = Season::S5;
+        config.season.farming = true;
+        config.routes.event.enabled = true;
+        if let Some(slot) = preferred {
+            config.routes.event.preferred.insert(
+                "uk_e04_s02_01b".into(),
+                vec![format!("option{slot}").into()],
+            );
+        }
+        let mut round = Round::new(EngineConfig::default(), config, ledger(vec![], false), 0);
+        let badge_point = LogicalPoint::new(940, 320);
+        let bonus = Some(if bonus_taps == 1 {
+            EventBonus::Fragment(badge_point)
+        } else {
+            EventBonus::DivineFlash(badge_point)
+        });
+        let mut observation = RoundObservation {
+            route: RouteObservation {
+                event: EventEvidence {
+                    identity: EventIdentity::Verified,
+                    stage: Some("uk_e04_s02_01b".into()),
+                    options: (1..=3)
+                        .map(|slot| EventOption {
+                            key: format!("option{slot}").into(),
+                            available: Some(preferred != Some(slot) || available),
+                            ..Default::default()
+                        })
+                        .collect(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        observation.season.s5.child_title = true;
+        observation.season.s5.child_heal = true;
+        observation.season.s5.child_option_available = true;
+        if let Some(slot) = unread {
+            let view = &mut observation.route.event;
+            view.identity = EventIdentity::Unknown;
+            view.require_verified_options = true;
+            view.options[slot - 1] = EventOption::default();
+            view.catalog_candidates = vec![EventCandidate {
+                stage: view.stage.take().unwrap(),
+                options: view.options.clone(),
+            }];
+            view.text_review = Some(EventTextReview {
+                title: Some("记忆：一个孩子".into()),
+                options: (1..=3)
+                    .map(|index| (index != slot).then(|| format!("option{index}")))
+                    .collect(),
+                issue: Some(EventReviewIssue::IncompleteOptions),
+            });
+            view.panel_boards = (1..=3).map(|n| Some(BoardFingerprint(n))).collect();
+        }
+        if bonus_taps > 0 {
+            observation.season.s5.event_bonus = bonus;
+        }
+        let mut actions = Vec::new();
+        for sequence in 1..=40 {
+            let at = sequence * 250;
+            let frame = FrameSnapshot {
+                subtype: Some(3),
+                ..FrameSnapshot::known(sequence, PageId::Event)
+            };
+            match round.on_frame(at, frame, &observation).engine {
+                EngineStep::Act(intent) => {
+                    round.control(
+                        at + 1,
+                        EngineEvent::Delivery(intent.attempt, DeliveryReport::Sent),
+                    );
+                    actions.push((intent.action, intent.input));
+                    if intent.action == ActionTag::EventChoice {
+                        observation.route.event.selected = SelectionProof::Selected;
+                        observation.route.event.selected_ordinal = Some(expect_slot);
+                        if case == "late badge" {
+                            observation.season.s5.event_bonus = bonus;
+                        }
+                    } else if matches!(
+                        intent.action,
+                        ActionTag::EventConfirm | ActionTag::EventFallbackConfirm
+                    ) {
+                        break;
+                    } else if intent.action == ActionTag::EventBadge && bonus_taps == 1 {
+                        observation.season.s5.event_bonus = None;
+                    }
+                }
+                EngineStep::Wait(_) => {}
+                other => panic!("{case} at {at}: {other:?}"),
+            }
+        }
+        let point = |y| InputCommand::Tap(LogicalPoint::new(choice_x, y));
+        let expected: Vec<_> = std::iter::repeat_n(
+            (ActionTag::EventBadge, InputCommand::Tap(badge_point)),
+            bonus_taps,
+        )
+        .chain([
+            (ActionTag::EventChoice, point(choice_y)),
+            (
+                if unread.is_some() && choice_y == 575 {
+                    ActionTag::EventFallbackConfirm
+                } else {
+                    ActionTag::EventConfirm
+                },
+                point(if choice_y == 575 { 683 } else { 664 }),
+            ),
+        ])
+        .collect();
+        assert_eq!(actions, expected, "{case}");
+    }
+}
+
+#[test]
+fn s5_scene_bonus_claims_before_options_and_hands_divine_flash_to_cards() {
+    use sugar_core::{
+        ActionTag, DeliveryReport, EngineConfig, EngineEvent, EngineStep, LogicalPoint,
+        reward_cards::{CardsEvidence, DeckCard, DeckCardId, DeckEvidence},
+        round::{Round, RoundConfig, RoundObservation},
+        route_events::{EventEvidence, EventIdentity, EventOption, SelectionProof},
+        season_s5::EventBonus,
+    };
+    let mut config = RoundConfig::default();
+    config.season.season = Season::S5;
+    config.season.event_season = Season::S5;
+    config.season.farming = true;
+    config.routes.event.enabled = true;
+    config
+        .routes
+        .event
+        .preferred
+        .insert("stage".into(), vec!["p1".into()]);
+    let mut round = Round::new(EngineConfig::default(), config, ledger(vec![], false), 0);
+    let mut sequence = 0;
+    let mut actions = |now, page, subtype, view: &RoundObservation| {
+        sequence += 1;
+        let frame = FrameSnapshot {
+            subtype: Some(subtype),
+            ..FrameSnapshot::known(sequence, page)
+        };
+        match round.on_frame(now, frame, view).engine {
+            EngineStep::Act(intent) => {
+                round.control(
+                    now + 1,
+                    EngineEvent::Delivery(intent.attempt, DeliveryReport::Sent),
+                );
+                Some((intent.action, intent.input))
+            }
+            EngineStep::Wait(_) => None,
+            other => panic!("{now}: {other:?}"),
+        }
+    };
+    let point = LogicalPoint::new(915, 400);
+    let mut event = RoundObservation::default();
+    event.route.event = EventEvidence {
+        identity: EventIdentity::Verified,
+        event_id: Some("memory-event".into()),
+        stage: Some("stage".into()),
+        options: ["p1", "p2", "p3"]
+            .map(|id| EventOption {
+                key: id.into(),
+                available: Some(true),
+                ..Default::default()
+            })
+            .to_vec(),
+        ..Default::default()
+    };
+    event.season.s5.event_bonus = Some(EventBonus::DivineFlash(point));
+    event.season.s5.child_title = true;
+    event.season.s5.child_heal = true;
+    event.season.s5.child_option_available = true;
+    let badge = Some((ActionTag::EventBadge, InputCommand::Tap(point)));
+    let first = (0..=6).find_map(|n| actions(n * 250, PageId::Event, 3, &event));
+    assert_eq!(first, badge);
+    for now in [1750, 2000] {
+        assert_eq!(actions(now, PageId::Event, 3, &event), None);
+    }
+    let retry = (9..=20).find_map(|n| actions(n * 250, PageId::Event, 3, &event));
+    assert_eq!(retry, badge);
+
+    let mut flash = RoundObservation {
+        cards: CardsEvidence {
+            deck: Some(DeckEvidence {
+                bottom: true,
+                presets: vec![DeckCard {
+                    id: DeckCardId {
+                        row: 0,
+                        column: 0,
+                        preset: true,
+                    },
+                    pin: LogicalPoint::new(355, 93),
+                    selected: Some(false),
+                    title: None,
+                }],
+                loaded: Some(true),
+                ..Default::default()
+            }),
+            confirm_ready: Some(false),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let selection = (21..=32).find_map(|n| actions(n * 250, PageId::FlashList, 0, &flash));
+    assert_eq!(selection.map(|a| a.0), Some(ActionTag::PresetListSelect));
+    flash.cards.deck.as_mut().unwrap().presets[0].selected = Some(true);
+    flash.cards.confirm_ready = Some(true);
+    let confirmation = (33..=43).find_map(|n| actions(n * 250, PageId::FlashList, 0, &flash));
+    assert_eq!(
+        confirmation.map(|a| a.0),
+        Some(ActionTag::FlashPresetConfirm)
+    );
+
+    let picked = (44..=54).find_map(|n| actions(n * 250, PageId::Event, 3, &event));
+    assert_eq!(
+        picked,
+        Some((
+            ActionTag::EventChoice,
+            InputCommand::Tap(LogicalPoint::new(305, 575))
+        ))
+    );
+    event.route.event.selected = SelectionProof::Selected;
+    event.route.event.selected_ordinal = Some(1);
+    let confirmed = (55..=65).find_map(|n| actions(n * 250, PageId::Event, 3, &event));
+    assert_eq!(confirmed.map(|a| a.0), Some(ActionTag::EventConfirm));
+
+    event.route.event.selected = SelectionProof::ChangedBoard;
+    event.route.event.selected_ordinal = None;
+    event.route.event.stage = Some("followup".into());
+    event.season.s5.event_bonus = Some(EventBonus::Fragment(point));
+    let followup = (66..=81).find_map(|n| actions(n * 250, PageId::Event, 3, &event));
+    assert_eq!(followup, badge);
+    event.season.s5.event_bonus = None;
+    let heal = (82..=92).find_map(|n| actions(n * 250, PageId::Event, 3, &event));
+    assert_eq!(
+        heal,
+        Some((
+            ActionTag::EventChoice,
+            InputCommand::Tap(LogicalPoint::new(723, 664))
+        ))
+    );
+}
+
 fn s5_boss_frames() -> impl FnMut(u64, BossNames, Option<usize>, bool) -> Option<BossAction> {
     use sugar_core::{
         DeliveryReport, EngineConfig, EngineEvent, EngineStep,

@@ -2,7 +2,7 @@
 //! Nothing here grants progress, chooses an input or changes storage policy.
 use crate::{
     GearSlot, GoalActor, GoalItem, GoalKind, GoalLedger, GoalName, PageId,
-    entry::LimitProblem,
+    entry::{Chapter, CultivationTarget, LimitProblem},
     round::Round,
     rules_common::StorageResult,
     season_s3::{GateReview, RetryGate, S3RouteStyle},
@@ -48,21 +48,15 @@ pub struct GearUpgrade {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BuildPlan {
+    pub character: Option<CultivationTarget>,
+    pub cultivation: Option<String>,
+    pub cultivation_pending: bool,
     pub season: Season,
     pub map: Option<String>,
     pub focus: String,
     pub next: String,
     pub reason: String,
     pub upgrades: Vec<GearUpgrade>,
-}
-
-impl Round {
-    pub(crate) fn save_quota_without_storage(&self) -> bool {
-        !self.config.season.collecting
-            && self.config.entry.qualified_saves > 0
-            && self.config.entry.complete_rounds == 0
-            && self.codex.entering_god_codex()
-    }
 }
 
 impl BuildPlan {
@@ -75,12 +69,6 @@ impl BuildPlan {
         let mut upgrades = Vec::new();
         let [focus, next, reason] = if round.config.season.collecting {
             lines("素材采集", "按采集路线推进", "本轮不检查刷取目标")
-        } else if round.save_quota_without_storage() {
-            lines(
-                "神之介入法典无法留档",
-                "本局不计入达标留档份数",
-                "如需按份数停止，请改用可留档的法典",
-            )
         } else if round.config.entered_codex.is_some()
             && round.entry.stop.is_none()
             && let Some(problem) = round.config.entry.limit_problem(&round.goals)
@@ -186,9 +174,36 @@ impl BuildPlan {
                 Season::Unspecified => general(round, &upgrades),
             }
         };
+        let character = round.config.entry.auto_character;
+        let position = round.cultivation_position();
+        let cultivation = character.map(|target| {
+            let name = target.name();
+            if let Some(position) = position {
+                let actor = position.actor.label();
+                if position.source == crate::entry::CultivationSource::TemporaryManual {
+                    format!("{name} · 本次手选培养{actor}")
+                } else {
+                    let slot = round
+                        .config
+                        .entry
+                        .formation_slot
+                        .map_or("—", |slot| ["左", "中", "右"][slot.index()]);
+                    format!("{name} · 编队{slot} → 培养{actor}")
+                }
+            } else {
+                format!("{name} · 按所选编队格计算")
+            }
+        });
+        let map = round.config.run_map().or_else(|| {
+            (round.config.entry.chapter == Chapter::Season && season == Season::S5)
+                .then_some("天幕")
+        });
         Self {
+            character,
+            cultivation,
+            cultivation_pending: position.is_none(),
             season,
-            map: round.config.run_map().map(str::to_owned),
+            map: map.map(str::to_owned),
             focus,
             next,
             reason,
@@ -205,12 +220,19 @@ fn lines(
     [focus.into(), next.into(), reason.into()]
 }
 
-fn actor(position: GoalActor) -> &'static str {
-    match position {
-        GoalActor::Top => "上位",
-        GoalActor::Middle => "中位",
-        GoalActor::Bottom => "下位",
+fn power_recipient(round: &Round) -> Option<&'static str> {
+    let position = round.entry.formation.position(&round.config.entry);
+    if let (Some(character), None) = (round.config.entry.auto_character, position) {
+        return Some(character.name());
     }
+    position
+        .map(|location| location.actor)
+        .or(round.config.power.actor)
+        .map(|position| match position {
+            GoalActor::Top => "上位角色",
+            GoalActor::Middle => "中位角色",
+            GoalActor::Bottom => "下位角色",
+        })
 }
 
 fn first_pending(item: &GoalItem) -> &str {
@@ -267,11 +289,11 @@ fn masks(round: &Round, upgrades: &[GearUpgrade]) -> [String; 3] {
     if let Some(item) = mask
         && round.config.power.mask_enabled
         && goals.wants(GoalKind::Mask, None)
-        && let Some(position) = round.config.power.actor
+        && let Some(recipient) = power_recipient(round)
     {
         return lines(
             format!("找面具 · {}", item.label()),
-            format!("先给{}角色拿本体", actor(position)),
+            format!("先给{recipient}拿本体"),
             if weighted {
                 "选路会考虑面具徽标"
             } else {
@@ -401,9 +423,9 @@ fn memory(round: &Round, upgrades: &[GearUpgrade]) -> [String; 3] {
         let next = if item.unavailable() {
             "本次未刷到指定记忆".into()
         } else if item.remaining() > 0 {
-            round.config.power.actor.map_or_else(
+            power_recipient(round).map_or_else(
                 || "请核对记忆分配角色".into(),
-                |position| format!("留意记忆奖励，分给{}角色", actor(position)),
+                |recipient| format!("留意记忆奖励，分给{recipient}"),
             )
         } else if goals.memory_upgrade_pending() && !goals.memory_upgrade_unavailable() {
             "记忆已到，留意工坊加工".into()
@@ -556,10 +578,11 @@ fn card_plan(round: &Round, card: &GoalItem, required: bool) -> [String; 3] {
 mod tests {
     use super::*;
     use crate::{
-        EngineConfig, GearChoice, GoalConfig, GoalFact, GoalReceipt, GoalTarget, MarkKind,
-        MaskSlot, MemoryIdentity,
+        ActionTag, EngineConfig, EngineStep, FrameSnapshot, GearChoice, GoalConfig, GoalFact,
+        GoalReceipt, GoalTarget, MarkKind, MaskSlot, MemoryIdentity,
         codex_entry::{CodexDetails, CodexMap},
-        round::RoundConfig,
+        entry::{FormationJob, FormationSlot, TeamMode},
+        round::{RoundConfig, RoundObservation},
         season_s4::{DesireCard, S4Evidence},
         seasons::SeasonConfig,
     };
@@ -743,6 +766,76 @@ mod tests {
         assert!(plan.next.contains("工坊") && plan.reason.contains("商店暂停"));
         round.goals.set_memory_upgrade_pending(false);
         assert!(!BuildPlan::from_round(&round).next.contains("加工"));
+    }
+
+    #[test]
+    fn seasonal_reward_advice_uses_the_verified_position_or_the_named_character() {
+        for (season, target, expected) in [
+            (
+                Season::S5,
+                GoalTarget::memory("单独费用", true, MemoryIdentity::AnyOf(vec!["王国".into()])),
+                [
+                    "留意记忆奖励，分给上位角色",
+                    "留意记忆奖励，分给海德玛丽",
+                    "留意记忆奖励，分给中位角色",
+                    "留意记忆奖励，分给下位角色",
+                ],
+            ),
+            (
+                Season::S3,
+                GoalTarget::collection(
+                    GoalKind::Mask,
+                    "丢牌增伤",
+                    vec!["丢牌增伤".into()],
+                    1,
+                    true,
+                ),
+                [
+                    "先给上位角色拿本体",
+                    "先给海德玛丽拿本体",
+                    "先给中位角色拿本体",
+                    "先给下位角色拿本体",
+                ],
+            ),
+        ] {
+            let mut round = run(season, vec![target]);
+            round.config.power.actor = Some(GoalActor::Top);
+            assert_eq!(
+                BuildPlan::from_round(&round).next,
+                expected[0],
+                "{season:?}"
+            );
+
+            round.config.entry.auto_character = CultivationTarget::from_name("海德玛丽");
+            round.config.entry.formation_slot = Some(FormationSlot::Middle);
+            let pending = BuildPlan::from_round(&round);
+            assert!(pending.cultivation_pending);
+            assert_eq!(pending.next, expected[1], "{season:?}");
+
+            round.config.entry.enabled = true;
+            round.entry.accept_verified_team();
+            let mut view = RoundObservation::default();
+            view.entry.mode = Some(TeamMode::Normal);
+            view.entry.team_storage = Some(true);
+            view.entry.jobs = [
+                FormationJob::Guardian,
+                FormationJob::Ranger,
+                FormationJob::Controller,
+            ]
+            .map(Some);
+            assert!((1..=8).any(|seq| matches!(
+                round.on_frame(seq * 250, FrameSnapshot::known(seq, PageId::Formation), &view).engine,
+                EngineStep::Act(intent) if intent.action == ActionTag::TeamEnter
+            )));
+            let verified = BuildPlan::from_round(&round);
+            assert!(!verified.cultivation_pending);
+            assert_eq!(verified.next, expected[2], "{season:?}");
+
+            round.choose_cultivation(GoalActor::Bottom);
+            let manual = BuildPlan::from_round(&round);
+            assert!(!manual.cultivation_pending);
+            assert_eq!(manual.next, expected[3], "{season:?}");
+        }
     }
 
     #[test]

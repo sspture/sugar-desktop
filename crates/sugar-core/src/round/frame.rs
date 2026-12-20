@@ -1,6 +1,6 @@
 //! Normalize before confirmation, then finish the engine's actual step.
 use super::*;
-use crate::reward_flow::VerifiedReward;
+use crate::reward_flow::{FreeGearSelection, VerifiedReward};
 
 pub(super) struct FrameInput<'a> {
     pub(super) frame: FrameSnapshot,
@@ -42,7 +42,11 @@ impl Round {
             || frame.flags.overlay_incomplete
             || frame.flags.crystal_spend.is_some()
             || obs.crystal_spend.is_some()
-            || !obs.dialog_ocr_lines.is_empty()
+            // On an expanded map the weak dialog crop can read a lone node number.
+            || obs.dialog_ocr_lines.iter().any(|line| {
+                line.chars()
+                    .any(|c| !c.is_ascii_digit() && !c.is_whitespace())
+            })
             || obs.common.modal.safe_cancel.is_some()
         {
             return false;
@@ -286,6 +290,37 @@ impl Round {
         let mut readback = original.reward_readback.clone();
         readback.merge(&original.cards.readback);
         readback.merge(&original.recipient.readback);
+        let listed_name = |slot, name: &crate::GoalName| {
+            self.config
+                .equipment
+                .listed_gear(&self.goals, name)
+                .filter(|(listed_slot, _, _)| Some(*listed_slot) == slot)
+                .map_or_else(|| name.clone(), |(_, _, id)| id.clone())
+        };
+        if self.engine.expects_free_equipment() {
+            if let Some((slot, name)) = readback.purchase_gear.as_mut() {
+                *name = listed_name(Some(*slot), name);
+            }
+            if frame.page == PageId::EquipmentRecipient && frame.subtype != Some(1) {
+                let detail = &original.equipment.recipient;
+                let mut lit = [
+                    crate::GoalActor::Top,
+                    crate::GoalActor::Middle,
+                    crate::GoalActor::Bottom,
+                ]
+                .into_iter()
+                .zip(original.recipient.selected)
+                .filter_map(|(actor, selected)| (selected == Some(true)).then_some(actor));
+                let actor = lit.next().filter(|_| lit.next().is_none());
+                readback.free_gear_selection = Some(FreeGearSelection {
+                    slot: detail.slot,
+                    name: detail
+                        .known_name()
+                        .map(|name| listed_name(detail.slot, name)),
+                    actor,
+                });
+            }
+        }
         if cause == Some(ModalCause::RemovalSkip) && modal_page {
             readback.removal_modal = Some(crate::reward_flow::RemovalModal::Skip);
         } else if source != Some(PageId::Removal)
@@ -431,7 +466,7 @@ impl Round {
                         self.routes.shop.record_name(&original.shop_item_names);
                     }
                     if intent.action == crate::ActionTag::TeamEnter {
-                        self.confirmed_entry = Some(EntrySignature::from(&self.config));
+                        self.remembered_entry = Some(RememberedEntry::from_round(self));
                         self.team_start = Some((intent.attempt, ctx.frame.sequence));
                     }
                     if intent.action == crate::ActionTag::EscapeMenu {
@@ -457,10 +492,6 @@ impl Round {
                             .record_withdrawal_confirm(intent.attempt, ctx.now_ms);
                     }
                     if intent.action == crate::ActionTag::CodexEnter {
-                        if self.codex_entry_pending.is_none() && self.save_quota_without_storage() {
-                            notice_reason =
-                                Some("进入神之介入法典 · 无法留档，本局不计入达标留档份数");
-                        }
                         // 同一法典的补点若被拒发，不能撤销前一次已发送的进入。
                         self.codex_entry_pending
                             .get_or_insert_with(|| PendingCodexEntry {
@@ -549,7 +580,17 @@ impl Round {
             event_decision: self
                 .routes
                 .events
-                .decision(frame, &original.route.event, &step),
+                .decision(frame, &original.route.event, &step)
+                .map(|mut decision| {
+                    decision.annotate_declaration(
+                        &step,
+                        &original.route.event,
+                        &self.config.routes.event,
+                        &self.goals,
+                        self.config.prioritize_s3_event_gear(),
+                    );
+                    decision
+                }),
             modal_decision,
             notice_reason,
             domain,
@@ -589,6 +630,13 @@ impl Round {
             PageId::CodexSystem | PageId::CodexSlot | PageId::Formation | PageId::StorageList
         ) {
             self.entry.confirmed_codex_reward();
+            if self.config.codex.zero_chapter && self.config.codex.checks_codex_entry() {
+                if self.entry.active_run() {
+                    self.entry.revoke_verified_team();
+                } else {
+                    self.entry.require_entry_recheck();
+                }
+            }
         }
         self.rewards.power.ack(*receipt);
         self.routes.acknowledge_receipt(*receipt);

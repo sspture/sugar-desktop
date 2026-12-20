@@ -178,6 +178,9 @@ impl RewardDomain {
                 ActionTag::FlashListRecovery,
                 ActionTag::BorrowedFlashSkip,
             ],
+            PageId::FlashEffect if self.cards.flash_backdrop(frame.ctx.frame.page, cards) => {
+                &[ActionTag::FlashEffectSkip]
+            }
             PageId::FlashEffect | PageId::FlashEffectNext => {
                 &[ActionTag::FlashEffectSkip, ActionTag::FlashEffectChoose]
             }
@@ -200,6 +203,7 @@ impl RewardDomain {
             cards,
             frame.goals,
             frame.transaction,
+            frame.feedback,
         )?;
         if matches!(plan.decision(), RuleDecision::Offer(_)) {
             effects.undo = Some(RewardChange::Cards(Box::new(prior)));
@@ -256,8 +260,6 @@ impl RewardDomain {
                 effects.undo = Some(RewardChange::Power(Box::new(prior)));
             }
             let mut commit = plan.commit;
-            commit.memory_exhausted =
-                frame.ctx.frame.page == PageId::MemoryOffer && self.power.memory_target_exhausted();
             commit.workshop_finished =
                 frame.ctx.frame.page == PageId::Workshop && self.power.workshop_finished();
             effects.commit = Some(commit);
@@ -288,6 +290,7 @@ impl RewardDomain {
             let mut recipient_config = view.config.recipient.clone();
             recipient_config.desire_target = desire_shop_target.cloned();
             let mut gear = original.equipment.clone();
+            gear.s3_event_gear_first = view.config.prioritize_s3_event_gear();
             if frame.page == PageId::EquipmentRecipient {
                 recipient.gear_detail = Some(gear.recipient.clone());
             }
@@ -525,7 +528,7 @@ impl RewardDomain {
                 if let Some(previous) = commit.replaces_free_card {
                     goals.resolve_assignment(previous);
                 }
-                goals.await_assignment(kind, tx, commit.card_target);
+                goals.await_assignment(kind, tx, commit.assignment_target);
             }
             if commit.reject_wrong_shop_engraving
                 && let Some(choice) = routes.shop.choice()
@@ -542,7 +545,7 @@ impl RewardDomain {
             if commit.workshop_finished {
                 goals.set_memory_upgrade_pending(false);
             }
-            if commit.memory_exhausted {
+            if commit.memory_exhausted && report == DeliveryReport::Sent {
                 let required = goals
                     .item(crate::GoalKind::Memory)
                     .is_some_and(|item| item.required_remaining() != 0);

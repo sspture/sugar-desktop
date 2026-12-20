@@ -1,0 +1,34 @@
+#mini-open { font-size: 13px; min-height: 24px; padding: 0 5px; border: none; color: var(--primary); }
+.run-times, .mini-head, .mini-plan, #mini-footer { display: flex; align-items: center; gap: 8px; }
+.run-times, #mini-footer { color: var(--muted); font-size: 13px; }
+.run-times { flex-wrap: wrap; gap: 2px 16px; }
+.run-times time, #mini time { font: 600 14px/1.35 var(--mono); color: var(--primary); }
+body:has(#mini:not([hidden])) { overflow: hidden; }
+#mini:not([hidden]) + .skip { display: none; }
+#mini {
+  display: flex; flex-direction: column; height: 100dvh; gap: 6px;
+  padding: 11px 15px; user-select: none; cursor: move;
+  background: var(--surface); border: 1px solid var(--border);
+}
+#mini.attention { row-gap: 4px; }
+.mini-head { gap: 6px; }
+.mini-avatar .catalog-avatar { width: 36px; height: 36px; font-size: 17px; color: var(--primary); }
+.mini-identity { flex: 1; display: grid; min-width: 0; }
+.mini-identity strong { font-size: 16px; }
+#mini-character, #mini-map { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#mini-map { color: var(--muted); font-size: 12px; }
+#mini .pill { padding: 2px 7px; font-size: 12px; }
+#mini #mini-elapsed { flex: none; font-size: 15px; }
+.mini-head .action { flex: none; min-height: 24px; width: 24px; padding: 0; border: 0; }
+.mini-head .action[aria-pressed="true"] { background: var(--primary); color: var(--on-primary); }
+.mini-plan { justify-content: space-between; margin-top: 1px; }
+#mini-limit { font-size: 13px; color: var(--primary); overflow-wrap: anywhere; }
+#mini-device { min-width: 0; margin-left: auto; color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mini-message { display: flex; flex: 1; gap: 8px; align-items: start; min-height: 0; }
+#mini-choose-cultivation { min-height: 28px; padding-inline: 8px; font-size: 13px; }
+#mini-action { flex: 1; min-width: 0; max-height: 100%; font-size: 14px; line-height: 1.4; color: var(--muted); overflow: auto; overflow-wrap: anywhere; }
+#mini.attention #mini-action { color: var(--warn); font-weight: 650; }
+#mini-footer { border-top: 1px solid var(--line); padding-top: 8px; gap: 8px; min-height: 38px; }
+#mini-footer .run-controls { margin-left: auto; }
+#mini-footer .action { min-height: 29px; font-size: 14px; padding-inline: 12px; }
+#mini-footer #run-start { display: none; }

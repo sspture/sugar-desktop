@@ -8,12 +8,12 @@ use super::lock;
 
 pub(super) struct StatisticsStore {
     path: PathBuf,
-    read_error: Option<String>,
     state: Mutex<Progress>,
     writer: Mutex<()>,
 }
 
 struct Progress {
+    read_error: Option<String>,
     latest: StatisticsSnapshot,
     dirty: bool,
     error: Option<String>,
@@ -35,12 +35,12 @@ impl StatisticsStore {
             path,
             state: Mutex::new(Progress {
                 latest: snapshot,
+                read_error: read_error
+                    .map(|error| format!("本地进度记录无法读取，已保留原文件 · {error}")),
                 dirty: false,
                 error: None,
             }),
             writer: Mutex::new(()),
-            read_error: read_error
-                .map(|error| format!("本地进度记录无法读取，已保留原文件 · {error}")),
         }
     }
 
@@ -50,30 +50,49 @@ impl StatisticsStore {
     }
 
     pub(super) fn error(&self) -> Option<String> {
-        self.read_error
-            .clone()
-            .or_else(|| lock(&self.state).error.clone())
+        let state = lock(&self.state);
+        state.read_error.clone().or_else(|| state.error.clone())
+    }
+
+    pub(super) fn clear(&self) -> Result<StatisticsSnapshot, String> {
+        let _writer = lock(&self.writer);
+        let mut state = lock(&self.state);
+        let empty = state.latest.cleared();
+        write_json_atomic(
+            &self.path,
+            &empty.archive_bytes().map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| format!("清空统计失败 · {e}"))?;
+        state.latest = empty.clone();
+        state.dirty = false;
+        state.read_error = None;
+        state.error = None;
+        Ok(empty)
     }
 
     pub(super) fn stage(&self, snapshot: StatisticsSnapshot) {
         let mut state = lock(&self.state);
+        if snapshot.generation() != state.latest.generation() {
+            return;
+        }
         state.latest = snapshot;
         state.dirty = true;
     }
 
     pub(super) fn pending(&self) -> bool {
-        self.read_error.is_none() && lock(&self.state).dirty
+        let state = lock(&self.state);
+        state.read_error.is_none() && state.dirty
     }
 
     pub(super) fn flush(&self) -> Result<(), String> {
-        if let Some(error) = &self.read_error {
-            return Err(error.clone());
-        }
         // A detached blocking task can run after a reconnect. Serialize disk
         // writes and read the newest staged snapshot only once we own the writer.
         let _writer = lock(&self.writer);
         let snapshot = {
             let state = lock(&self.state);
+            if let Some(error) = &state.read_error {
+                return Err(error.clone());
+            }
             if !state.dirty {
                 return Ok(());
             }
@@ -94,7 +113,7 @@ impl StatisticsStore {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::runtime::{
         Display, EventSink, RuntimeSnapshot, monitor_runner, tests::runner_status,
@@ -108,7 +127,7 @@ mod tests {
     use sugar_runner::{Diagnosis, RunEvent, RunState};
     use tokio::sync::{broadcast, watch};
 
-    fn history(n: usize) -> StatisticsSnapshot {
+    pub(in crate::runtime) fn history(n: usize) -> StatisticsSnapshot {
         let rounds: Vec<_>=(1..=n).map(|i|json!({
             "number":i,"mode":"S5","map":null,"startedAtMs":i*500000,"elapsedMs":490000,
             "result":"stopped","groups":[{"label":"王国","total":1,"remaining":1}],
@@ -118,6 +137,47 @@ mod tests {
             &serde_json::to_vec(&json!({"version":1,"rounds":rounds,"unfinished":null})).unwrap(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn clear_rejects_late_snapshots_and_queued_flushes_even_after_reconnect() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("statistics.json");
+        let store = StatisticsStore::open(path.clone());
+        let old = history(8);
+        store.stage(old.clone());
+        store.flush().unwrap();
+        store.stage(history(9));
+        let empty = store.clear().unwrap();
+        store.stage(old);
+        store.flush().unwrap();
+        assert!(!store.pending());
+        for archive in [store.snapshot(), StatisticsStore::open(path).snapshot()] {
+            assert_eq!(
+                archive.archive_bytes().unwrap(),
+                empty.archive_bytes().unwrap()
+            );
+            let page = json!(archive.page(0));
+            assert_eq!(page["totalRounds"], 0);
+            assert_eq!(page["completedRounds"], 0);
+            assert_eq!(page["targets"], json!([]));
+            assert_eq!(page["insights"]["assessedRounds"], 0);
+        }
+    }
+
+    #[test]
+    fn failed_clear_preserves_statistics_and_explicit_clear_repairs_unreadable_archive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("statistics.json");
+        fs::create_dir(&path).unwrap();
+        let store = StatisticsStore::open(path.clone());
+        store.stage(history(2));
+        assert!(store.clear().is_err());
+        assert_eq!(json!(store.snapshot().page(0))["totalRounds"], 2);
+        fs::remove_dir(&path).unwrap();
+        store.clear().unwrap();
+        assert!(store.error().is_none());
+        assert_eq!(json!(store.snapshot().page(0))["totalRounds"], 0);
     }
 
     #[test]

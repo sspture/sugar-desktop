@@ -11,7 +11,7 @@ use crate::{
     route_safety::{RouteSafety, SafetyArrival, SafetyConfig, SafetyEvidence},
     route_shop::{RouteShop, ShopConfig, ShopEvidence},
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GearRouteProfile {
@@ -27,9 +27,27 @@ pub struct GearRouteProfile {
 pub struct GearRouteProfiles {
     pub items: BTreeMap<(GearSlot, GoalName), GearRouteProfile>,
     pub aliases: BTreeMap<GoalName, GoalName>,
+    pub opening_declarations: BTreeMap<String, BTreeSet<GoalName>>,
 }
 
 impl GearRouteProfiles {
+    pub(crate) fn wants_opening_declaration(
+        &self,
+        map: Option<&str>,
+        progress: Option<FloorProgress>,
+        ledger: &GoalLedger,
+        s3_event_gear_first: bool,
+    ) -> bool {
+        progress == Some(FloorProgress::First)
+            && map
+                .and_then(|name| self.opening_declarations.get(name))
+                .is_some_and(|names| {
+                    ledger
+                        .event_equipment_targets(s3_event_gear_first)
+                        .any(|(name, _)| names.contains(name))
+                })
+    }
+
     fn matches(&self, name: &GoalName, key: &str) -> bool {
         if name.as_str() == key {
             return true;
@@ -38,18 +56,29 @@ impl GearRouteProfiles {
         self.aliases.get(name).unwrap_or(name) == self.aliases.get(&key).unwrap_or(&key)
     }
 
+    pub(crate) fn add_event_source(&mut self, slot: GearSlot, name: GoalName) {
+        let profile = self.profile(slot, &name, true);
+        self.items.insert(
+            (slot, name),
+            GearRouteProfile {
+                event: true,
+                ..profile
+            },
+        );
+    }
+
     fn profile(&self, slot: GearSlot, name: &GoalName, alias: bool) -> GearRouteProfile {
         if let Some(profile) = self.items.get(&(slot, name.clone())) {
-            return *profile;
+            *profile
+        } else if alias {
+            let target = self.aliases.get(name).unwrap_or(name);
+            self.items
+                .iter()
+                .find(|((s, k), _)| *s == slot && self.aliases.get(k).unwrap_or(k) == target)
+                .map_or_else(GearRouteProfile::default, |(_, value)| *value)
+        } else {
+            GearRouteProfile::default()
         }
-        if !alias {
-            return GearRouteProfile::default();
-        }
-        let target = self.aliases.get(name).unwrap_or(name);
-        self.items
-            .iter()
-            .find(|((s, k), _)| *s == slot && self.aliases.get(k).unwrap_or(k) == target)
-            .map_or_else(GearRouteProfile::default, |(_, value)| *value)
     }
 }
 
@@ -78,6 +107,7 @@ pub struct RouteObservation {
     pub treasury_foreground: bool,
     pub treasury_rotation: Option<crate::Rotation>,
     pub card_demand: Option<CardRouteDemand>,
+    pub declaration_opportunity: bool,
 }
 
 impl RouteObservation {
@@ -143,9 +173,78 @@ impl CardRouteDemand {
 mod card_demand_tests {
     use super::*;
     use crate::{
-        EventQuotas, GoalActor, GoalConfig, GoalSection, GoalTarget,
+        EventQuotas, GearChoice, GoalActor, GoalConfig, GoalFact, GoalReceipt, GoalSection,
+        GoalTarget,
         opening_neutral::{EventCardMetadata, NeutralRarity},
     };
+
+    #[test]
+    fn opening_declaration_is_local_to_its_map_floor_and_unworn_target() {
+        let name = GoalName::from("只剩一只的结婚戒指");
+        let mut profiles = GearRouteProfiles::default();
+        profiles
+            .opening_declarations
+            .insert("幻象剧场".into(), [name.clone()].into());
+        let slot = GearSlot::Accessory;
+        let mut ledger = GoalLedger::new(GoalConfig {
+            actor: GoalActor::Middle,
+            section: GoalSection::FullFlow,
+            opening_chapter: false,
+            linked_s3: false,
+            quotas: EventQuotas::default(),
+            targets: vec![
+                GoalTarget::gear_priorities(
+                    slot,
+                    true,
+                    vec![GearChoice {
+                        name: name.clone(),
+                        display_name: name.as_str().to_owned(),
+                        quality: None,
+                    }],
+                )
+                .unwrap(),
+            ],
+        });
+        let first = Some(FloorProgress::First);
+        let map = Some("幻象剧场");
+        assert!(profiles.wants_opening_declaration(map, first, &ledger, false));
+        assert!(!profiles.wants_opening_declaration(Some("天幕"), first, &ledger, false));
+        assert!(!profiles.wants_opening_declaration(map, None, &ledger, false));
+        assert!(!profiles.wants_opening_declaration(
+            map,
+            Some(FloorProgress::Second),
+            &ledger,
+            false
+        ));
+
+        let weights = |hint, ordinary| {
+            let mut needs = RouteNeeds {
+                declaration_opportunity: hint,
+                ..Default::default()
+            };
+            needs.gear[2].event.wanted = ordinary;
+            crate::route_map::route_weights(&needs, &MapConfig::default(), true).0[2]
+        };
+        assert!(weights(false, false) < weights(true, false));
+        assert!(weights(true, false) < weights(false, true));
+        assert_eq!(weights(false, true), weights(true, true));
+        assert!(
+            ledger
+                .receive(GoalReceipt {
+                    id: "worn".into(),
+                    confirmed: true,
+                    actor: Some(GoalActor::Middle),
+                    fact: GoalFact::WornEquipment {
+                        slot,
+                        name,
+                        quality: None,
+                        unknown: false
+                    },
+                })
+                .unwrap()
+        );
+        assert!(!profiles.wants_opening_declaration(map, first, &ledger, false));
+    }
 
     #[test]
     fn event_cards_weight_only_a_matching_route_and_exclude_shop_and_training() {
@@ -256,7 +355,11 @@ impl Routes {
         ledger: &mut GoalLedger,
     ) {
         let frame = ctx.frame;
-        if !frame.is_complete() || is_interrupt_page(frame.page) || frame.flags.network_retry {
+        if !frame.is_complete() || frame.flags.network_retry {
+            return;
+        }
+        self.events.observe_transition(ctx, &observation.event);
+        if is_interrupt_page(frame.page) {
             return;
         }
         let page = frame.page;
@@ -293,7 +396,6 @@ impl Routes {
                 self.fixed_equipment = None;
             }
         }
-        self.events.observe_transition(ctx, &observation.event);
         if page != PageId::Route {
             self.map.clear_scan();
         }
@@ -355,6 +457,7 @@ impl Routes {
         ledger: &GoalLedger,
     ) -> RouteNeeds {
         let mut needs = needs_from_ledger(ledger, &cfg.gear_profiles, self.map.progress);
+        needs.declaration_opportunity = observation.declaration_opportunity;
         needs.no_preset_removal = observation.shop.removal_stopped(&cfg.shop);
         if let Some(card) = observation.card_demand {
             needs.card_event = card.event;
@@ -431,16 +534,26 @@ impl Routes {
                     quotas.remove.min(u64::from(u16::MAX)) as u16
                 };
                 config.copy_remaining = quotas.copy.min(u64::from(u16::MAX)) as u16;
-                for slot in GearSlot::ALL {
-                    if ledger.mark_reserved(slot) {
-                        continue;
-                    }
-                    for name in ledger.gear_targets(slot) {
-                        if let Some(rank) = ledger.gear_priority(slot, name) {
-                            config.equipment_targets.insert(name.clone(), rank);
-                        }
-                    }
-                }
+                config.equipment_targets.extend(
+                    ledger
+                        .event_equipment_targets(config.s3_event_gear_first)
+                        .map(|(name, rank)| (name.clone(), rank)),
+                );
+                config.s3_declaration_before_engraving = config.s3_event_gear_first && {
+                    let required_engraving = ledger
+                        .item(GoalKind::Engraving)
+                        .is_some_and(|item| item.required_remaining() > 0);
+                    observation.event.declaration_equipment.iter().any(|name| {
+                        config.equipment_targets.contains_key(name)
+                            && GearSlot::ALL.into_iter().any(|slot| {
+                                crate::season_s3::event_gear(slot, name)
+                                    && (!required_engraving
+                                        || ledger
+                                            .item(GoalKind::Gear(slot))
+                                            .is_some_and(|item| item.required_remaining() > 0))
+                            })
+                    })
+                };
                 self.events
                     .decide_observed(ctx, &config, &observation.event)
             }

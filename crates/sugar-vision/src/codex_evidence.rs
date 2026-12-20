@@ -4,7 +4,7 @@ use crate::{
     Recognizer, Rect, RgbaFrame,
     auxiliary::{
         codex_affixes, codex_affixes_ocr, codex_storage, codex_storage_ocr, obscured_tag_column,
-        orange_tag, storage_label,
+        orange_tag, storage_label, storage_pt,
     },
     crystal_evidence::DIALOG,
     entry_ocr,
@@ -110,6 +110,28 @@ impl Recognizer<'_> {
                 out.slot_enter_ready = enter_ready(pixels);
                 if !empty {
                     out.slot_details = slot_details(pixels, entry, ocr);
+                    let storage_ocr = entry_ocr::for_site(ocr, OcrSite::CodexStorage);
+                    // Start below the header's currency row. A plain codex
+                    // has no intervening season description.
+                    if settings.codex_minimum_pt != 0 {
+                        out.slot_pt =
+                            storage_pt(pixels, entry, rect(1053, 270, 68, 236), 897, storage_ocr);
+                    }
+                    out.slot_storage = if out.slot_pt.is_some() {
+                        StorageClass::Ordinary
+                    } else {
+                        slot_storage_warning(pixels, storage_ocr)
+                    };
+                    if settings.checks_codex_affixes() {
+                        out.slot_affixes = detail_affixes(
+                            pixels,
+                            entry,
+                            entry_ocr::for_site(ocr, OcrSite::AffixTag),
+                            // The empty footer below y=568 does not belong to
+                            // the scroll viewport and cannot prove its end.
+                            rect(899, 270, 345, 298),
+                        );
+                    }
                 }
             }
             Some(CodexSynthesis) => {
@@ -123,13 +145,17 @@ impl Recognizer<'_> {
                     ),
                 };
                 out.synthesis.ready = [560, 1050].map(|x| currency_ready(pixels, x, 683));
+                let remembered_criteria = settings.checks_codex_entry()
+                    && matches!(settings.target, CodexTarget::Remembered { element: None });
                 let map_list_ocr = entry_ocr::for_site(ocr, OcrSite::EntryList);
                 let rows = map_list_ocr
                     .filter(|_| {
-                        !matches!(
-                            settings.target,
-                            CodexTarget::Existing | CodexTarget::Remembered { element: None }
-                        )
+                        remembered_criteria
+                            || !matches!(
+                                settings.target,
+                                CodexTarget::Unconfigured
+                                    | CodexTarget::Remembered { element: None }
+                            )
                     })
                     .map(|provider| read_map_rows(pixels, entry, provider));
                 let map_row = |map: usize| {
@@ -145,10 +171,12 @@ impl Recognizer<'_> {
                     {
                         *bin = map_row(usize::from(map));
                     }
-                } else if matches!(
-                    settings.target,
-                    CodexTarget::Remembered { element: Some(_) }
-                ) {
+                } else if remembered_criteria
+                    || matches!(
+                        settings.target,
+                        CodexTarget::Remembered { element: Some(_) }
+                    )
+                {
                     // A remembered-map replacement can refer to any visible original map.
                     for (index, row) in out.synthesis.map_rows.iter_mut().enumerate() {
                         *row = map_row(index + 1);
@@ -162,20 +190,26 @@ impl Recognizer<'_> {
                         .and_then(|id| u8::try_from(id).ok())
                         .or(Some(settings.regular_element)),
                     CodexTarget::Remembered { element } => element,
-                    CodexTarget::Existing => None,
+                    CodexTarget::Unconfigured => None,
                 };
                 if let Some(element) = desired
                     && let Some(row) = out.synthesis.element_rows.get_mut(usize::from(element))
                 {
                     *row = find_element(pixels, entry, usize::from(element));
+                } else if remembered_criteria {
+                    for (element, row) in out.synthesis.element_rows.iter_mut().enumerate() {
+                        *row = find_element(pixels, entry, element);
+                    }
                 }
                 out.synthesis.map_list = list_fingerprint(pixels, false);
                 out.synthesis.element_list = list_fingerprint(pixels, true);
             }
             Some(CodexChoice | CodexReward) => {
-                let details = matches!(settings.target, CodexTarget::Remembered { .. })
+                let details = settings.checks_codex_entry()
+                    || matches!(settings.target, CodexTarget::Remembered { .. })
                     || page == Some(CodexReward) && settings.filter_free_map;
-                let inspect_affixes = !settings.codex_exclusions.is_empty();
+                let inspect_affixes = settings.checks_codex_affixes();
+                let inspect_pt = settings.codex_minimum_pt != 0;
                 out.candidate_batch = batch_fingerprint(pixels);
                 if details {
                     out.candidate_details = candidate_details(pixels, entry, 1, ocr);
@@ -183,7 +217,21 @@ impl Recognizer<'_> {
                 let storage_ocr = entry_ocr::for_site(ocr, OcrSite::CodexStorage);
                 let affix_ocr = entry_ocr::for_site(ocr, OcrSite::AffixTag);
                 out.candidates = std::array::from_fn(|index| {
-                    let storage = if let Some(provider) = storage_ocr {
+                    let dx = 400 * index as i32;
+                    let pt = inspect_pt
+                        .then(|| {
+                            storage_pt(
+                                pixels,
+                                entry,
+                                rect(218 + dx, 318, 72, 246),
+                                91 + dx,
+                                storage_ocr,
+                            )
+                        })
+                        .flatten();
+                    let storage = if pt.is_some() {
+                        StorageClass::Ordinary
+                    } else if let Some(provider) = storage_ocr {
                         codex_storage_ocr(pixels, index as i32, provider)
                     } else {
                         let storage = codex_storage(pixels, entry, index as i32);
@@ -206,8 +254,9 @@ impl Recognizer<'_> {
                             CodexDetails::default()
                         },
                         storage,
+                        pt,
                         highlighted: choice_selected(pixels, index),
-                        signature: inspect_affixes
+                        signature: (inspect_affixes || inspect_pt)
                             .then(|| candidate_signature(pixels, index))
                             .flatten(),
                         affixes: if !inspect_affixes {
@@ -228,11 +277,33 @@ impl Recognizer<'_> {
             }
             Some(SeasonList) => {
                 out.season_fingerprint = season_fingerprint(pixels);
-                out.season_pt = season_pt(pixels, entry);
-                if !settings.season_exclusions.is_empty() {
-                    out.season_affixes =
-                        season_affixes(pixels, entry, entry_ocr::for_site(ocr, OcrSite::AffixTag));
+                let provider = if settings.season_minimum_pt != 0 {
+                    entry_ocr::for_site(ocr, OcrSite::CodexStorage)
+                } else {
+                    None
+                };
+                if let Some(area) = entry
+                    .season_pt
+                    .first()
+                    .and_then(|row| rect_json(&row["rect"]))
+                {
+                    // The amount has descenders on some mainland captures.
+                    let area = Rect {
+                        h: area.h + 4,
+                        ..area
+                    };
+                    out.season_pt = storage_pt(pixels, entry, area, 897, provider);
+                }
+                if settings.checks_season_entry() {
                     out.season_refresh_ready = season_refresh(pixels, entry, false);
+                }
+                if settings.checks_season_affixes() {
+                    out.season_affixes = detail_affixes(
+                        pixels,
+                        entry,
+                        entry_ocr::for_site(ocr, OcrSite::AffixTag),
+                        rect(900, 345, 345, 201),
+                    );
                 }
             }
             _ => {}
@@ -878,42 +949,44 @@ fn contiguous(active: impl IntoIterator<Item = usize>) -> Vec<(usize, usize)> {
     runs
 }
 
-fn season_affixes(
+fn detail_affixes(
     pixels: Pixels<'_>,
     entry: &Entry,
     ocr: Option<&dyn OcrProvider>,
+    area: Rect,
 ) -> Option<AffixEvidence> {
-    let crop = pixels.crop(rect(900, 345, 345, 201))?;
+    let crop = pixels.crop(area)?;
+    let height = usize::try_from(crop.height()).ok()?;
     let mask = |x, y| orange_tag(crop, x, y);
     let mut evidence = AffixEvidence::default();
     let mut regions = Vec::new();
-    let bands = contiguous((0..201).filter(|y| (13..17).any(|x| mask(x, *y))));
+    let bands = contiguous((0..height).filter(|y| (13..17).any(|x| mask(x, *y))));
     for (top, bottom) in bands {
-        let height = bottom - top;
-        if height < 4 || (top..bottom).any(|y| (0..13).any(|x| mask(x, y))) {
+        let row_height = bottom - top;
+        if row_height < 4 || (top..bottom).any(|y| (0..13).any(|x| mask(x, y))) {
             continue;
         }
         let long_bracket = (13..17)
             .map(|x| (top..bottom).filter(|y| mask(x, *y)).count())
             .max()?;
-        if long_bracket < height - 2 {
+        if long_bracket < row_height - 2 {
             continue;
         }
         regions.push((top, bottom));
-        let complete = (16..=17).contains(&height)
+        let complete = (16..=17).contains(&row_height)
             && (top..bottom)
                 .filter(|y| (66..71).any(|x| mask(x, *y)))
                 .count()
                 >= 13;
         if !complete {
             evidence.unread_rows += 1;
-            evidence.unread_full_rows += usize::from(top < 201 - 17);
+            evidence.unread_full_rows += usize::from(top < height - 17);
             continue;
         }
         if let Some(provider) = ocr {
-            if top == 0 || bottom >= 201 {
+            if top == 0 || bottom >= height {
                 evidence.unread_rows += 1;
-                evidence.unread_full_rows += usize::from(top < 201 - 17);
+                evidence.unread_full_rows += usize::from(top < height - 17);
                 continue;
             }
             let digit_ink = (top..bottom).any(|y| (54..66).any(|x| mask(x, y)));
@@ -922,13 +995,18 @@ fn season_affixes(
                 pixels,
                 entry,
                 provider,
-                rect(919, 344 + top as i32, 47, height as i32 + 2),
+                rect(
+                    area.x + 19,
+                    area.y + top as i32 - 1,
+                    47,
+                    row_height as i32 + 2,
+                ),
                 digit_ink,
             );
             continue;
         }
-        let family = Glyph::from_mask(35, height, |x, y| mask(x + 19, y + top));
-        let tier = Glyph::from_mask(12, height, |x, y| mask(x + 54, y + top));
+        let family = Glyph::from_mask(35, row_height, |x, y| mask(x + 19, y + top));
+        let tier = Glyph::from_mask(12, row_height, |x, y| mask(x + 54, y + top));
         let models = &entry.codex_affixes["models"]["season"];
         let family = best_match(&family, &models["families"], "family", 0.76)
             .and_then(Value::as_str)
@@ -949,7 +1027,7 @@ fn season_affixes(
             evidence.unread_tiers.extend(family);
         }
     }
-    let unmatched = contiguous((0..201).filter(|y| {
+    let unmatched = contiguous((0..height).filter(|y| {
         !regions.iter().any(|(lo, hi)| (*lo..*hi).contains(y)) && (0..35).any(|x| mask(x, *y))
     }))
     .into_iter()
@@ -959,7 +1037,8 @@ fn season_affixes(
     evidence.unread_rows += unread;
     evidence.unread_full_rows += unread;
     evidence.bottom_clear = !evidence.visible.is_empty()
-        && !(198..201).any(|y| (0..345).any(|x| crop.rgb(x, y).into_iter().any(|c| c < 188)));
+        && !(height - 3..height)
+            .any(|y| (0..area.w).any(|x| crop.rgb(x, y as i32).into_iter().any(|c| c < 188)));
     Some(evidence)
 }
 
@@ -989,82 +1068,37 @@ fn best_match<'a>(
     .then_some(*value)
 }
 
-fn season_pt(pixels: Pixels<'_>, entry: &Entry) -> Option<u16> {
-    let area = rect_json(&entry.season_pt.first()?["rect"])?;
-    let sample = Glyph::sample(pixels, area, |rgb| {
-        let [r, g, b] = rgb.map(i16::from);
-        g >= 90 && g > r + 20 && g > b + 20
-    })?;
-    let digit = |glyph: &Glyph, index| {
-        let (left, right) = *glyph.columns().get(index)?;
-        glyph.slice_columns(left, right)
+fn slot_storage_warning(pixels: Pixels<'_>, ocr: Option<&dyn OcrProvider>) -> StorageClass {
+    let area = rect(898, 270, 181, 250);
+    let Some(crop) = pixels.crop(area) else {
+        return StorageClass::Unread;
     };
-    let normalized = |glyph: &Glyph| {
-        (0..14)
-            .flat_map(|y| {
-                (0..8).map(move |x| {
-                    let yr = ((2 * y + 1) * glyph.h / 28).min(glyph.h - 1);
-                    let xr = ((2 * x + 1) * glyph.w / 16).min(glyph.w - 1);
-                    u128::from(glyph.bits()[yr * glyph.w + xr] == b'1')
-                })
-            })
-            .fold(0u128, |packed, bit| (packed << 1) | bit)
+    let mut bands = contiguous((0..area.h as usize).filter(|&y| {
+        (10..76).any(|x| {
+            let [r, g, b] = crop.rgb(x, y as i32).map(i16::from);
+            r > g + 25 && b > g + 12 && r > b + 5
+        })
+    }));
+    bands.retain(|&(top, bottom)| {
+        top >= 2 && bottom + 2 < area.h as usize && (10..=20).contains(&(bottom - top))
+    });
+    let Some(ocr) = ocr else {
+        return StorageClass::Unread;
     };
-    let middle = digit(&sample, 1)?;
-    let target = normalized(&middle);
-    let mut best = [0.0_f64; 8];
-    let mut vote = |digit: usize, model: &Glyph| {
-        let Some(score) = best.get_mut(digit) else {
-            return;
-        };
-        let mask = normalized(model);
-        let count = target.count_ones() + mask.count_ones();
-        if count != 0 {
-            let binary = f64::from(2 * (target & mask).count_ones()) / f64::from(count);
-            let penalty =
-                (middle.w as f64 / middle.h as f64 - model.w as f64 / model.h as f64).abs() * 0.12;
-            *score = score.max(binary - penalty);
-        }
-    };
-    for row in &entry.workshop_digits {
-        if let Some(value) = row["digit"]
-            .as_u64()
-            .and_then(|v| usize::try_from(v).ok())
-            .filter(|v| (1..=7).contains(v))
-            && let Some(model) = Glyph::from_json(row)
+    for (top, bottom) in bands {
+        let row = rect(
+            area.x,
+            area.y + top as i32 - 2,
+            area.w,
+            (bottom - top) as i32 + 4,
+        );
+        if entry_ocr::line(pixels, ocr, OcrSite::CodexStorage, row)
+            .is_some_and(|text| storage_label(&text) == StorageClass::GodNoStorage)
         {
-            vote(value, &model);
+            return StorageClass::GodNoStorage;
         }
     }
-    for row in entry.codex_choice["pt"].as_array()? {
-        if let Some(model) =
-            Glyph::from_json(&row["glyph"]).filter(|model| (4..=5).contains(&model.columns().len()))
-            && let Some(value) = row["value"].as_u64()
-        {
-            for (index, value) in [(0, 1), (1, (value / 10 % 10) as usize)] {
-                if let Some(glyph) = digit(&model, index) {
-                    vote(value, &glyph);
-                }
-            }
-        }
-    }
-    for row in &entry.season_pt {
-        let area = rect_json(&row["rect"])?;
-        let mask = row["mask"].as_str()?.as_bytes();
-        let model = Glyph::from_mask(area.w as usize, area.h as usize, |x, y| {
-            mask[y * area.w as usize + x] == b'1'
-        });
-        let value = row["value"].as_u64()? as usize;
-        for (index, value) in [(0, 1), (1, value / 10 % 10)] {
-            if let Some(glyph) = digit(&model, index) {
-                vote(value, &glyph);
-            }
-        }
-    }
-    let mut ranked = best.into_iter().enumerate().collect::<Vec<_>>();
-    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
-    let (value, quality) = ranked[0];
-    (quality >= 0.9 && quality - ranked[1].1 >= 0.06).then(|| 100 + value as u16 * 10)
+    StorageClass::Unread
 }
 
 #[cfg(test)]

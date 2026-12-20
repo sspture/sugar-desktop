@@ -57,6 +57,8 @@ struct RoundGoal {
     label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     owned: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_wear: Option<String>,
     total: u32,
     remaining: Option<u32>,
     required: Option<bool>,
@@ -133,6 +135,8 @@ struct Rollup {
     ranking: std::sync::OnceLock<Option<quality::Ranking>>,
     totals: Totals,
     storage_rate: StorageRate,
+    retained_rounds: u64,
+    retained_pending_rounds: u64,
     by_target: BTreeMap<(String, String), DropCount>,
 }
 
@@ -140,11 +144,16 @@ impl Rollup {
     fn record(&mut self, round: &mut RoundRecord, index: usize) {
         self.ranking.take();
         self.totals.push(round, index);
-        if round.result == RoundResult::Completed
-            && let Some(storage) = round.storage
-        {
-            self.storage_rate.verified_rounds += 1;
-            self.storage_rate.qualified_rounds += u64::from(storage == StorageResult::Qualified);
+        if round.result == RoundResult::Completed {
+            if let Some(storage) = round.storage {
+                self.storage_rate.verified_rounds += 1;
+                self.storage_rate.qualified_rounds +=
+                    u64::from(storage == StorageResult::Qualified);
+                self.retained_rounds += u64::from(storage != StorageResult::Discarded);
+            } else if round.kept_unverified {
+                self.retained_rounds += 1;
+                self.retained_pending_rounds += 1;
+            }
         }
         if round.result.is_sample() && !round.targets.is_empty() {
             for item in &round.targets {
@@ -162,6 +171,8 @@ impl Rollup {
 
 #[derive(Clone, Debug, Default)]
 struct History {
+    // In-memory only. A delayed monitor update cannot cross an explicit reset.
+    generation: u64,
     rounds: Vec<Arc<RoundRecord>>,
     all: Rollup,
     last_run: Option<(usize, Rollup)>,
@@ -183,7 +194,8 @@ impl History {
 
 #[derive(Clone, Debug, Default)]
 pub struct StatisticsSnapshot {
-    pub(crate) elapsed_ms: Option<u64>,
+    pub elapsed_ms: Option<u64>,
+    pub round_elapsed_ms: Option<u64>,
     round_limit: u16,
     awaiting_first_record: bool,
     active_round: Option<u64>,
@@ -211,6 +223,8 @@ pub struct StatisticsPage {
     restarted_rounds: u64,
     failed_rounds: u64,
     storage_rate: StorageRate,
+    retained_rounds: u64,
+    retained_pending_rounds: u64,
     insights: Insights,
     comparison: Option<quality::Comparison>,
     targets: Vec<TargetRate>,
@@ -220,6 +234,29 @@ pub struct StatisticsPage {
 }
 
 impl StatisticsSnapshot {
+    /// Use the settled record, never the next round's plan or a draft.
+    pub fn latest_required_save(&self) -> Option<(&str, Option<&str>, u64)> {
+        let saved = self.history.rounds.last()?;
+        (saved.result == RoundResult::Completed
+            && saved.storage == Some(StorageResult::Qualified)
+            && saved.groups.iter().any(|goal| goal.required == Some(true)))
+        .then_some((&saved.mode, saved.map.as_deref(), saved.elapsed_ms))
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.history.generation
+    }
+
+    pub fn cleared(&self) -> Self {
+        Self {
+            history: Arc::new(History {
+                generation: self.generation().wrapping_add(1),
+                ..History::default()
+            }),
+            ..Self::default()
+        }
+    }
+
     pub fn from_archive(bytes: &[u8]) -> anyhow::Result<Self> {
         let archive: Archive<RoundRecord> = serde_json::from_slice(bytes)?;
         anyhow::ensure!(archive.version == 1, "未知的统计记录版本");
@@ -307,6 +344,8 @@ impl StatisticsSnapshot {
             restarted_rounds: history.totals.result(RoundResult::Restarted).count,
             failed_rounds: history.totals.result(RoundResult::Failed).count,
             storage_rate: history.storage_rate.clone(),
+            retained_rounds: history.retained_rounds,
+            retained_pending_rounds: history.retained_pending_rounds,
             comparison: history
                 .ranking
                 .get_or_init(|| quality::Ranking::new(rounds))
@@ -549,8 +588,7 @@ impl RunStatistics {
                 );
             }
         }
-        let spent = ledger.configured_quotas();
-        let remaining = ledger.quota_remaining();
+        let confirmed = ledger.confirmed_card_operations();
         let (storage, streak) = if active.joined_late
             || ledger.round() != round.goals.round()
             || result == RoundResult::Restarted
@@ -573,6 +611,15 @@ impl RunStatistics {
                 category: Some(row.category().to_owned()),
                 label: row.label,
                 owned: row.owned,
+                pending_wear: match row.kind {
+                    GoalKind::Gear(slot) => ledger
+                        .pending_gear_assignment(slot)
+                        .zip(ledger.item(row.kind))
+                        .map(|(name, goal)| {
+                            goal.display_target(row.kind, name.as_str()).into_owned()
+                        }),
+                    _ => None,
+                },
                 total: row.total,
                 remaining: row.remaining,
                 required: Some(row.required),
@@ -610,8 +657,8 @@ impl RunStatistics {
                     unverified: active.joined_late || (!known && received == 0),
                 })
                 .collect(),
-            removed: spent.remove.saturating_sub(remaining.remove),
-            copied: spent.copy.saturating_sub(remaining.copy),
+            removed: confirmed.remove,
+            copied: confirmed.copy,
             requirements,
             missing_groups: None,
             missing_label: None,
@@ -619,8 +666,18 @@ impl RunStatistics {
     }
 
     pub(crate) fn snapshot(&self, now: u64, round_limit: u16) -> StatisticsSnapshot {
+        let elapsed_ms = self.started.then(|| self.elapsed(now));
+        // Keep the last settled duration until the next entry, never across runs.
+        let round_elapsed_ms = elapsed_ms.and_then(|elapsed| match &self.current {
+            Some(active) => Some(elapsed.saturating_sub(active.started_ms)),
+            None => self.history.rounds[self.first_index..]
+                .last()
+                .filter(|r| r.result != RoundResult::Restarted)
+                .map(|r| r.elapsed_ms),
+        });
         StatisticsSnapshot {
-            elapsed_ms: self.started.then(|| self.elapsed(now)),
+            elapsed_ms,
+            round_elapsed_ms,
             round_limit,
             awaiting_first_record: self.started && self.first_index == self.history.rounds.len(),
             active_round: self.current.as_ref().map(|round| round.number),
@@ -673,7 +730,7 @@ mod tests {
 
     #[test]
     fn a_new_codex_slot_never_relabels_the_previous_archived_save() {
-        use sugar_core::codex_entry::{CodexDetails, CodexMap, StorageClass};
+        use sugar_core::codex_entry::{CodexDetails, CodexMap, CodexTarget, StorageClass};
         let mut config = RoundConfig::default();
         config.entry.enabled = true;
         config.entry.chapter = Chapter::Zero;
@@ -681,6 +738,7 @@ mod tests {
         config.entry.requires_storage = true;
         config.entry.qualified_saves = 2;
         config.codex.zero_chapter = true;
+        config.codex.target = CodexTarget::Remembered { element: None };
         config.codex.maps = ["原图", "下一张图"]
             .map(|name| CodexMap {
                 name: name.to_owned(),
@@ -741,6 +799,7 @@ mod tests {
             (PageId::StorageList, Some(ActionTag::StorageContinue)),
             (PageId::CodexReward, Some(ActionTag::CodexRewardSelect)),
             (PageId::CodexReward, Some(ActionTag::CodexFreeClaim)),
+            (PageId::CodexSystem, Some(ActionTag::CodexOpen)),
             (PageId::CodexSlot, Some(ActionTag::CodexEnter)),
             (PageId::Formation, Some(ActionTag::TeamEnter)),
         ] {
@@ -766,6 +825,10 @@ mod tests {
                     "{page:?} expected {expected:?}, got {:?}",
                     step.engine
                 );
+            }
+            if page == PageId::CodexSystem {
+                assert_eq!(game.qualified_saves(), 1);
+                assert_eq!(stats.history.rounds.len(), 1);
             }
             if page == PageId::Battle {
                 assert!(
@@ -817,7 +880,7 @@ mod tests {
                     2,
                     true,
                 )],
-                quotas: EventQuotas { remove: 2, copy: 1 },
+                quotas: EventQuotas::default(),
             }),
             0,
         );
@@ -884,7 +947,10 @@ mod tests {
                         ("card-1", GoalFact::Card("梦之边境".into())),
                         ("card-1", GoalFact::Card("梦之边境".into())),
                         ("card-2", GoalFact::Card("梦之边境".into())),
-                        ("quota", GoalFact::Remove(1)),
+                        ("removed", GoalFact::Remove(1)),
+                        ("removed", GoalFact::Remove(1)),
+                        ("copied", GoalFact::Copy(1)),
+                        ("copy-quota-only", GoalFact::CopyQuota),
                     ] {
                         replay
                             .goals
@@ -910,6 +976,7 @@ mod tests {
         assert_eq!(archive.rounds[0].groups[0].remaining, Some(0));
         assert_eq!(archive.rounds[0].targets[0].received, 2);
         assert_eq!(archive.rounds[0].removed, 1);
+        assert_eq!(archive.rounds[0].copied, 1);
         assert_eq!(archive.rounds[0].storage, None);
         assert_eq!(archive.storage_rate.verified_rounds, 3);
         assert_eq!(archive.storage_rate.qualified_rounds, 1);
@@ -969,6 +1036,65 @@ mod tests {
         assert_eq!(stats.elapsed(10_000), 100);
         stats.resume(10_000);
         assert_eq!(stats.elapsed(10_100), 200);
+    }
+
+    #[test]
+    fn cleared_history_reconnects_and_starts_with_round_one() {
+        let mut run = ExitReplay::connected(RoundConfig::default(), vec![], GoalSection::FullFlow);
+        let empty = run.stats.snapshot(0, 0).cleared();
+        run.stats.restore(&empty);
+        run.stats.start(&run.round, 0);
+        run.enter();
+        for _ in 0..3 {
+            run.frame(PageId::Battle, &RoundObservation::default());
+        }
+        run.stats.finish(
+            &run.round,
+            &run.round.goals,
+            8000,
+            RoundResult::Stopped,
+            None,
+        );
+        let next = run.stats.snapshot(8000, 0);
+        assert_eq!(next.generation(), empty.generation());
+        assert_eq!(next.page(0).rounds[0].number, 1);
+    }
+
+    #[test]
+    fn run_and_round_clocks_share_statistics_pause_stop_and_restart() {
+        let mut run = ExitReplay::connected(RoundConfig::default(), vec![], GoalSection::FullFlow);
+        assert_eq!(RunStatistics::default().snapshot(500, 0).elapsed_ms, None);
+        assert_eq!(run.stats.snapshot(500, 0).round_elapsed_ms, None);
+        run.enter();
+        for _ in 0..3 {
+            run.frame(PageId::Battle, &RoundObservation::default());
+        }
+        let stats = &mut run.stats;
+        stats.pause(10_000);
+        let paused = stats.snapshot(30_000, 0);
+        assert_eq!(paused.elapsed_ms, Some(10_000));
+        let active = paused.round_elapsed_ms.unwrap();
+        assert!(active > 0 && active < 10_000);
+        stats.resume(30_000);
+        stats.finish(
+            &run.round,
+            &run.round.goals,
+            32_000,
+            RoundResult::Stopped,
+            None,
+        );
+        stats.pause(32_000);
+        let stopped = stats.snapshot(60_000, 0);
+        assert_eq!(stopped.elapsed_ms, Some(12_000));
+        assert_eq!(stopped.round_elapsed_ms, Some(active + 2_000));
+        assert_eq!(
+            stopped.round_elapsed_ms,
+            Some(stopped.page(0).rounds[0].elapsed_ms)
+        );
+        stats.start(&run.round, 65_000);
+        let next = stats.snapshot(65_000, 0);
+        assert_eq!(next.elapsed_ms, Some(0));
+        assert_eq!(next.round_elapsed_ms, None);
     }
 
     struct ExitReplay {
@@ -1031,6 +1157,103 @@ mod tests {
         row.as_object_mut().unwrap().remove("owned");
         let old: RoundGoal = serde_json::from_value(row).unwrap();
         assert_eq!(old.remaining, Some(0));
+    }
+
+    #[test]
+    fn pending_gear_history_names_only_the_unverified_attempt_and_keeps_receipt_counts() {
+        use sugar_core::{
+            GearChoice, GearQuality, GearSlot, GoalStatus,
+            reward_equipment::{GearEvidence, GearIdentity},
+        };
+        let choices = [
+            ("凝结的光辉残片", "凝聚的辉光残片"),
+            ("乱世之触", "乱世之触"),
+            ("混沌之识", "混沌之识"),
+        ];
+        let slot = GearSlot::Weapon;
+        let target = GoalTarget::gear_priorities(
+            slot,
+            true,
+            choices
+                .map(|(id, label)| GearChoice {
+                    name: id.into(),
+                    display_name: label.to_owned(),
+                    quality: Some(GearQuality::Legendary),
+                })
+                .to_vec(),
+        )
+        .unwrap();
+        let mut config = RoundConfig::default();
+        config.equipment.enabled = true;
+        config.equipment.actor = GoalActor::Middle;
+        config.recipient.enabled = true;
+        config.recipient.actor = GoalActor::Middle;
+        let mut replay = ExitReplay::start(config, target);
+        for _ in 0..3 {
+            replay.frame(PageId::Battle, &RoundObservation::default());
+        }
+        replay
+            .round
+            .goals
+            .receive(GoalReceipt {
+                id: "first".into(),
+                actor: Some(GoalActor::Middle),
+                confirmed: true,
+                fact: GoalFact::WornEquipment {
+                    slot,
+                    name: choices[1].0.into(),
+                    quality: Some(GearQuality::Legendary),
+                    unknown: false,
+                },
+            })
+            .unwrap();
+        let mut current = RoundObservation::default();
+        current.equipment.recipient = GearEvidence {
+            identity: GearIdentity::Known,
+            name: Some(choices[0].0.into()),
+            slot: Some(slot),
+            quality: Some(GearQuality::Legendary),
+            ..Default::default()
+        };
+        replay.send(PageId::EquipmentRecipient, &current, ActionTag::SelectCard);
+        current.recipient.selected[1] = Some(true);
+        current.recipient.free_ready = Some(true);
+        replay.send(
+            PageId::EquipmentRecipient,
+            &current,
+            ActionTag::FreeRewardConfirm,
+        );
+        assert_eq!(replay.round.goals.status(), GoalStatus::Unverified);
+        replay.stats.finish(
+            &replay.round,
+            &replay.round.goals,
+            10_000,
+            RoundResult::Completed,
+            None,
+        );
+        let snapshot = replay.stats.snapshot(10_000, 0);
+        let restored =
+            StatisticsSnapshot::from_archive(&snapshot.archive_bytes().unwrap()).unwrap();
+        let page = restored.page(0);
+        let entry = &page.rounds[0];
+        assert_eq!(entry.groups[0].remaining, None);
+        assert_eq!(entry.groups[0].pending_wear.as_deref(), Some(choices[0].1));
+        assert_eq!(
+            entry
+                .targets
+                .iter()
+                .filter(|goal| goal.received > 0)
+                .count(),
+            1
+        );
+        assert!(
+            entry
+                .targets
+                .iter()
+                .any(|goal| goal.name == choices[1].1 && goal.received == 1)
+        );
+        assert_eq!(page.targets.len(), 1);
+        assert_eq!(page.storage_rate.qualified_rounds, 0);
     }
 
     impl ExitReplay {
@@ -1137,6 +1360,152 @@ mod tests {
             assert_eq!(
                 serde_json::to_value(page).unwrap()["insights"]["earlyExits"][0]["reason"],
                 cause
+            );
+        }
+    }
+
+    #[test]
+    fn mayor_auto_slot_is_the_actor_archived_in_save_statistics() {
+        use sugar_core::entry::{
+            CultivationTarget, FormationJob::*, FormationSlot, RegisteredFormation,
+        };
+        for (jobs, actor, key, manual, registered) in [
+            (
+                [Mystic, Ranger, Ranger],
+                GoalActor::Top,
+                "top",
+                false,
+                false,
+            ),
+            (
+                [Guardian, Ranger, Controller],
+                GoalActor::Middle,
+                "middle",
+                false,
+                false,
+            ),
+            (
+                [Guardian, Ranger, Vanguard],
+                GoalActor::Bottom,
+                "bottom",
+                false,
+                false,
+            ),
+            (
+                [Guardian, Ranger, Controller],
+                GoalActor::Bottom,
+                "bottom",
+                true,
+                false,
+            ),
+            (
+                [Guardian, Ranger, Vanguard],
+                GoalActor::Bottom,
+                "bottom",
+                false,
+                true,
+            ),
+        ] {
+            let mut config = RoundConfig::default();
+            config.entry.requires_storage = true;
+            config.entry.auto_character = CultivationTarget::from_name("海德玛丽");
+            config.entry.formation_slot = Some(FormationSlot::Middle);
+            if registered {
+                config.entry.registered_formation = RegisteredFormation::new(
+                    ["九", "海德玛丽", "罗丝薇瑟"].map(CultivationTarget::from_name),
+                    config.entry.auto_character.unwrap(),
+                );
+            }
+            config.entry.qualified_saves = 1;
+            let target = GoalTarget::collection(
+                GoalKind::Card,
+                "梦之边境",
+                vec!["梦之边境".into()],
+                1,
+                true,
+            );
+            let mut replay = ExitReplay::connected(config, vec![target], GoalSection::FullFlow);
+            if registered {
+                assert_eq!(replay.round.goals.actor(), actor);
+            }
+            let mut view = RoundObservation::default();
+            view.entry.mode = Some(TeamMode::Normal);
+            view.entry.team_storage = Some(true);
+            replay.send(PageId::SeasonList, &view, ActionTag::SeasonEnter);
+            view.entry.jobs = if manual || registered {
+                [None; 3]
+            } else {
+                jobs.map(Some)
+            };
+            if manual {
+                let step = (0..15)
+                    .map(|_| replay.frame(PageId::Formation, &view))
+                    .find(|step| !matches!(step, EngineStep::Wait(_) | EngineStep::Collected(_)));
+                assert!(matches!(
+                    step,
+                    Some(EngineStep::HoldForUser(
+                        sugar_core::PauseReason::FormationPosition
+                    ))
+                ));
+                replay.round.choose_cultivation(actor);
+                replay
+                    .round
+                    .control(replay.sequence * 600 + 1, EngineEvent::Resume);
+            }
+            replay.send(PageId::Formation, &view, ActionTag::TeamEnter);
+            assert_eq!(replay.round.goals.actor(), actor);
+            view.route.floor = Some(FloorProgress::BeforeFinalBoss);
+            for _ in 0..2 {
+                replay.frame(PageId::Battle, &view);
+            }
+            assert!(
+                replay
+                    .round
+                    .goals
+                    .receive(GoalReceipt {
+                        id: "award".into(),
+                        confirmed: true,
+                        actor: Some(actor),
+                        fact: GoalFact::Card("梦之边境".into())
+                    })
+                    .unwrap()
+            );
+            view.common.checkpoint = CheckpointObservation::Reached(4);
+            replay.send(
+                PageId::CheckpointNotice,
+                &view,
+                ActionTag::CheckpointConfirm,
+            );
+            view.common.result = ResultOutcome::Normal;
+            replay.send(
+                PageId::ExplorationResult,
+                &view,
+                ActionTag::ExplorationResultContinue,
+            );
+            let slot = match actor {
+                GoalActor::Top => 0,
+                GoalActor::Middle => 1,
+                GoalActor::Bottom => 2,
+            };
+            view.common.storage.cultivation_slot = slot;
+            view.common.storage.removable = [Some(false); 3];
+            view.common.storage.removable[usize::from(slot)] = Some(true);
+            replay.send(PageId::StorageList, &view, ActionTag::StorageContinue);
+            for _ in 0..4 {
+                replay.frame(PageId::Formation, &view);
+            }
+            let raw = replay
+                .stats
+                .snapshot(replay.sequence * 600, 0)
+                .archive_bytes()
+                .unwrap();
+            let history = StatisticsSnapshot::from_archive(&raw).unwrap();
+            assert_eq!(history.page(0).storage_rate.qualified_rounds, 1);
+            assert_eq!(history.page(0).total_rounds, 1);
+            let record = &history.history.rounds[0];
+            assert_eq!(
+                serde_json::to_value(&record.quality).unwrap()["plan"][0],
+                key
             );
         }
     }
@@ -1882,7 +2251,10 @@ mod tests {
         for _ in 0..3 {
             run.frame(PageId::Formation, &view);
         }
-        let page = run.stats.snapshot(run.sequence * 600, 0).page(0);
+        let snapshot = run.stats.snapshot(run.sequence * 600, 0);
+        assert_eq!(snapshot.round_elapsed_ms, None);
+        assert!(snapshot.elapsed_ms.unwrap() > 180_000);
+        let page = snapshot.page(0);
         assert_eq!(page.rounds[0].result, RoundResult::Restarted);
         assert_eq!(page.rounds[0].reason.as_deref(), Some("卡点恢复重开"));
     }
@@ -1987,6 +2359,16 @@ mod tests {
             candidate.refresh_remaining = Some(0);
         }
         run.send(PageId::MemoryOffer, &view, ActionTag::SelectCard);
+        assert!(
+            !run.round
+                .goals
+                .item(GoalKind::Memory)
+                .unwrap()
+                .unavailable()
+        );
+        view.power.confirmation_ready = Some(true);
+        view.power.selected_center = Some(324);
+        run.send(PageId::MemoryOffer, &view, ActionTag::MemoryConfirm);
         assert!(
             run.round
                 .goals

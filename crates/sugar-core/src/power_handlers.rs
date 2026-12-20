@@ -709,6 +709,7 @@ impl PowerState {
         view: &PowerEvidence,
         ledger: &GoalLedger,
     ) -> RewardPlan {
+        self.memory_exhausted = false;
         let goal = ledger.live(GoalKind::Memory);
         let identity = goal.as_ref().map(|need| need.item.memory_identity());
         let exact = identity.is_some_and(|kind| !matches!(kind, MemoryIdentity::Unrestricted));
@@ -718,10 +719,31 @@ impl PowerState {
                 .enumerate()
                 .filter_map(|(index, candidate)| {
                     let fact = named_memory(ledger, candidate.title.as_ref()?.as_str())?;
-                    Some((index, fact))
+                    Some((index, Some(fact)))
                 })
                 .min_by_key(|(index, _)| {
                     (view.candidates[*index].recommended != Some(true), *index)
+                })
+                .or_else(|| {
+                    if view.cards_ready != Some(true)
+                        || !identity.is_some_and(|kind| match kind {
+                            MemoryIdentity::Target => true,
+                            MemoryIdentity::AnyOf(names) => names.len() == 1,
+                            MemoryIdentity::Unrestricted => false,
+                        })
+                    {
+                        return None;
+                    }
+                    let slot = match view.candidates.each_ref().map(|card| card.recommended) {
+                        [Some(true), Some(false), Some(false)] => 0,
+                        [Some(false), Some(true), Some(false)] => 1,
+                        [Some(false), Some(false), Some(true)] => 2,
+                        _ => return None,
+                    };
+                    view.candidates[slot]
+                        .title
+                        .is_none()
+                        .then_some((slot, None))
                 })
         } else {
             None
@@ -759,7 +781,7 @@ impl PowerState {
             if eligible.is_none() && (!ready || (unread_title && !reviewed)) {
                 return idle();
             }
-            eligible.map(|(index, fact)| (index, Some(fact)))
+            eligible
         } else {
             if expired {
                 return self.plain_memory(ctx, view);
@@ -824,10 +846,8 @@ impl PowerState {
             .iter()
             .enumerate()
             .filter(|(_, c)| c.title.is_none());
-        let last = unknown
-            .next()
-            .map(|(i, _)| i)
-            .filter(|_| exact && unknown.next().is_none());
+        let first_unread = unknown.next().map(|(i, _)| i);
+        let last = first_unread.filter(|_| exact && unknown.next().is_none());
         if !cfg.collecting {
             for index in (0..3).filter(|i| Some(*i) != last).chain(last) {
                 let candidate = &view.candidates[index];
@@ -888,7 +908,7 @@ impl PowerState {
             return idle();
         }
         if unread_title {
-            let Some(index) = last else { return idle() };
+            let index = first_unread.expect("an unread title is visible");
             let preset = view.candidates[index].recommended == Some(true);
             let plan = self.memory_select(ctx, index, None, None);
             if let Some(choice) = &mut self.choice {
@@ -976,6 +996,7 @@ impl PowerState {
         target: Option<usize>,
     ) -> Option<RewardPlan> {
         let age = ctx.now_ms.saturating_sub(refresh.sent_at);
+        let timed_out = age >= 4_000;
         if age < 1_800 || ctx.frame.sequence <= refresh.sequence {
             return Some(idle());
         }
@@ -996,13 +1017,25 @@ impl PowerState {
             ),
         };
         if spent || candidate.refresh_exhausted || changed_title {
+            // The last charge can disappear before the cards have changed.
+            // Reuse the pending refresh deadline and accept a verified target sooner.
+            let last_charge_spent = candidate.refresh_remaining == Some(0)
+                || candidate.refresh_remaining.is_none() && candidate.refresh_exhausted;
+            if last_charge_spent && !changed_title && target.is_none() && !timed_out {
+                return Some(idle());
+            }
             self.waits.remove(&Wait::Title);
             self.memory_refresh = None;
             return Some(idle());
         }
-        // 末槽首刷可能没有名字。迟到的目标优先于旧补点，补读本身不算换卡。
+        // 迟到的目标或已核实的唯一预设标优先于旧补点，补读本身不算换卡。
+        let target_visible = target.is_some_and(|slot| {
+            slot != refresh.slot
+                || refresh.source.title.is_none()
+                || view.candidates[slot].title.is_none()
+        });
         if !view.escaping
-            && (target.is_some_and(|slot| slot != refresh.slot || refresh.source.title.is_none())
+            && (target_visible
                 || (refresh.source.title.is_none()
                     && candidate.title.is_none()
                     && candidate.recommended == Some(true)
@@ -1015,7 +1048,7 @@ impl PowerState {
         if refresh.source.remaining.is_none() && matched_title && unchanged {
             refresh.source.remaining = candidate.refresh_remaining;
         }
-        if age >= 4_000 {
+        if timed_out {
             self.blocked_refresh[refresh.slot] = Some(refresh.source);
             self.memory_refresh = None;
             return Some(idle());
@@ -1601,28 +1634,50 @@ impl PowerState {
             .flatten()
             .filter(|g| !matches!(g.item.memory_identity(), MemoryIdentity::Unrestricted));
         let slot = MEMORY_CENTERS.iter().position(|x| *x == choice.point.0[0]);
-        if choice.page == PageId::MemoryOffer
-            && let Some(seen) = slot.and_then(|i| view.candidates[i].title.as_ref())
-        {
-            // Only a different known card invalidates the choice, not a missing highlight.
-            if choice
-                .title
-                .as_ref()
-                .is_some_and(|original| original != seen)
-            {
+        if choice.page == PageId::MemoryOffer {
+            let seen = slot.and_then(|i| view.candidates[i].title.as_ref());
+            // A verified target can replace any provisional choice before submission.
+            let target_elsewhere = choice.state == ChoiceState::Selected
+                && choice.fact.is_none()
+                && memory.is_some()
+                && seen.is_none_or(|title| named_memory(ledger, title.as_str()).is_none())
+                && slot.is_some_and(|selected| {
+                    view.candidates
+                        .iter()
+                        .enumerate()
+                        .any(|(index, candidate)| {
+                            index != selected
+                                && candidate.title.as_ref().is_some_and(|title| {
+                                    named_memory(ledger, title.as_str()).is_some()
+                                })
+                        })
+                });
+            let reselect = target_elsewhere
+                || match seen {
+                    Some(seen)
+                        if choice
+                            .title
+                            .as_ref()
+                            .is_some_and(|original| original != seen) =>
+                    {
+                        true
+                    }
+                    Some(seen)
+                        if choice.title.is_none() && choice.fact.is_none() && memory.is_some() =>
+                    {
+                        choice.fact = named_memory(ledger, seen.as_str());
+                        choice.fact.is_none()
+                    }
+                    _ => false,
+                };
+            if reselect {
                 self.choice = None;
                 self.assignment = None;
                 return self.memory_offer(ctx, cfg, view, ledger);
             }
-            if choice.title.is_none() && choice.fact.is_none() && memory.is_some() {
-                choice.fact = named_memory(ledger, seen.as_str());
-                if choice.fact.is_none() {
-                    self.choice = None;
-                    self.assignment = None;
-                    return self.memory_offer(ctx, cfg, view, ledger);
-                }
+            if let Some(seen) = seen {
+                choice.title.get_or_insert_with(|| seen.clone());
             }
-            choice.title.get_or_insert_with(|| seen.clone());
         }
         let readiness = match view.confirmation_ready {
             Some(true) => view
@@ -1709,11 +1764,13 @@ impl PowerState {
                     });
                 }
                 choice.state = ChoiceState::Submitted;
-                tap(
+                let mut plan = tap(
                     ActionTag::MemoryConfirm,
                     CONFIRM,
                     Completion::OneOf(BUSINESS),
-                )
+                );
+                plan.commit.memory_exhausted = self.memory_exhausted && choice.fact.is_none();
+                plan
             }
             PageId::MemoryReplacement => {
                 choice.state = ChoiceState::Submitted;

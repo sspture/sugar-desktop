@@ -69,6 +69,8 @@ pub enum PauseReason {
     StalledInDebug,
     ActionNeedsUser,
     CodexSlotBlocked(&'static str),
+    FormationBlocked(&'static str),
+    FormationPosition,
     RecoveryExhausted,
     QualifiedStall,
     QualifiedCollapse,
@@ -205,6 +207,7 @@ impl Deadline {
 pub struct ActiveTransaction {
     token: ReceiptEvidence,
     reward: Option<RewardFollowup>,
+    free_gear_notice: Option<crate::reward_flow::FreeGearNotice>,
     inference_conflicted: bool,
 }
 
@@ -242,6 +245,13 @@ pub(crate) struct RuleFeedback<'a> {
 }
 
 impl RuleFeedback<'_> {
+    pub(crate) fn action_sends(self, tag: ActionTag) -> u32 {
+        self.engine
+            .retries
+            .get(&(self.engine.visit, tag))
+            .map_or(0, |state| state.sends)
+    }
+
     pub(crate) fn fast_retries_exhausted(self, tag: ActionTag) -> bool {
         // On return from a preview the first frame may just be a brief echo.
         // Don't press Back on that transition. The original send limit still applies.
